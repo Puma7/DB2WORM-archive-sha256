@@ -148,16 +148,26 @@ mod tests {
         bad.mssql_lsn.as_mut().unwrap().is_damaged = true;
         assert!(matches!(bad.validate(), Err(CoreError::InvalidManifest(_))));
 
-        // Identifier sanitization
+        // Identifier sanitization & deterministic base filename builder
         assert_eq!(
-            sanitize_identifier("db/with:bad*chars"),
-            "db_with_bad_chars"
+            sanitize_identifier("erp-db_01/with:bad*chars"),
+            "erp-db_01_with_bad_chars"
         );
         assert_eq!(sanitize_identifier(""), "unnamed");
+
+        let fixed_ts = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let id = BackupId::new();
+        assert_eq!(
+            BackupManifest::build_base_name("erp-db", BackupKind::Full, fixed_ts, id),
+            format!("erp-db_FULL_20261216T120000Z_{id}")
+        );
     }
 
     #[test]
     fn sha256_streaming_empty_valid_and_missing_file() {
+        assert_eq!(HASH_BUFFER_SIZE_BYTES, 4_194_304);
         let dir = tempdir().unwrap();
 
         let empty_path = dir.path().join("empty.bin");
@@ -199,6 +209,7 @@ mod tests {
         // Saturation check (no overflow panic)
         assert!(required_staging_bytes(u64::MAX, BackupKind::Full, &cfg) > 0);
 
+        assert_eq!(HASH_BUFFER_SIZE_BYTES, 4_194_304);
         let dir = tempdir().unwrap();
         let nested_uncreated = dir.path().join("not-yet-created").join("child");
         let res = check_available_space(&nested_uncreated, 1).unwrap();

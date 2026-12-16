@@ -80,13 +80,15 @@ mod tests {
                 false,
             ),
         ];
-        // 150 GiB over 10 days = 15 GiB/day -> 35 days needs 525 GiB > 400 GiB quota.
+        // 150 GiB over exactly 10 days = 15 GiB/day -> 200 GiB free = 13 days left;
+        // 35 days needs 525 GiB -> 125 GiB extra above 400 GiB quota.
         let f = compute_storage_forecast(&manifests, 200 * GIB, 400 * GIB, 35, now);
         assert_eq!(f.usage_percent, 50);
         assert_eq!(f.free_bytes, 200 * GIB);
-        assert!(f.avg_daily_bytes > 10 * GIB);
-        assert!(f.estimated_days_remaining.is_some());
-        assert!(f.recommended_extra_bytes > 0);
+        assert_eq!(f.avg_daily_bytes, 15 * GIB);
+        assert_eq!(f.estimated_days_remaining, Some(13));
+        assert_eq!(f.projected_retention_bytes, 525 * GIB);
+        assert_eq!(f.recommended_extra_bytes, 125 * GIB);
 
         let empty = compute_storage_forecast(&[], 0, 0, 35, now);
         assert_eq!(empty.usage_percent, 100);
@@ -194,9 +196,63 @@ mod tests {
         let plan = plan_retention(&manifests, &policy, now);
         assert!(!plan.aborted_no_fresh_full);
         assert_eq!(plan.deletable.len(), 2);
+        // Exact deletable items must be Day 50 FULL + Day 49 LOG (never Day 36 FULL/DIFF!)
+        assert_eq!(plan.deletable[0].backup_id, manifests[0].backup_id);
+        assert_eq!(plan.deletable[1].backup_id, manifests[1].backup_id);
         assert!(plan.deletable[0].created_at_utc < plan.deletable[1].created_at_utc);
         assert_eq!(plan.protected_by_worm, 1);
         assert_eq!(plan.protected_by_chain, 2);
+
+        // Verify BOTH sides of `>= retention_cutoff || >= worm_cutoff` protect chain ancestors:
+        // Case A: LOG expired retention (30d) but STILL inside WORM (35d) -> protects Day 40 FULL!
+        let worm_only_chain = vec![
+            mk_manifest_at(
+                "dbA",
+                BackupKind::Full,
+                now - Duration::days(40),
+                10 * GIB,
+                false,
+            ),
+            mk_manifest_at("dbA", BackupKind::Log, now - Duration::days(32), GIB, false),
+            mk_manifest_at(
+                "dbA",
+                BackupKind::Full,
+                now - Duration::hours(2),
+                10 * GIB,
+                false,
+            ),
+        ];
+        let plan_a = plan_retention(&worm_only_chain, &policy, now);
+        assert!(plan_a.deletable.is_empty());
+        assert_eq!(plan_a.protected_by_worm, 1);
+        assert_eq!(plan_a.protected_by_chain, 1);
+
+        // Case B: LOG past WORM (10d) but STILL inside retention (35d) -> protects Day 40 FULL!
+        let policy_short_worm = RetentionPolicy {
+            retention_days: 35,
+            worm_lock_days: 10,
+            require_fresh_full_hours: 48,
+        };
+        let ret_only_chain = vec![
+            mk_manifest_at(
+                "dbB",
+                BackupKind::Full,
+                now - Duration::days(40),
+                10 * GIB,
+                false,
+            ),
+            mk_manifest_at("dbB", BackupKind::Log, now - Duration::days(20), GIB, false),
+            mk_manifest_at(
+                "dbB",
+                BackupKind::Full,
+                now - Duration::hours(2),
+                10 * GIB,
+                false,
+            ),
+        ];
+        let plan_b = plan_retention(&ret_only_chain, &policy_short_worm, now);
+        assert!(plan_b.deletable.is_empty());
+        assert_eq!(plan_b.protected_by_chain, 1);
     }
 
     #[tokio::test]

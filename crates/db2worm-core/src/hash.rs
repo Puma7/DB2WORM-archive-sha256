@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::CoreError;
 
-/// Streaming read buffer size for SHA-256 hashing (4 MiB).
-pub const HASH_BUFFER_SIZE_BYTES: usize = 4 * 1024 * 1024;
+/// Streaming read buffer size for SHA-256 hashing (4 MiB = 4,194,304 bytes).
+pub const HASH_BUFFER_SIZE_BYTES: usize = 4_194_304;
 
 /// Computes lowercase hex SHA-256 and exact byte length of a file in a single streaming pass.
 pub fn sha256_file(path: &Path) -> Result<(String, u64), CoreError> {

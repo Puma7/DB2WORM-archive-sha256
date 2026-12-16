@@ -73,8 +73,26 @@ jobs:
           --summary-only
 
   mutation-tests:
-    name: Mutation Testing (critical modules)
+    name: Mutation Testing (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: db2worm-core
+            files: "--file crates/db2worm-core/src/manifest.rs --file crates/db2worm-core/src/hash.rs --file crates/db2worm-core/src/i18n.rs --file crates/db2worm-core/src/observability.rs"
+          - crate: db2worm-storage
+            files: "--file crates/db2worm-storage/src/protocol.rs --file crates/db2worm-storage/src/backend.rs --file crates/db2worm-storage/src/profiles.rs"
+          - crate: db2worm-db-mssql
+            files: "--file crates/db2worm-db-mssql/src/chain.rs"
+          - crate: db2worm-db-postgres
+            files: "--file crates/db2worm-db-postgres/src/chain.rs"
+          - crate: db2worm-catalog
+            files: "--file crates/db2worm-catalog/src/forecast.rs --file crates/db2worm-catalog/src/retention.rs"
+          - crate: db2worm-notify
+            files: "--file crates/db2worm-notify/src/dedup.rs"
+          - crate: db2worm-daemon
+            files: "--file crates/db2worm-daemon/src/scheduler.rs --file crates/db2worm-daemon/src/config.rs"
     steps:
       - uses: actions/checkout@v4
 
@@ -84,29 +102,5 @@ jobs:
       - name: Install cargo-mutants
         uses: taiki-e/install-action@cargo-mutants
 
-      - name: Run mutation tests on critical domain, chain, retention & recovery modules
-        run: >
-          cargo mutants
-          -p db2worm-core
-          -p db2worm-tailscale
-          -p db2worm-storage
-          -p db2worm-db-mssql
-          -p db2worm-db-postgres
-          -p db2worm-catalog
-          -p db2worm-notify
-          -p db2worm-daemon
-          --file crates/db2worm-core/src/manifest.rs
-          --file crates/db2worm-core/src/hash.rs
-          --file crates/db2worm-core/src/i18n.rs
-          --file crates/db2worm-core/src/observability.rs
-          --file crates/db2worm-storage/src/protocol.rs
-          --file crates/db2worm-storage/src/backend.rs
-          --file crates/db2worm-storage/src/profiles.rs
-          --file crates/db2worm-db-mssql/src/chain.rs
-          --file crates/db2worm-db-postgres/src/chain.rs
-          --file crates/db2worm-catalog/src/forecast.rs
-          --file crates/db2worm-catalog/src/retention.rs
-          --file crates/db2worm-notify/src/dedup.rs
-          --file crates/db2worm-daemon/src/scheduler.rs
-          --file crates/db2worm-daemon/src/config.rs
-          --timeout 60
+      - name: Run mutation tests on ${{ matrix.crate }}
+        run: cargo mutants -p ${{ matrix.crate }} ${{ matrix.files }} --timeout 60
