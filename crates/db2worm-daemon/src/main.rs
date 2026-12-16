@@ -168,6 +168,42 @@ mod tests {
 
         cfg.recovery_key_confirmed = true;
         cfg.validate().unwrap();
+
+        // Boundary validation guards (kill config.rs mutants)
+        assert_eq!(Theme::parse_or_default("DARK"), Theme::Dark);
+        assert_eq!(Theme::parse_or_default("light"), Theme::Light);
+        assert_eq!(Theme::parse_or_default("other"), Theme::Light);
+
+        let mut bad = cfg.clone();
+        bad.bind_addr = "   ".to_string();
+        assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
+
+        let mut bad = cfg.clone();
+        bad.schedule.full_hour_utc = 23;
+        bad.schedule.full_minute_utc = 59;
+        bad.validate().unwrap();
+        bad.schedule.full_hour_utc = 24;
+        assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
+
+        let mut bad = cfg.clone();
+        bad.schedule.full_minute_utc = 60;
+        assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
+
+        let mut bad = cfg.clone();
+        bad.schedule.diff_interval_hours = 0;
+        assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
+
+        let mut bad = cfg.clone();
+        bad.schedule.log_interval_minutes = 0;
+        assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
+
+        let mut bad = cfg.clone();
+        bad.schedule.restore_test_weekday = 1;
+        bad.validate().unwrap();
+        bad.schedule.restore_test_weekday = 0;
+        assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
+        bad.schedule.restore_test_weekday = 8;
+        assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
     }
 
     #[test]
@@ -195,6 +231,31 @@ mod tests {
             due_actions_at(&sched, OperatingMode::Test, sun_test),
             vec![ScheduledAction::RestoreTest]
         );
+        // Boundary checks for diff_start_hour, diff_end_hour, log_offset_minute, weekday (kill scheduler mutants)
+        let diff_before_start = Utc.with_ymd_and_hms(2026, 12, 19, 4, 5, 0).unwrap();
+        assert_eq!(
+            due_actions_at(&sched, OperatingMode::Production, diff_before_start),
+            vec![ScheduledAction::Log]
+        );
+        let diff_at_start = Utc.with_ymd_and_hms(2026, 12, 19, 5, 5, 0).unwrap();
+        assert_eq!(
+            due_actions_at(&sched, OperatingMode::Production, diff_at_start),
+            vec![ScheduledAction::Diff, ScheduledAction::Log]
+        );
+        let diff_at_end = Utc.with_ymd_and_hms(2026, 12, 19, 21, 5, 0).unwrap();
+        assert_eq!(
+            due_actions_at(&sched, OperatingMode::Production, diff_at_end),
+            vec![ScheduledAction::Diff, ScheduledAction::Log]
+        );
+        let diff_after_end = Utc.with_ymd_and_hms(2026, 12, 19, 22, 5, 0).unwrap();
+        assert_eq!(
+            due_actions_at(&sched, OperatingMode::Production, diff_after_end),
+            vec![ScheduledAction::Log]
+        );
+        let before_log_offset = Utc.with_ymd_and_hms(2026, 12, 19, 9, 4, 0).unwrap();
+        assert!(due_actions_at(&sched, OperatingMode::Production, before_log_offset).is_empty());
+        let sat_no_restore_test = Utc.with_ymd_and_hms(2026, 12, 19, 6, 5, 0).unwrap();
+        assert!(due_actions_at(&sched, OperatingMode::Test, sat_no_restore_test).is_empty());
     }
 
     #[test]
@@ -214,11 +275,36 @@ mod tests {
         assert_eq!(
             sm.begin(CutoverPreconditions {
                 nas_restore_verified: true,
-                foreign_tool_disabled_confirmed: true,
-                minutes_since_last_foreign_backup: Some(5),
+                foreign_tool_disabled_confirmed: false,
+                minutes_since_last_foreign_backup: Some(20),
             }),
-            Err(CutoverError::RecentForeignBackup { minutes_ago: 5 })
+            Err(CutoverError::ForeignToolNotDisabled)
         );
+        assert_eq!(
+            sm.begin(CutoverPreconditions {
+                nas_restore_verified: true,
+                foreign_tool_disabled_confirmed: true,
+                minutes_since_last_foreign_backup: Some(11),
+            }),
+            Err(CutoverError::RecentForeignBackup { minutes_ago: 11 })
+        );
+        assert_eq!(
+            sm.begin(CutoverPreconditions {
+                nas_restore_verified: true,
+                foreign_tool_disabled_confirmed: true,
+                minutes_since_last_foreign_backup: Some(12),
+            }),
+            Ok(CutoverPhase::AwaitingRegularFull)
+        );
+        assert_eq!(
+            sm.on_regular_full_result(true),
+            Ok(CutoverPhase::AwaitingFirstLog)
+        );
+        assert_eq!(
+            sm.on_first_log_result(false),
+            Err(CutoverError::FirstLogFailed)
+        );
+        assert_eq!(sm.phase(), CutoverPhase::TestParallel);
 
         assert_eq!(
             sm.begin(CutoverPreconditions {
@@ -353,6 +439,40 @@ mod tests {
             .await
             .unwrap();
         assert!(restore_html.contains("RESTORE DATABASE [eazybusiness_RestoreTest]"));
+
+        // Invalid STOPAT timestamp & German restore/history views
+        let bad_stop = client
+            .get(format!(
+                "{base}/restore?db=eazybusiness&stop_at=not-a-date&lang=de"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(bad_stop.contains("Invalid RFC3339"));
+        assert!(bad_stop.contains("Zeitpunkt-Wiederherstellung"));
+
+        let missing_db_restore = client
+            .get(format!("{base}/restore?db=nonexistent"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(missing_db_restore.contains("No valid FULL backup"));
+
+        let hist_de = client
+            .get(format!("{base}/history?lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(hist_de.contains("Verlauf"));
 
         let hist_html = client
             .get(format!("{base}/history?q=backup.full"))

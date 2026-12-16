@@ -90,7 +90,22 @@ mod tests {
 
         let empty = compute_storage_forecast(&[], 0, 0, 35, now);
         assert_eq!(empty.usage_percent, 100);
+        assert_eq!(empty.avg_daily_bytes, 0);
         assert_eq!(empty.estimated_days_remaining, None);
+
+        // Over-quota clamps usage_percent to 100 and free_bytes to 0; old manifests outside window ignored
+        let old_only = vec![mk_manifest_at(
+            "eazybusiness",
+            BackupKind::Full,
+            now - Duration::days(FORECAST_WINDOW_DAYS + 5),
+            50 * GIB,
+            false,
+        )];
+        let over = compute_storage_forecast(&old_only, 500 * GIB, 400 * GIB, 35, now);
+        assert_eq!(over.usage_percent, 100);
+        assert_eq!(over.free_bytes, 0);
+        assert_eq!(over.avg_daily_bytes, 0);
+        assert_eq!(over.recommended_extra_bytes, 0);
     }
 
     #[test]
@@ -157,9 +172,29 @@ mod tests {
                 false,
             ),
         ];
+        // COPY_ONLY fresh FULL must NOT satisfy the fresh-FULL guard!
+        let only_copy_only = vec![
+            mk_manifest_at(
+                "db1",
+                BackupKind::Full,
+                now - Duration::days(50),
+                10 * GIB,
+                false,
+            ),
+            mk_manifest_at(
+                "db1",
+                BackupKind::Full,
+                now - Duration::hours(1),
+                10 * GIB,
+                true,
+            ),
+        ];
+        assert!(plan_retention(&only_copy_only, &policy, now).aborted_no_fresh_full);
+
         let plan = plan_retention(&manifests, &policy, now);
         assert!(!plan.aborted_no_fresh_full);
         assert_eq!(plan.deletable.len(), 2);
+        assert!(plan.deletable[0].created_at_utc < plan.deletable[1].created_at_utc);
         assert_eq!(plan.protected_by_worm, 1);
         assert_eq!(plan.protected_by_chain, 2);
     }

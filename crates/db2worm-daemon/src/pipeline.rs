@@ -559,12 +559,47 @@ mod tests {
             Err(PipelineError::InvalidStorageConfig(_))
         ));
 
+        // SMB missing username / missing password branches
+        cfg.storage.smb_unc = Some(r"\\100.64.0.10\sqlbackup".to_string());
+        cfg.storage.smb_username = None;
+        assert!(matches!(
+            open_configured_storage(&cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+        cfg.storage.smb_username = Some("sqlbackup".to_string());
+        assert!(matches!(
+            open_configured_storage(&cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+
+        // Network pre-flight gate error branches
+        let mut ts_cfg = cfg.clone();
+        ts_cfg.network_profile = NetworkProfile::TailscaleStrict;
+        ts_cfg.tailscale_target_ip = None;
+        assert!(matches!(
+            check_network_gate(&ts_cfg).await,
+            Err(PipelineError::PreflightBlocked(_))
+        ));
+        ts_cfg.tailscale_target_ip = Some("not-an-ip".to_string());
+        assert!(matches!(
+            check_network_gate(&ts_cfg).await,
+            Err(PipelineError::PreflightBlocked(_))
+        ));
+
+        // Automated restore test on unknown DB returns RestoreError::NoManifestsFound
         let Ok(sz_cfg) = SevenZipConfig::discover() else {
             return;
         };
         let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
         let backend = LocalStorageBackend::new(dir.path().join("nas")).unwrap();
         let catalog = CatalogStore::open_in_memory().unwrap();
+        assert!(matches!(
+            execute_automated_restore_test(&cfg, &backend, &archiver, &catalog, "UnknownDB", None)
+                .await,
+            Err(PipelineError::Restore(
+                db2worm_restore::RestoreError::NoManifestsFound(_)
+            ))
+        ));
         let producer = MockProducer {
             payload: b"small".to_vec(),
         };

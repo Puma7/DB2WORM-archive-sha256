@@ -441,5 +441,22 @@ mod tests {
                 .await,
             Err(ArchiverError::InputNotFound(_))
         ));
+
+        // BinaryHashMismatch & BinaryNotFound guards
+        let wrong_hash_cfg = archiver
+            .config()
+            .clone()
+            .with_expected_sha256("0".repeat(64));
+        let wrong_hash_archiver = SevenZipArchiver::new(wrong_hash_cfg).unwrap();
+        assert!(matches!(
+            wrong_hash_archiver.verify_binary(),
+            Err(ArchiverError::BinaryHashMismatch { .. })
+        ));
+        let mut missing_bin = archiver.config().clone();
+        missing_bin.binary_path = dir.path().join("nonexistent-7z");
+        assert!(matches!(
+            SevenZipArchiver::new(missing_bin),
+            Err(ArchiverError::BinaryNotFound)
+        ));
     }
 }

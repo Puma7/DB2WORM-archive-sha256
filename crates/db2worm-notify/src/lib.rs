@@ -36,6 +36,22 @@ mod tests {
         let second = evaluate_alert_state(&mut state, &p2, 6, t0 + Duration::hours(1));
         assert_eq!(second, AlertDecision::SuppressDuplicate);
 
+        // Order independence & number normalization of fingerprint_problems
+        assert_eq!(
+            fingerprint_problems(&["Disk 10 GB".to_string(), "Log 2 min".to_string()]),
+            fingerprint_problems(&["Log 99 min".to_string(), "Disk 500 GB".to_string()])
+        );
+
+        // Exact reminder boundary: 5h59m59s suppresses, 6h00m00s reminds!
+        assert_eq!(
+            evaluate_alert_state(
+                &mut state,
+                &p2,
+                6,
+                t0 + Duration::hours(6) - Duration::seconds(1)
+            ),
+            AlertDecision::SuppressDuplicate
+        );
         // After 6 hours -> send reminder!
         let third = evaluate_alert_state(&mut state, &p2, 6, t0 + Duration::hours(6));
         assert!(matches!(third, AlertDecision::SendReminder { .. }));
@@ -74,7 +90,7 @@ mod tests {
         let loaded = AlertState::load(&state_file).unwrap();
         assert_eq!(loaded, saved);
 
-        assert_eq!(diff_max_age_minutes(3, 7, 360, 660), 660);
+        assert_eq!(diff_max_age_minutes(6, 7, 360, 660), 660);
         assert_eq!(diff_max_age_minutes(7, 7, 360, 660), 360);
         assert_eq!(diff_max_age_minutes(15, 7, 360, 660), 360);
     }

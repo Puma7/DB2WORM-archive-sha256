@@ -286,18 +286,81 @@ mod tests {
             NasVendorProfile::GenericSmb.clamp_level(WormProtectionLevel::Configured),
             WormProtectionLevel::Standard
         );
+        assert_eq!(
+            NasVendorProfile::TrueNas.clamp_level(WormProtectionLevel::Verified),
+            WormProtectionLevel::SnapshotProtected
+        );
+        assert_eq!(
+            NasVendorProfile::S3ObjectLock.clamp_level(WormProtectionLevel::Verified),
+            WormProtectionLevel::Verified
+        );
+        assert_eq!(
+            NasVendorProfile::LocalUsbOffline.clamp_level(WormProtectionLevel::SnapshotProtected),
+            WormProtectionLevel::Standard
+        );
+        // Lower detected level is never upgraded!
+        assert_eq!(
+            NasVendorProfile::SynologyWriteOnce.clamp_level(WormProtectionLevel::Standard),
+            WormProtectionLevel::Standard
+        );
+        assert_eq!(
+            NasVendorProfile::SynologyWriteOnce.clamp_level(WormProtectionLevel::SnapshotProtected),
+            WormProtectionLevel::SnapshotProtected
+        );
 
-        for profile in [
-            NasVendorProfile::SynologyWriteOnce,
-            NasVendorProfile::UbiquitiUniFiEnas,
-            NasVendorProfile::UbiquitiUniFiUnas,
-            NasVendorProfile::TrueNas,
-            NasVendorProfile::S3ObjectLock,
-            NasVendorProfile::GenericSmb,
-            NasVendorProfile::LocalUsbOffline,
-        ] {
+        let expected: &[(NasVendorProfile, WormProtectionLevel, bool, Option<u64>)] = &[
+            (
+                NasVendorProfile::SynologyWriteOnce,
+                WormProtectionLevel::Verified,
+                true,
+                Some(600),
+            ),
+            (
+                NasVendorProfile::UbiquitiUniFiEnas,
+                WormProtectionLevel::Configured,
+                true,
+                Some(600),
+            ),
+            (
+                NasVendorProfile::UbiquitiUniFiUnas,
+                WormProtectionLevel::SnapshotProtected,
+                false,
+                None,
+            ),
+            (
+                NasVendorProfile::TrueNas,
+                WormProtectionLevel::SnapshotProtected,
+                false,
+                None,
+            ),
+            (
+                NasVendorProfile::S3ObjectLock,
+                WormProtectionLevel::Verified,
+                true,
+                None,
+            ),
+            (
+                NasVendorProfile::GenericSmb,
+                WormProtectionLevel::Standard,
+                false,
+                None,
+            ),
+            (
+                NasVendorProfile::LocalUsbOffline,
+                WormProtectionLevel::Standard,
+                false,
+                None,
+            ),
+        ];
+        for &(profile, max_lvl, file_worm, autolock) in expected {
             let en = profile.assess(Locale::En);
             let de = profile.assess(Locale::De);
+            assert_eq!(en.max_achievable_level, max_lvl);
+            assert_eq!(de.max_achievable_level, max_lvl);
+            assert_eq!(en.supports_file_level_worm, file_worm);
+            assert_eq!(de.supports_file_level_worm, file_worm);
+            assert_eq!(en.recommended_autolock_secs, autolock);
+            assert_eq!(de.recommended_autolock_secs, autolock);
             assert!(!en.guidance.is_empty());
             assert_ne!(en.guidance, de.guidance);
         }

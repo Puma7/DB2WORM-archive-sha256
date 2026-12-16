@@ -506,14 +506,15 @@ async fn chaos_worm_circuit_breaker_and_retention_chain_protection() {
     let backend = LocalStorageBackend::new_simulated_worm(nas_dir.path()).unwrap();
 
     // Seed 3 WORM-locked `.part` zombies -> Circuit Breaker MUST refuse 4th upload!
+    // Use `backend.lock_path(...)` so WORM deletion refusal works identically on Windows and Linux.
     let target_dir = nas_dir.path().join("DB2WORM/App/FULL");
     fs::create_dir_all(&target_dir).unwrap();
     for i in 1..=3 {
         let zombie = target_dir.join(format!("zombie_{i}.7z.part"));
         fs::write(&zombie, b"locked-partial").unwrap();
-        let mut perms = fs::metadata(&zombie).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&zombie, perms).unwrap();
+        backend
+            .lock_path(&format!("DB2WORM/App/FULL/zombie_{i}.7z.part"))
+            .unwrap();
     }
 
     let payload = staging.path().join("fresh.7z");
@@ -738,12 +739,19 @@ async fn daemon_live_server_graceful_shutdown_and_health_check() {
             .map_err(|e| e.to_string())
     });
 
-    // Wait briefly for Axum listener to come up
-    let client = reqwest::Client::new();
+    // Wait briefly for Axum listener to come up (no keep-alive so shutdown finishes immediately)
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
     let health_url = format!("http://{addr}/health");
     let mut health_body = String::new();
-    for _ in 0..20 {
-        if let Ok(resp) = client.get(&health_url).send().await
+    for _ in 0..60 {
+        if let Ok(resp) = client
+            .get(&health_url)
+            .header(reqwest::header::CONNECTION, "close")
+            .send()
+            .await
             && resp.status().is_success()
         {
             health_body = resp.text().await.unwrap();

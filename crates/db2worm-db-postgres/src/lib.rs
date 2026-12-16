@@ -88,6 +88,48 @@ mod tests {
         assert_eq!(plan.wal_segments.len(), 4);
         assert_eq!(plan.covered_until_utc, utc(2, 30));
 
+        // Extra WAL segment on another timeline (2) is ignored; stopping early when target already covered works!
+        let mut wals_with_extra = wals.clone();
+        wals_with_extra.push(PgWalSegmentInfo {
+            file_name: "0000000200000001000000FE".to_string(),
+            path: "wal/tl2".to_string(),
+            archived_at_utc: utc(2, 5),
+        });
+        wals_with_extra.push(PgWalSegmentInfo {
+            file_name: "000000010000000200000002".to_string(),
+            path: "wal/02".to_string(),
+            archived_at_utc: utc(2, 45),
+        });
+        let early = resolve_pg_pitr_chain(
+            std::slice::from_ref(&base),
+            &wals_with_extra,
+            Some(utc(2, 15)),
+        )
+        .unwrap();
+        assert_eq!(early.wal_segments.len(), 3);
+        assert_eq!(early.covered_until_utc, utc(2, 15));
+
+        // Requesting a time beyond latest WAL MUST return TargetTimeNotCovered!
+        assert!(matches!(
+            resolve_pg_pitr_chain(std::slice::from_ref(&base), &wals, Some(utc(3, 0))),
+            Err(PgError::TargetTimeNotCovered { .. })
+        ));
+
+        // Missing WAL inside basebackup start..=stop range MUST fail with WalGapDetected!
+        let missing_start = vec![wals[1].clone(), wals[2].clone()];
+        assert!(matches!(
+            resolve_pg_pitr_chain(std::slice::from_ref(&base), &missing_start, None),
+            Err(PgError::WalGapDetected { timeline: 1, .. })
+        ));
+
+        // Timeline mismatch between base.timeline_id and start_wal / stop_wal MUST fail!
+        let mut wrong_tl = base.clone();
+        wrong_tl.timeline_id = 9;
+        assert!(matches!(
+            resolve_pg_pitr_chain(&[wrong_tl], &wals, None),
+            Err(PgError::InvalidWalFilename(_))
+        ));
+
         // Remove middle segment 000000010000000200000000 -> MUST fail with WalGapDetected!
         let broken = vec![wals[0].clone(), wals[1].clone(), wals[3].clone()];
         let err = resolve_pg_pitr_chain(std::slice::from_ref(&base), &broken, None).unwrap_err();

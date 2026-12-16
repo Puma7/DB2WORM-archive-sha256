@@ -286,5 +286,72 @@ mod tests {
 
         // Suppress unused warning on full_path.
         assert!(full_path.exists());
+
+        // Edge-case audit coverage: invalid manifest, missing archive, stuck `.part`, quota, low server free space, missing required DB
+        let bad_dir = nas.join("edge").join("FULL");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("broken.7z.manifest.json"), b"{not-json").unwrap();
+        std::fs::write(bad_dir.join("stuck.7z.part"), b"partial").unwrap();
+
+        let missing_arch_manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "edge".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: Utc::now() - chrono::Duration::hours(48),
+            created_at_epoch: (Utc::now() - chrono::Duration::hours(48)).timestamp(),
+            archive_file_name: "gone.7z".to_string(),
+            archive_size_bytes: 100,
+            archive_sha256: "b".repeat(64),
+            original_file_name: "edge.bak".to_string(),
+            original_size_bytes: 200,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: GIB,
+            worm_level_at_upload: WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.1".to_string(),
+        };
+        std::fs::write(
+            bad_dir.join(missing_arch_manifest.manifest_file_name()),
+            missing_arch_manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        let strict_cfg = WatchConfig {
+            backup_root: nas.clone(),
+            state_dir: tmp.path().join("state2"),
+            required_databases: vec!["edge".to_string(), "never_backed_up".to_string()],
+            check_logs: false,
+            max_full_age_hours: 24,
+            max_stuck_part_age_hours: -1,
+            quota_bytes: 10,
+            max_usage_percent: 50,
+            min_server_free_bytes: 500 * GIB,
+            ..Default::default()
+        };
+        let r5 = run_nas_audit(&strict_cfg, Utc::now()).unwrap();
+        assert!(!r5.healthy);
+        assert!(r5.problems.iter().any(|p| p.contains("Invalid manifest")));
+        assert!(
+            r5.problems
+                .iter()
+                .any(|p| p.contains("Missing backup archive"))
+        );
+        assert!(
+            r5.problems
+                .iter()
+                .any(|p| p.contains("Stuck partial upload"))
+        );
+        assert!(r5.problems.iter().any(|p| p.contains("never_backed_up")));
+        assert!(r5.problems.iter().any(|p| p.contains("NAS backup quota")));
+        assert!(
+            r5.problems
+                .iter()
+                .any(|p| p.contains("Backup server free space"))
+        );
     }
 }
