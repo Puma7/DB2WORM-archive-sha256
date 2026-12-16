@@ -122,9 +122,9 @@ flowchart TB
 ## 6. Phased Roadmap
 
 * **Phase 0 (Done — `0.1.0-poc`):** 6-crate Rust workspace (`core`, `archiver`, `tailscale`, `storage`, `db-mssql`, `cli`), PoC CLI, CI with coverage & mutation gates.
-* **Phase 1 (Foundation):** `db2wormd` (Windows Service), SQLite catalog + manifest reconstruction, compact embedded Web UI (Askama + HTMX, `en`/`de`, Light/Dark, minimal setup wizard & status dashboard).
-* **Phase 2 (Backup Core):** MS SQL (SQL Login + Windows Auth) `FULL`/`DIFF`/`LOG` + `VERIFYONLY` + 7-Zip + Pure-Rust SMB3 + active WORM probe + Tailscale gate + guided cutover.
-* **Phase 3 (Watcher & Operations):** Independent NAS container `db2worm-watch`, LSN gap auditing, storage forecast, dependency-aware retention, smart alerting + Dead-Man's-Switch.
-* **Phase 4 (Restore & V1.0):** Graphical PITR restore wizard (`STOPAT`), portable `db2worm-restore`, automated restore tests, full Docker E2E & chaos suite, signed Windows installer with hash-verified 7-Zip.
-* **Phase 5 (V2.0):** Linux (`systemd`, `.deb`/`.rpm`), PostgreSQL (`pg_dump` + `pg_basebackup`/WAL PITR), S3 Object Lock (Compliance Mode).
-* **Phase 6 (V3.0):** Ubiquiti UniFi Drive (ENAS WORM vs. UNAS snapshot mode), TrueNAS, USB offline target.
+* **Phase 1 (Done — `1.0.0-rc.1`):** `db2wormd` (Windows Service SCM + Linux `systemd`), SQLite WAL catalog + NAS manifest reconstruction (`db2worm-catalog`), compact embedded Web UI (Askama + HTMX, `en`/`de`, Light default + Dark mode, Overview, Restore, searchable History, Settings, CSV/TOML export).
+* **Phase 2 (Done — `1.0.0-rc.1`):** MS SQL (SQL Login + Windows Auth) `FULL`/`DIFF`/`LOG` + `VERIFYONLY` + 7-Zip + Pure-Rust SMB3 + active WORM probe + Tailscale gate + deterministic UTC scheduler & 3-step `CutoverStateMachine` with automatic rollback.
+* **Phase 3 (Done — `1.0.0-rc.1`):** Independent NAS container `db2worm-watch` (`Dockerfile`), `(path, size, mtime)`-validated SHA-256 & LSN gap auditing, storage capacity forecast, WORM- & chain-aware retention, smart alerting (`db2worm-notify`) with dedup, recovery & Dead-Man's-Switch.
+* **Phase 4 (Done — `1.0.0-rc.1`):** Graphical PITR restore assistant (`STOPAT`), portable zero-SQLite `db2worm-restore`, offline E2E & chaos test suite (`e2e_chaos.rs`), and multi-system Docker test harness (`docker/docker-compose.test.yml`). *(Remaining for signed `1.0.0` GA release: code-signed MSI installer bundling hash-verified 7-Zip and live multi-version SQL Server CI soak tests.)*
+* **Phase 5 (Done — `1.0.0-rc.1`):** Linux `systemd` unit generation, PostgreSQL adapter (`db2worm-db-postgres`: `pg_dump`/`pg_basebackup`/WAL wraparound & gap-detecting PITR), and Pure-Rust AWS SigV4 `S3ObjectLockBackend` (Compliance Mode).
+* **Phase 6 (Done — `1.0.0-rc.1`):** Honest multi-vendor `NasVendorProfile` presets covering Synology WriteOnce, Ubiquiti UniFi Drive (ENAS WORM vs. UNAS honestly clamped to `SnapshotProtected`), TrueNAS, S3 Object Lock, Generic SMB, and Local/USB offline targets.

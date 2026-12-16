@@ -1,76 +1,81 @@
 # DB2WORM
 
-Lightweight, hardened open-source backup client written in **Rust** for **Microsoft SQL Server** (V1) and **PostgreSQL** (V2), targeting **WORM-capable NAS storage** (e.g., Synology WriteOnce, later S3 Object Lock & Ubiquiti UniFi ENAS) over **Tailscale** or an air-gapped LAN — with zero cloud subscription required.
+Lightweight, hardened open-source backup client written in **Rust** for **Microsoft SQL Server** and **PostgreSQL**, targeting **WORM-capable NAS & S3 storage** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi Drive ENAS/UNAS, TrueNAS, Generic SMB3, Local/USB) over **Tailscale** or an air-gapped **Offline LAN** — with zero cloud subscription required.
 
-> **Status:** Phase 0 — Technical Proof of Concept (`0.1.0-poc`)
+> **Status:** `1.0.0-rc.1` — All roadmap phases (0–6) implemented in a 12-crate Rust workspace
 > **License:** MIT (`Copyright (c) 2026 Puma7`)
 > **Primary Language:** English (`en`), with German (`de`) fallback
-> **Architecture & Standards:** [docs/MASTERPLAN.md](docs/MASTERPLAN.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG.md](CHANGELOG.md)
+> **Architecture & Standards:** [docs/MASTERPLAN.md](docs/MASTERPLAN.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG.md](CHANGELOG.md) · [docker/README.md](docker/README.md)
 
 ## Core Promise
 
 Always know — with automated proof — the exact point in time your databases can actually be restored to, stored immutably on your own hardware without cloud lock-in.
 
-## Workspace Architecture (Phase 0)
+## Binaries & Workspace Architecture
+
+### Three Focused Production Binaries (+ PoC Diagnostic CLI)
+
+| Binary | Crate | Purpose |
+|---|---|---|
+| **`db2wormd`** | `db2worm-daemon` | Background backup daemon (`Windows Service` SCM & Linux `systemd`) with embedded local Web UI (`Askama + HTMX`, `en`/`de`, Light default + Dark mode), UTC scheduler, 3-step cutover guard, and CSV/TOML export |
+| **`db2worm-watch`** | `db2worm-watch` | Independent NAS watcher binary & multi-stage Synology Docker image: verifies SHA-256 checksums, MS SQL LSN chains, WORM read-only lock status, quota & freshness — alerting even if the DB server dies |
+| **`db2worm-restore`** | `db2worm-restore` | Portable zero-install disaster-recovery CLI: reconstructs timelines directly from NAS manifests without SQLite, verifies SHA-256, decrypts `.7z` chains, and emits safe `STOPAT` + `DBCC CHECKDB` T-SQL scripts |
+| **`db2worm-poc`** | `db2worm-cli` | Live diagnostic & pre-flight CLI (`self-test`, `check-tailscale`, `test-7z`, `test-smb`, `test-mssql`) |
+
+### Supporting Library Crates
 
 | Crate | Responsibility |
 |---|---|
-| `db2worm-core` | Single source of truth: domain types, `BackupManifest`, 4-level `WormProtectionLevel`, `OperationId` + actionable errors, `en`/`de` i18n catalog, streaming SHA-256, dynamic `DiskGuard` |
-| `db2worm-archiver` | Hash-verified official 7-Zip wrapper (`7z.exe` / `7zz`) with AES-256 + header encryption (`-mhe=on`), CPU thread limit, and low process priority |
-| `db2worm-tailscale` | Tailscale pre-flight gate (`tailscale status --json`, tailnet IP check, peer online, key-expiry warnings, Windows Unattended Mode) + `OfflineLan` profile |
-| `db2worm-storage` | `StorageBackend` trait, Pure-Rust SMB3 (`smb`, zero OS mounts), WORM-safe atomic upload (`.part` -> rename -> `.manifest.json`), circuit breaker (`>= 3` stuck `.part`), active WORM probe, manifest reconstruction |
-| `db2worm-db-mssql` | MS SQL adapter (`tiberius-ng` with SQL Login & Windows Auth + named instances), `BACKUP` + `RESTORE VERIFYONLY`, column-name `HEADERONLY`, LSN restore chain resolver (including empty quiet-night logs & gap detection) |
-| `db2worm-cli` | Phase-0 PoC CLI (`db2worm-poc`) to verify every live integration against your own NAS and SQL Server |
+| `db2worm-core` | Single source of truth: `BackupManifest` (`schema_version = 1`), 4-level `WormProtectionLevel`, `SecretString` (`zeroize`), `OperationId` (`ULID`), `ActionableError`, `AuditEvent`, `en`/`de` i18n catalog, streaming SHA-256, dynamic `DiskGuard` |
+| `db2worm-archiver` | Hash-verified official 7-Zip wrapper (`7z.exe` / `7zz`) with AES-256 + header encryption (`-mhe=on`), CPU thread cap, and low process priority |
+| `db2worm-tailscale` | Tailscale pre-flight gate (`tailscale status --json`, `100.64.0.0/10` + `fd7a:115c:a1e0::/48`, peer online, key-expiry warnings, Windows Unattended Mode) + `OfflineLan` profile |
+| `db2worm-storage` | `StorageBackend` trait, Pure-Rust SMB3 (`smb`, zero OS mount), Pure-Rust AWS SigV4 `S3ObjectLockBackend`, 7 honest `NasVendorProfile` presets (Synology, UniFi ENAS vs. UNAS, TrueNAS, S3, Generic SMB, Local/USB), atomic `.part` upload protocol, circuit breaker (`>= 3` locked `.part`), active WORM probe, SQLite-free manifest reconstruction |
+| `db2worm-db-mssql` | MS SQL adapter (`tiberius-ng` with SQL Login, Windows Integrated Auth & `SqlBrowser` named instances), `BACKUP` + `RESTORE VERIFYONLY` + column-name `HEADERONLY`, LSN restore chain resolver (including quiet-night empty logs `FirstLSN == LastLSN` & gap detection) |
+| `db2worm-db-postgres` | PostgreSQL adapter (`pg_dump -Fc -Z 0`, `pg_dumpall --globals-only`, `pg_restore --list`, `pg_basebackup` + `pg_verifybackup`, env-only `PGPASSWORD`) + WAL segment wraparound (`0xFF -> 0x00`) & gap-detecting PITR chain resolver |
+| `db2worm-catalog` | SQLite WAL working catalog (`schema_migrations` v1), total-server-loss NAS manifest reconstruction, storage exhaustion forecast, and WORM- & chain-aware retention planner |
+| `db2worm-notify` | SMTP/TLS (`lettre`), Webhooks, Dead-Man's-Switch (`PING_URL`), number-normalizing SHA-256 alert deduplication, reminder interval, automatic ALL CLEAR recovery, and night-window awareness |
 
 ## Quickstart
 
 ```powershell
-# Format check & strict Clippy
+# Format check, strict Clippy (-D warnings, #![forbid(unsafe_code)]), and full test + E2E chaos suite
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-
-# Run full workspace unit & integration tests (includes real 7-Zip roundtrip if 7-Zip is installed)
 cargo test --workspace
 
-# Run offline end-to-end PoC self-test (no NAS or SQL Server needed)
+# Run offline end-to-end self-test
 cargo run -p db2worm-cli -- self-test
+
+# Initialize starter config and start the local daemon + Web UI (http://127.0.0.1:8742)
+cargo run -p db2worm-daemon -- init-config --output .\db2worm.toml
+cargo run -p db2worm-daemon -- serve --config .\db2worm.toml
+
+# Generate hardened Linux systemd unit or Windows Service (sc.exe) setup commands
+cargo run -p db2worm-daemon -- print-systemd
+cargo run -p db2worm-daemon -- print-windows-service
+
+# Scan a NAS backup folder with portable zero-SQLite disaster recovery
+cargo run -p db2worm-restore -- --local-dir .\nas-root scan
 ```
+
+### Multi-System Docker Test Environment
+
+See [docker/README.md](docker/README.md) and [docker/docker-compose.test.yml](docker/docker-compose.test.yml) to spin up real local **MS SQL Server 2022**, **PostgreSQL 17**, **Samba SMB3**, and the **`db2worm-watch`** container.
 
 ### Coverage & Mutation Testing Gates
 
-DB2WORM enforces **>= 95 % overall coverage**, **100 % critical-path coverage**, and **mutation testing** in CI (`.github/workflows/ci.yml`). To run them locally:
+DB2WORM enforces **>= 95 % coverage on core/logic modules**, **100 % critical-path coverage**, and **mutation testing** in GitHub Actions (`.github/workflows/ci.yml`). To run them locally:
 
 ```powershell
-# One-time local install
 rustup component add llvm-tools-preview
 cargo install cargo-llvm-cov cargo-mutants
 
-# Measure coverage
 cargo llvm-cov --workspace --fail-under-lines 95
-
-# Run mutation tests on critical crates
-cargo mutants -p db2worm-core -p db2worm-tailscale -p db2worm-storage -p db2worm-db-mssql
-```
-
-### Live Infrastructure PoC Commands
-
-```powershell
-# 1. Tailscale pre-flight check against your NAS
-cargo run -p db2worm-cli -- check-tailscale --target-ip 100.64.0.10
-
-# 2. Hash-verified 7-Zip AES-256 (-mhe=on) roundtrip test
-cargo run -p db2worm-cli -- test-7z --input .\README.md
-
-# 3. Pure-Rust SMB3 atomic upload & optional WORM probe
-$env:DB2WORM_SMB_PASSWORD = "YOUR_NAS_PASSWORD"
-cargo run -p db2worm-cli -- test-smb --unc "\\100.64.0.10\sqlbackup" --username sqlbackup --subdir "db2worm-poc" --worm-probe-wait-secs 620
-
-# 4. MS SQL Server discovery, service accounts, foreign-backup check, and optional backup+verify
-cargo run -p db2worm-cli -- test-mssql --host 127.0.0.1 --instance WAWI --windows-auth
+cargo mutants -p db2worm-core -p db2worm-storage -p db2worm-db-mssql -p db2worm-db-postgres -p db2worm-catalog -p db2worm-notify -p db2worm-daemon
 ```
 
 ---
 
 ### Kurzübersicht (Deutsch / Fallback)
 
-**DB2WORM** ist ein schlanker, gehärteter Open-Source-Backup-Client in **Rust** für **Microsoft SQL Server** (V1) und **PostgreSQL** (V2) auf **WORM-NAS-Speicher** (z. B. Synology WriteOnce) über **Tailscale** oder lokales Offline-LAN — ohne Cloud-Abo. Hauptsprache des Projekts ist Englisch (`en`), Deutsch (`de`) wird als zweite Sprache unterstützt. Details zu Architektur und Standards finden sich in [docs/MASTERPLAN.md](docs/MASTERPLAN.md) und [AGENTS.md](AGENTS.md).
+**DB2WORM** ist ein kompakter, gehärteter Open-Source-Backup-Client in **Rust** für **Microsoft SQL Server** und **PostgreSQL** auf **WORM-NAS- & S3-Speicher** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi ENAS/UNAS, TrueNAS, generisches SMB3, lokal/USB) über **Tailscale** oder lokales Offline-LAN — komplett ohne Cloud-Abo. Hauptsprache des Projekts ist Englisch (`en`), Deutsch (`de`) wird in CLI, Fehlermeldungen und der eingebetteten Weboberfläche (`db2wormd`, Hellmodus als Standard + Dunkelmodus) als zweite Sprache unterstützt. Details zu Architektur, Testmatrix und Standards finden sich in [docs/MASTERPLAN.md](docs/MASTERPLAN.md), [docker/README.md](docker/README.md) und [AGENTS.md](AGENTS.md).
