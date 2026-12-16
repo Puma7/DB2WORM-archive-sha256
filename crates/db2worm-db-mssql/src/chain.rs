@@ -104,25 +104,24 @@ pub fn resolve_restore_chain(
         .collect();
     candidate_logs.sort_by_key(|h| (h.first_lsn, h.last_lsn, h.backup_finish_utc));
 
-    // O(N log N) sweep using a monotonic scan cursor + max-heap for advancing logs + map for quiet-night logs.
-    let mut scan_idx = 0usize;
+    // O(N log N) sweep using a peekable iterator + max-heap for advancing logs + map for quiet-night logs.
+    let mut log_iter = candidate_logs.iter().enumerate().peekable();
     let mut advancing_heap: std::collections::BinaryHeap<(u128, usize)> =
         std::collections::BinaryHeap::new();
     let mut quiet_by_lsn: std::collections::HashMap<u128, std::collections::VecDeque<usize>> =
         std::collections::HashMap::new();
 
     while covered_until < limit {
-        while scan_idx < candidate_logs.len() && candidate_logs[scan_idx].first_lsn <= current_lsn {
-            let h = candidate_logs[scan_idx];
-            if h.last_lsn > h.first_lsn {
-                advancing_heap.push((h.last_lsn, scan_idx));
-            } else if h.first_lsn == h.last_lsn {
-                quiet_by_lsn
-                    .entry(h.first_lsn)
-                    .or_default()
-                    .push_back(scan_idx);
+        while let Some(&(idx, h)) = log_iter.peek() {
+            if h.first_lsn > current_lsn {
+                break;
             }
-            scan_idx += 1;
+            let _ = log_iter.next();
+            if h.last_lsn > h.first_lsn {
+                advancing_heap.push((h.last_lsn, idx));
+            } else if h.first_lsn == h.last_lsn {
+                quiet_by_lsn.entry(h.first_lsn).or_default().push_back(idx);
+            }
         }
 
         let mut chosen_idx: Option<usize> = None;
@@ -285,6 +284,55 @@ mod tests {
         let names: Vec<&str> = plan.steps.iter().map(|s| s.file_path.as_str()).collect();
         assert_eq!(names, vec!["full.bak", "diff.bak", "log1.trn", "log2.trn"]);
         assert_eq!(plan.covered_until_utc, utc(5, 25));
+
+        // Exact STOPAT boundary equal to log1 finish time stops BEFORE log2 (kills `<` -> `<=`)!
+        let exact = resolve_restore_chain(&headers, Some(utc(5, 15))).unwrap();
+        let exact_names: Vec<&str> = exact.steps.iter().map(|s| s.file_path.as_str()).collect();
+        assert_eq!(exact_names, vec!["full.bak", "diff.bak", "log1.trn"]);
+
+        // DIFF guards: future DIFF after limit, wrong fork DIFF, wrong base GUID DIFF MUST all be rejected!
+        let mut wrong_fork_diff = hdr(
+            "diff_wrong_fork.bak",
+            BackupKind::Diff,
+            230,
+            240,
+            utc(5, 6),
+            "g-diff-wf",
+            Some("g-full"),
+        );
+        wrong_fork_diff.recovery_fork_id = "fork-other".to_string();
+        let wrong_base_diff = hdr(
+            "diff_wrong_base.bak",
+            BackupKind::Diff,
+            230,
+            245,
+            utc(5, 7),
+            "g-diff-wb",
+            Some("g-other-full"),
+        );
+        let future_diff = hdr(
+            "diff_future.bak",
+            BackupKind::Diff,
+            400,
+            450,
+            utc(6, 0),
+            "g-diff-fut",
+            Some("g-full"),
+        );
+        let mut guarded = headers.clone();
+        guarded.push(wrong_fork_diff);
+        guarded.push(wrong_base_diff);
+        guarded.push(future_diff);
+        let plan_guarded = resolve_restore_chain(&guarded, Some(utc(5, 20))).unwrap();
+        let guarded_names: Vec<&str> = plan_guarded
+            .steps
+            .iter()
+            .map(|s| s.file_path.as_str())
+            .collect();
+        assert_eq!(
+            guarded_names,
+            vec!["full.bak", "diff.bak", "log1.trn", "log2.trn"]
+        );
     }
 
     #[test]

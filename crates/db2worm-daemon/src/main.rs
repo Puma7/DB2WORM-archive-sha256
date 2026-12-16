@@ -256,6 +256,29 @@ mod tests {
         assert!(due_actions_at(&sched, OperatingMode::Production, before_log_offset).is_empty());
         let sat_no_restore_test = Utc.with_ymd_and_hms(2026, 12, 19, 6, 5, 0).unwrap();
         assert!(due_actions_at(&sched, OperatingMode::Test, sat_no_restore_test).is_empty());
+
+        // Asymmetric log offset (3 with interval 10) kills `(minute - offset)` vs `(minute + offset)` mutant!
+        let asym = ScheduleConfig {
+            log_offset_minute: 3,
+            log_interval_minutes: 10,
+            ..Default::default()
+        };
+        assert_eq!(
+            due_actions_at(
+                &asym,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 9, 13, 0).unwrap(),
+            ),
+            vec![ScheduledAction::Log]
+        );
+        assert!(
+            due_actions_at(
+                &asym,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 9, 17, 0).unwrap(),
+            )
+            .is_empty()
+        );
     }
 
     #[test]

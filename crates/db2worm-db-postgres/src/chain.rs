@@ -97,11 +97,12 @@ pub fn resolve_pg_pitr_chain(
     let mut covered_until = base.finished_at_utc;
 
     // 1) Require every WAL segment from start_wal through stop_wal (mandatory for consistent basebackup recovery).
-    loop {
+    let mut reached_stop = false;
+    for _ in 0..=wal_segments.len() {
         let Some(seg) = wal_by_coords.get(&cur) else {
             let next_avail = timeline_wals
                 .iter()
-                .find(|(c, _)| *c > cur)
+                .find(|(c, _)| cur.cmp(c).is_lt())
                 .map_or_else(|| "<none>".to_string(), |(_, w)| w.file_name.clone());
             return Err(PgError::WalGapDetected {
                 timeline: base.timeline_id,
@@ -112,21 +113,33 @@ pub fn resolve_pg_pitr_chain(
         chosen.push((*seg).clone());
         covered_until = covered_until.max(seg.archived_at_utc);
         if cur == (stop_tl, stop_log, stop_seg) {
+            reached_stop = true;
             break;
         }
         cur = next_wal_coords(cur.0, cur.1, cur.2);
     }
+    if !reached_stop {
+        return Err(PgError::WalGapDetected {
+            timeline: base.timeline_id,
+            expected: format_wal_filename(cur.0, cur.1, cur.2),
+            next_available: "<none>".to_string(),
+        });
+    }
 
     // 2) Walk contiguous WAL segments beyond stop_wal up to limit (or latest contiguous WAL).
     let mut next_cur = next_wal_coords(cur.0, cur.1, cur.2);
-    while covered_until < limit {
+    for _ in 0..=wal_segments.len() {
+        if covered_until >= limit {
+            break;
+        }
         if let Some(seg) = wal_by_coords.get(&next_cur) {
             chosen.push((*seg).clone());
             covered_until = covered_until.max(seg.archived_at_utc);
             next_cur = next_wal_coords(next_cur.0, next_cur.1, next_cur.2);
         } else {
             // If a later WAL exists on this timeline beyond a missing segment, fail with WalGapDetected!
-            if let Some((_, detached)) = timeline_wals.iter().find(|(c, _)| *c > next_cur) {
+            if let Some((_, detached)) = timeline_wals.iter().find(|(c, _)| next_cur.cmp(c).is_lt())
+            {
                 return Err(PgError::WalGapDetected {
                     timeline: base.timeline_id,
                     expected: format_wal_filename(next_cur.0, next_cur.1, next_cur.2),
