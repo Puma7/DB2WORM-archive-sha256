@@ -11,6 +11,7 @@ env:
 
 jobs:
   check-and-test:
+    name: Build, Lint & Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -36,3 +37,60 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+      - name: Run Phase-0 end-to-end self-test
+        run: cargo run -p db2worm-cli -- self-test
+
+  coverage:
+    name: Coverage Gate (>=95% core/logic)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with llvm-tools
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install 7-Zip
+        run: sudo apt-get update && sudo apt-get install -y 7zip
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Enforce >= 95% line coverage on testable core/logic modules
+        # Live-network I/O glue (smb3.rs, mssql client.rs, CLI main.rs) is excluded here
+        # until Docker MS SQL + Samba E2E test containers are added in Phase 2/4.
+        run: >
+          cargo llvm-cov --workspace
+          --ignore-filename-regex '(smb3\.rs|db2worm-db-mssql/src/client\.rs|db2worm-cli/src/main\.rs)$'
+          --fail-under-lines 95
+          --summary-only
+
+  mutation-tests:
+    name: Mutation Testing (critical modules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@cargo-mutants
+
+      - name: Run mutation tests on critical domain & recovery modules
+        run: >
+          cargo mutants
+          -p db2worm-core
+          -p db2worm-tailscale
+          -p db2worm-storage
+          -p db2worm-db-mssql
+          --file crates/db2worm-core/src/manifest.rs
+          --file crates/db2worm-core/src/hash.rs
+          --file crates/db2worm-core/src/i18n.rs
+          --file crates/db2worm-core/src/observability.rs
+          --file crates/db2worm-storage/src/protocol.rs
+          --file crates/db2worm-storage/src/backend.rs
+          --file crates/db2worm-db-mssql/src/chain.rs
+          --timeout 60
