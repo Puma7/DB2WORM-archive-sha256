@@ -1,0 +1,290 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use chrono::Utc;
+use clap::Parser;
+use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
+use db2worm_notify::{NotificationMessage, Notifier, NotifyConfig};
+use db2worm_watch::{WatchConfig, run_nas_audit};
+use tracing::error;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "db2worm-watch",
+    version,
+    about = "DB2WORM independent NAS watcher: verifies SHA-256, LSN chains, WORM status, and alerts independently"
+)]
+struct Cli {
+    #[arg(long, env = "DB2WORM_BACKUP_ROOT", default_value = "/backups/DB2WORM")]
+    backup_root: PathBuf,
+    #[arg(long, env = "DB2WORM_STATE_DIR", default_value = "/state")]
+    state_dir: PathBuf,
+    #[arg(long, env = "DB2WORM_REQUIRED_DBS", value_delimiter = ',')]
+    required_dbs: Vec<String>,
+    #[arg(long, default_value_t = 26)]
+    max_full_age_hours: i64,
+    #[arg(long, default_value_t = 45)]
+    max_log_age_minutes: i64,
+    #[arg(long, default_value_t = false)]
+    check_logs: bool,
+    #[arg(long, default_value_t = 0)]
+    quota_gb: u64,
+    #[arg(long, default_value_t = 85)]
+    max_usage_percent: u8,
+    #[arg(long, env = "DB2WORM_WEBHOOK_URL")]
+    webhook_url: Option<String>,
+    #[arg(long, env = "DB2WORM_PING_URL")]
+    ping_url: Option<String>,
+    #[arg(long, default_value = "en")]
+    lang: String,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let locale = Locale::parse_or_default(&cli.lang);
+    let cfg = WatchConfig {
+        backup_root: cli.backup_root,
+        state_dir: cli.state_dir,
+        required_databases: cli.required_dbs,
+        max_full_age_hours: cli.max_full_age_hours,
+        max_log_age_minutes: cli.max_log_age_minutes,
+        check_logs: cli.check_logs,
+        quota_bytes: cli.quota_gb.saturating_mul(db2worm_core::GIB),
+        max_usage_percent: cli.max_usage_percent,
+        ..Default::default()
+    };
+
+    let notify_cfg = NotifyConfig {
+        smtp: None,
+        webhook_urls: cli.webhook_url.into_iter().collect(),
+        dead_man_switch_url: cli.ping_url,
+        reminder_hours: cfg.reminder_hours,
+    };
+
+    match run_nas_audit(&cfg, Utc::now()) {
+        Ok(report) => {
+            if let Ok(json) = serde_json::to_string_pretty(&report) {
+                println!("{json}");
+            }
+            if let Ok(notifier) = Notifier::new(notify_cfg) {
+                if report.healthy {
+                    let _ = notifier.ping_dead_man_switch(report.operation_id).await;
+                    if report.alert_decision == "send_recovery" {
+                        let _ = notifier
+                            .dispatch(&NotificationMessage {
+                                operation_id: report.operation_id,
+                                severity: "RECOVERY".to_string(),
+                                title: "ALL CLEAR: DB2WORM backups healthy".to_string(),
+                                body: format!(
+                                    "All {} manifests verified cleanly on NAS.",
+                                    report.manifests_total
+                                ),
+                            })
+                            .await;
+                    }
+                } else if matches!(
+                    report.alert_decision.as_str(),
+                    "send_new_alert" | "send_reminder"
+                ) {
+                    let _ = notifier
+                        .dispatch(&NotificationMessage {
+                            operation_id: report.operation_id,
+                            severity: "CRITICAL".to_string(),
+                            title: "DB2WORM NAS audit detected backup problems".to_string(),
+                            body: report.problems.join("\n"),
+                        })
+                        .await;
+                }
+            }
+            if report.healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            let op_id = OperationId::new();
+            let actionable = ActionableError::new(
+                op_id,
+                "E_WATCH_AUDIT",
+                err.to_string(),
+                translate(locale, MessageKey::NextStepCheckWormConfig),
+            );
+            error!("{actionable}");
+            eprintln!("{actionable}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use chrono::Utc;
+    use db2worm_core::{
+        BackupId, BackupKind, BackupManifest, DatabaseEngine, GIB, MANIFEST_SCHEMA_VERSION,
+        MsSqlLsnMetadata, WormProtectionLevel, sha256_file,
+    };
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn write_backup(
+        root: &std::path::Path,
+        db: &str,
+        kind: BackupKind,
+        name: &str,
+        bytes: &[u8],
+        lsn: Option<MsSqlLsnMetadata>,
+    ) -> std::path::PathBuf {
+        let dir = root.join(db).join(kind.as_str());
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join(name);
+        std::fs::write(&archive, bytes).unwrap();
+        let (sha, len) = sha256_file(&archive).unwrap();
+        let now = Utc::now();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: db.to_string(),
+            backup_kind: kind,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: name.to_string(),
+            archive_size_bytes: len,
+            archive_sha256: sha,
+            original_file_name: "orig.bak".to_string(),
+            original_size_bytes: len,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 200 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: lsn,
+            tool_version: "1.0.0-rc.1".to_string(),
+        };
+        std::fs::write(
+            dir.join(manifest.manifest_file_name()),
+            manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        archive
+    }
+
+    #[test]
+    fn watcher_detects_healthy_backups_tampered_checksum_and_lsn_gaps() {
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let state = tmp.path().join("state");
+
+        let full_lsn = MsSqlLsnMetadata {
+            first_lsn: "100".to_string(),
+            last_lsn: "120".to_string(),
+            checkpoint_lsn: "100".to_string(),
+            database_backup_lsn: "100".to_string(),
+            backup_set_guid: "g-full".to_string(),
+            differential_base_guid: None,
+            recovery_fork_id: "fork-1".to_string(),
+            is_damaged: false,
+        };
+        let log1_lsn = MsSqlLsnMetadata {
+            first_lsn: "120".to_string(),
+            last_lsn: "150".to_string(),
+            checkpoint_lsn: "120".to_string(),
+            database_backup_lsn: "100".to_string(),
+            backup_set_guid: "g-l1".to_string(),
+            differential_base_guid: None,
+            recovery_fork_id: "fork-1".to_string(),
+            is_damaged: false,
+        };
+
+        let full_path = write_backup(
+            &nas,
+            "eazybusiness",
+            BackupKind::Full,
+            "full_1.7z",
+            b"valid-full",
+            Some(full_lsn),
+        );
+        write_backup(
+            &nas,
+            "eazybusiness",
+            BackupKind::Log,
+            "log_1.7z",
+            b"valid-log",
+            Some(log1_lsn),
+        );
+
+        let cfg = WatchConfig {
+            backup_root: nas.clone(),
+            state_dir: state.clone(),
+            required_databases: vec!["eazybusiness".to_string()],
+            check_logs: true,
+            ..Default::default()
+        };
+
+        let r1 = run_nas_audit(&cfg, Utc::now()).unwrap();
+        assert!(r1.healthy, "unexpected problems: {:?}", r1.problems);
+        assert_eq!(r1.manifests_total, 2);
+        assert_eq!(r1.manifests_verified_now, 2);
+
+        // Second run uses verification cache (0 re-hashed).
+        let r2 = run_nas_audit(&cfg, Utc::now()).unwrap();
+        assert!(r2.healthy);
+        assert_eq!(r2.manifests_verified_now, 0);
+
+        // Add a detached log creating an LSN gap (200..250 missing 150..200)!
+        let gap_lsn = MsSqlLsnMetadata {
+            first_lsn: "200".to_string(),
+            last_lsn: "250".to_string(),
+            checkpoint_lsn: "200".to_string(),
+            database_backup_lsn: "100".to_string(),
+            backup_set_guid: "g-l3".to_string(),
+            differential_base_guid: None,
+            recovery_fork_id: "fork-1".to_string(),
+            is_damaged: false,
+        };
+        write_backup(
+            &nas,
+            "eazybusiness",
+            BackupKind::Log,
+            "log_3.7z",
+            b"detached-log",
+            Some(gap_lsn),
+        );
+        let r3 = run_nas_audit(&cfg, Utc::now()).unwrap();
+        assert!(!r3.healthy);
+        assert!(r3.problems.iter().any(|p| p.contains("LSN gap")));
+        assert_eq!(r3.alert_decision, "send_new_alert");
+
+        // Corrupt a fresh manifest archive -> SHA-256 mismatch detected!
+        let bad_path = write_backup(
+            &nas,
+            "otherdb",
+            BackupKind::Full,
+            "corrupt.7z",
+            b"orig",
+            None,
+        );
+        std::fs::write(&bad_path, b"TAMPERED").unwrap();
+        let r4 = run_nas_audit(&cfg, Utc::now()).unwrap();
+        assert!(
+            r4.problems
+                .iter()
+                .any(|p| p.contains("SHA-256 checksum MISMATCH"))
+        );
+
+        // Suppress unused warning on full_path.
+        assert!(full_path.exists());
+    }
+}
