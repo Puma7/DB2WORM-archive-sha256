@@ -1,0 +1,420 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
+use db2worm_daemon::{
+    DaemonConfig, render_systemd_unit, render_windows_service_commands, run_daemon_server,
+    service::start_windows_service,
+};
+use tokio::sync::watch;
+use tracing::{error, info};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "db2wormd",
+    version,
+    about = "DB2WORM background backup daemon with embedded local Web UI (en/de, light/dark)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Writes a default starter `db2worm.toml` configuration file.
+    InitConfig {
+        #[arg(long, default_value = "db2worm.toml")]
+        output: PathBuf,
+    },
+    /// Runs the background scheduler + embedded local Web UI (`127.0.0.1:8742`).
+    Serve {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+    },
+    /// Entrypoint invoked by the Windows Service Control Manager (SCM).
+    RunService {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+    },
+    /// Prints a hardened Linux systemd unit file for `db2wormd`.
+    PrintSystemd {
+        #[arg(long, default_value = "/usr/local/bin/db2wormd")]
+        binary: PathBuf,
+        #[arg(long, default_value = "/etc/db2worm/db2worm.toml")]
+        config: PathBuf,
+        #[arg(long, default_value = "/var/lib/db2worm")]
+        data_dir: PathBuf,
+    },
+    /// Prints copy/paste Windows Service (`sc.exe`) installation commands.
+    PrintWindowsService {
+        #[arg(long, default_value = r"C:\Program Files\DB2WORM\db2wormd.exe")]
+        binary: PathBuf,
+        #[arg(long, default_value = r"C:\ProgramData\DB2WORM\db2worm.toml")]
+        config: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let op_id = OperationId::new();
+
+    let result = match cli.command {
+        Commands::RunService { config } => start_windows_service(config),
+        other => match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(dispatch(other, op_id)),
+            Err(err) => Err(Box::new(err) as Box<dyn std::error::Error>),
+        },
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let actionable = ActionableError::new(
+                op_id,
+                "E_DAEMON",
+                err.to_string(),
+                translate(Locale::En, MessageKey::NextStepCheckLogs),
+            );
+            error!("{actionable}");
+            eprintln!("{actionable}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        Commands::InitConfig { output } => {
+            let cfg = DaemonConfig::default();
+            cfg.save(&output)?;
+            info!(operation_id = %op_id, path = %output.display(), "Starter db2worm.toml written");
+            println!("Wrote default configuration to {}", output.display());
+            Ok(())
+        }
+        Commands::Serve { config: cfg_path } => {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_tx.send(true);
+            });
+            run_daemon_server(cfg_path, op_id, shutdown_rx).await
+        }
+        Commands::RunService { .. } => Ok(()),
+        Commands::PrintSystemd {
+            binary,
+            config,
+            data_dir,
+        } => {
+            print!("{}", render_systemd_unit(&binary, &config, &data_dir));
+            Ok(())
+        }
+        Commands::PrintWindowsService { binary, config } => {
+            print!("{}", render_windows_service_commands(&binary, &config));
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use chrono::{TimeZone, Utc};
+    use db2worm_catalog::CatalogStore;
+    use db2worm_core::{
+        BackupId, BackupKind, BackupManifest, DatabaseEngine, GIB, MANIFEST_SCHEMA_VERSION,
+        MsSqlLsnMetadata, WormProtectionLevel,
+    };
+    use db2worm_daemon::{
+        AppState, ConfigError, CutoverError, CutoverPhase, CutoverPreconditions,
+        CutoverStateMachine, OperatingMode, ScheduleConfig, ScheduledAction, Theme, build_router,
+        due_actions_at,
+    };
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn config_validates_recovery_key_gate_and_roundtrips_toml() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig::default();
+        cfg.save(&path).unwrap();
+        let loaded = DaemonConfig::load(&path).unwrap();
+        assert_eq!(loaded.locale, Locale::En);
+        assert_eq!(loaded.theme, Theme::Light);
+        assert_eq!(loaded.mode, OperatingMode::Test);
+
+        // Production + encryption MUST fail until recovery_key_confirmed = true!
+        cfg.mode = OperatingMode::Production;
+        cfg.encrypt_archives = true;
+        cfg.recovery_key_confirmed = false;
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+
+        cfg.recovery_key_confirmed = true;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn scheduler_isolates_test_mode_and_fires_full_diff_log_in_production() {
+        let sched = ScheduleConfig::default();
+        let sun_full = Utc.with_ymd_and_hms(2026, 12, 20, 1, 5, 0).unwrap();
+        assert_eq!(
+            due_actions_at(&sched, OperatingMode::Test, sun_full),
+            vec![ScheduledAction::FullCopyOnly]
+        );
+        assert_eq!(
+            due_actions_at(&sched, OperatingMode::Production, sun_full),
+            vec![ScheduledAction::FullRegular, ScheduledAction::Log]
+        );
+
+        let sun_diff = Utc.with_ymd_and_hms(2026, 12, 20, 9, 5, 0).unwrap();
+        assert!(due_actions_at(&sched, OperatingMode::Test, sun_diff).is_empty());
+        assert_eq!(
+            due_actions_at(&sched, OperatingMode::Production, sun_diff),
+            vec![ScheduledAction::Diff, ScheduledAction::Log]
+        );
+
+        let sun_test = Utc.with_ymd_and_hms(2026, 12, 20, 6, 5, 0).unwrap();
+        assert_eq!(
+            due_actions_at(&sched, OperatingMode::Test, sun_test),
+            vec![ScheduledAction::RestoreTest]
+        );
+    }
+
+    #[test]
+    fn cutover_state_machine_enforces_preconditions_and_rolls_back_on_failure() {
+        let mut sm = CutoverStateMachine::default();
+        assert_eq!(sm.operating_mode(), OperatingMode::Test);
+
+        assert_eq!(
+            sm.begin(CutoverPreconditions {
+                nas_restore_verified: false,
+                foreign_tool_disabled_confirmed: true,
+                minutes_since_last_foreign_backup: Some(20),
+            }),
+            Err(CutoverError::RestoreNotVerified)
+        );
+
+        assert_eq!(
+            sm.begin(CutoverPreconditions {
+                nas_restore_verified: true,
+                foreign_tool_disabled_confirmed: true,
+                minutes_since_last_foreign_backup: Some(5),
+            }),
+            Err(CutoverError::RecentForeignBackup { minutes_ago: 5 })
+        );
+
+        assert_eq!(
+            sm.begin(CutoverPreconditions {
+                nas_restore_verified: true,
+                foreign_tool_disabled_confirmed: true,
+                minutes_since_last_foreign_backup: Some(20),
+            }),
+            Ok(CutoverPhase::AwaitingRegularFull)
+        );
+        assert_eq!(
+            sm.on_regular_full_result(false),
+            Err(CutoverError::FullBackupFailed)
+        );
+        assert_eq!(sm.phase(), CutoverPhase::TestParallel);
+
+        sm.begin(CutoverPreconditions {
+            nas_restore_verified: true,
+            foreign_tool_disabled_confirmed: true,
+            minutes_since_last_foreign_backup: None,
+        })
+        .unwrap();
+        assert_eq!(
+            sm.on_regular_full_result(true),
+            Ok(CutoverPhase::AwaitingFirstLog)
+        );
+        assert_eq!(
+            sm.on_first_log_result(true),
+            Ok(CutoverPhase::ProductionActive)
+        );
+        assert_eq!(sm.operating_mode(), OperatingMode::Production);
+    }
+
+    #[tokio::test]
+    async fn embedded_web_ui_renders_en_de_light_dark_restore_and_exports() {
+        let dir = tempdir().unwrap();
+        let store = CatalogStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "eazybusiness".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "eazy_full.7z".to_string(),
+            archive_size_bytes: 1024,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "eazy.bak".to_string(),
+            original_size_bytes: 4096,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Verified,
+            mssql_lsn: Some(MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "120".to_string(),
+                checkpoint_lsn: "100".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "g1".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "f1".to_string(),
+                is_damaged: false,
+            }),
+            tool_version: "1.0.0-rc.1".to_string(),
+        };
+        store
+            .record_backup(
+                "primary-nas",
+                "DB2WORM/eazybusiness/FULL/eazy_full.7z",
+                &manifest,
+            )
+            .unwrap();
+        store
+            .record_audit_event(&db2worm_core::AuditEvent::success(
+                OperationId::new(),
+                "backup.full",
+                "Verified",
+            ))
+            .unwrap();
+
+        let state = Arc::new(AppState {
+            config: DaemonConfig::default(),
+            catalog: Mutex::new(store),
+            config_path: dir.path().join("db2worm.toml"),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let en_html = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(en_html.contains(r#"lang="en" data-theme="light""#));
+        assert!(en_html.contains("Recoverable Until"));
+        assert!(en_html.contains("eazybusiness"));
+
+        let de_html = client
+            .get(format!("{base}/?lang=de&theme=dark"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(de_html.contains(r#"lang="de" data-theme="dark""#));
+        assert!(de_html.contains("Wiederherstellbar bis"));
+
+        let restore_html = client
+            .get(format!("{base}/restore?db=eazybusiness"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(restore_html.contains("RESTORE DATABASE [eazybusiness_RestoreTest]"));
+
+        let hist_html = client
+            .get(format!("{base}/history?q=backup.full"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(hist_html.contains("backup.full"));
+
+        let settings_html = client
+            .get(format!("{base}/settings?lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(settings_html.contains("Einstellungen"));
+        assert!(settings_html.contains("sc.exe create DB2WORM"));
+
+        let csv = client
+            .get(format!("{base}/export/backups.csv"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(csv.contains("eazybusiness,FULL"));
+
+        let toml_exp = client
+            .get(format!("{base}/export/config.toml"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(toml_exp.contains("bind_addr"));
+
+        let health = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(health.contains(r#""status":"ok""#));
+
+        let unit = render_systemd_unit(
+            std::path::Path::new("/usr/local/bin/db2wormd"),
+            std::path::Path::new("/etc/db2worm/db2worm.toml"),
+            std::path::Path::new("/var/lib/db2worm"),
+        );
+        assert!(unit.contains("NoNewPrivileges=true"));
+
+        let win_cmds = render_windows_service_commands(
+            std::path::Path::new(r"C:\Program Files\DB2WORM\db2wormd.exe"),
+            std::path::Path::new(r"C:\ProgramData\DB2WORM\db2worm.toml"),
+        );
+        assert!(win_cmds.contains("run-service"));
+
+        server.abort();
+    }
+}

@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>{{ heading_settings }}</h2>
+  <p class="muted">Active configuration (sanitized, no passwords):</p>
+  <pre>{{ config_toml }}</pre>
+</div>
+
+<div class="card">
+  <h3>Linux systemd Unit</h3>
+  <pre>{{ systemd_unit }}</pre>
+</div>
+
+<div class="card">
+  <h3>Windows Service Setup</h3>
+  <pre>{{ windows_cmds }}</pre>
+</div>
+{% endblock %}

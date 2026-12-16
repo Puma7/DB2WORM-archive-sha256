@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>{{ heading_history }}</h2>
+  <form method="get" action="/history" class="form-row">
+    <input type="hidden" name="lang" value="{{ lang }}" />
+    <input type="hidden" name="theme" value="{{ theme }}" />
+    <input name="q" value="{{ search_query }}" placeholder="Search operation_id, action, detail..." style="min-width: 280px;" />
+    <button type="submit">{{ btn_search }}</button>
+    <a href="/export/backups.csv" style="margin-left:auto;">Export CSV</a>
+    <a href="/export/config.toml">Export Config TOML</a>
+  </form>
+
+  {% if events.is_empty() %}
+    <p class="muted">{{ empty_events }}</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr><th>Time (UTC)</th><th>Operation ID</th><th>Action</th><th>Outcome</th><th>Detail</th></tr>
+    </thead>
+    <tbody>
+      {% for ev in events %}
+      <tr>
+        <td>{{ ev.time_utc }}</td>
+        <td><code>{{ ev.operation_id }}</code></td>
+        <td>{{ ev.action }}</td>
+        <td><span class="badge">{{ ev.outcome }}</span></td>
+        <td>{{ ev.detail }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endblock %}

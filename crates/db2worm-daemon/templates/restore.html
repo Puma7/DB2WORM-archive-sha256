@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>{{ heading_restore }}</h2>
+  <form method="get" action="/restore" class="form-row">
+    <input type="hidden" name="lang" value="{{ lang }}" />
+    <input type="hidden" name="theme" value="{{ theme }}" />
+    <div class="form-group">
+      <label for="db">Database</label>
+      <input id="db" name="db" value="{{ selected_db }}" placeholder="eazybusiness" />
+    </div>
+    <div class="form-group">
+      <label for="stop_at">Point in Time (UTC, optional)</label>
+      <input id="stop_at" name="stop_at" value="{{ stop_at }}" placeholder="2026-12-16T13:42:00Z" />
+    </div>
+    <button type="submit">{{ btn_calculate }}</button>
+  </form>
+
+  {% if !plan_error.is_empty() %}
+    <p class="badge badge-err">{{ plan_error }}</p>
+  {% endif %}
+
+  {% if !plan_steps.is_empty() %}
+    <h3>{{ heading_chain }} ({{ plan_steps.len() }} files, covered until {{ covered_until }})</h3>
+    <table>
+      <thead>
+        <tr><th>#</th><th>Type</th><th>Finished (UTC)</th><th>Archive</th></tr>
+      </thead>
+      <tbody>
+        {% for step in plan_steps %}
+        <tr>
+          <td>{{ loop.index }}</td>
+          <td>{{ step.kind }}</td>
+          <td>{{ step.finished_utc }}</td>
+          <td><code>{{ step.archive }}</code></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <h3>T-SQL Restore Preview (_RestoreTest)</h3>
+    <pre>{{ sql_preview }}</pre>
+  {% endif %}
+</div>
+{% endblock %}

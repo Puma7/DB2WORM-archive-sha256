@@ -6,11 +6,17 @@ members = [
     "crates/db2worm-tailscale",
     "crates/db2worm-storage",
     "crates/db2worm-db-mssql",
+    "crates/db2worm-db-postgres",
+    "crates/db2worm-catalog",
+    "crates/db2worm-notify",
+    "crates/db2worm-watch",
+    "crates/db2worm-restore",
+    "crates/db2worm-daemon",
     "crates/db2worm-cli",
 ]
 
 [workspace.package]
-version = "0.1.0-poc"
+version = "1.0.0-rc.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Puma7/DB2WORM"
@@ -25,11 +31,17 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [workspace.dependencies]
+askama = "0.13"
 async-trait = "0.1"
+axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 hex = "0.4"
+hmac = "0.12"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -40,10 +52,12 @@ thiserror = "2"
 tiberius = { package = "tiberius-ng", version = "0.13", default-features = false, features = ["rustls", "chrono", "tds73", "winauth", "sql-browser-tokio"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = { version = "1", features = ["serde"] }
 uuid = { version = "1", features = ["serde"] }
+windows-service = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 
 db2worm-core = { path = "crates/db2worm-core" }
@@ -51,3 +65,8 @@ db2worm-archiver = { path = "crates/db2worm-archiver" }
 db2worm-tailscale = { path = "crates/db2worm-tailscale" }
 db2worm-storage = { path = "crates/db2worm-storage" }
 db2worm-db-mssql = { path = "crates/db2worm-db-mssql" }
+db2worm-db-postgres = { path = "crates/db2worm-db-postgres" }
+db2worm-catalog = { path = "crates/db2worm-catalog" }
+db2worm-notify = { path = "crates/db2worm-notify" }
+db2worm-watch = { path = "crates/db2worm-watch" }
+db2worm-restore = { path = "crates/db2worm-restore" }
