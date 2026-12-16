@@ -1,0 +1,396 @@
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+use db2worm_core::{BackupKind, MsSqlLsnMetadata};
+use serde::{Deserialize, Serialize};
+
+use crate::error::MsSqlError;
+
+/// Parsed SQL Server backup header (from `RESTORE HEADERONLY` or a reconstructed `.manifest.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupHeaderInfo {
+    pub file_path: String,
+    pub database_name: String,
+    pub backup_kind: BackupKind,
+    pub is_copy_only: bool,
+    pub is_damaged: bool,
+    pub first_lsn: u128,
+    pub last_lsn: u128,
+    pub checkpoint_lsn: u128,
+    pub database_backup_lsn: u128,
+    pub backup_set_guid: String,
+    pub differential_base_guid: Option<String>,
+    pub recovery_fork_id: String,
+    pub backup_start_utc: DateTime<Utc>,
+    pub backup_finish_utc: DateTime<Utc>,
+}
+
+impl BackupHeaderInfo {
+    #[must_use]
+    pub fn to_manifest_lsn(&self) -> MsSqlLsnMetadata {
+        MsSqlLsnMetadata {
+            first_lsn: self.first_lsn.to_string(),
+            last_lsn: self.last_lsn.to_string(),
+            checkpoint_lsn: self.checkpoint_lsn.to_string(),
+            database_backup_lsn: self.database_backup_lsn.to_string(),
+            backup_set_guid: self.backup_set_guid.clone(),
+            differential_base_guid: self.differential_base_guid.clone(),
+            recovery_fork_id: self.recovery_fork_id.clone(),
+            is_damaged: self.is_damaged,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePlan {
+    pub database_name: String,
+    pub steps: Vec<BackupHeaderInfo>,
+    pub covered_until_utc: DateTime<Utc>,
+    pub stop_at_utc: Option<DateTime<Utc>>,
+}
+
+/// Resolves a complete, gap-free SQL Server restore chain (`FULL` + optional `DIFF` + ordered `LOG`s).
+///
+/// Key hardening over naive SQL scripts:
+/// - Skips any backup with `is_damaged = true`.
+/// - Enforces matching `recovery_fork_id` across the chain.
+/// - Handles quiet-night empty transaction logs where `first_lsn == last_lsn == current_lsn`.
+/// - Explicitly fails with `MsSqlError::LogGapDetected` if any subsequent log cannot attach.
+pub fn resolve_restore_chain(
+    headers: &[BackupHeaderInfo],
+    target_utc: Option<DateTime<Utc>>,
+) -> Result<RestorePlan, MsSqlError> {
+    let valid: Vec<&BackupHeaderInfo> = headers.iter().filter(|h| !h.is_damaged).collect();
+    let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
+
+    // 1) Pick latest valid FULL backup finished on or before target time.
+    //    Prefer regular (non-copy-only) FULL if finished at same/later time.
+    let full = valid
+        .iter()
+        .copied()
+        .filter(|h| h.backup_kind == BackupKind::Full && h.backup_finish_utc <= limit)
+        .max_by_key(|h| (h.backup_finish_utc, !h.is_copy_only))
+        .ok_or(MsSqlError::NoFullBackupFound)?;
+
+    let mut steps = vec![full.clone()];
+    let mut current_lsn = full.last_lsn;
+    let mut covered_until = full.backup_finish_utc;
+    let fork_id = full.recovery_fork_id.as_str();
+
+    // 2) Pick latest valid DIFF matching this FULL backup's GUID and recovery fork.
+    if !full.is_copy_only
+        && let Some(diff) = valid
+            .iter()
+            .copied()
+            .filter(|h| {
+                h.backup_kind == BackupKind::Diff
+                    && h.backup_finish_utc <= limit
+                    && h.recovery_fork_id == fork_id
+                    && h.differential_base_guid.as_deref() == Some(full.backup_set_guid.as_str())
+            })
+            .max_by_key(|h| h.backup_finish_utc)
+    {
+        current_lsn = diff.last_lsn;
+        covered_until = diff.backup_finish_utc;
+        steps.push(diff.clone());
+    }
+
+    // 3) Chain LOG backups in LSN order (including empty quiet-night logs where first_lsn == last_lsn).
+    let mut used_paths: HashSet<&str> = HashSet::new();
+    let mut candidate_logs: Vec<&BackupHeaderInfo> = valid
+        .iter()
+        .copied()
+        .filter(|h| h.backup_kind == BackupKind::Log && h.recovery_fork_id == fork_id)
+        .collect();
+    candidate_logs.sort_by_key(|h| (h.first_lsn, h.last_lsn, h.backup_finish_utc));
+
+    while covered_until < limit {
+        // First try to pick a log that advances LSN (`first_lsn <= current_lsn && last_lsn > current_lsn`),
+        // otherwise accept a quiet-night zero-activity log (`first_lsn == current_lsn && last_lsn == current_lsn`)
+        // that advances time.
+        let next_advancing = candidate_logs
+            .iter()
+            .copied()
+            .filter(|h| {
+                !used_paths.contains(h.file_path.as_str())
+                    && h.first_lsn <= current_lsn
+                    && h.last_lsn > current_lsn
+            })
+            .max_by_key(|h| h.last_lsn);
+
+        let next_quiet = if next_advancing.is_none() {
+            candidate_logs.iter().copied().find(|h| {
+                !used_paths.contains(h.file_path.as_str())
+                    && h.first_lsn == current_lsn
+                    && h.last_lsn == current_lsn
+                    && h.backup_finish_utc > covered_until
+            })
+        } else {
+            None
+        };
+
+        let Some(chosen) = next_advancing.or(next_quiet) else {
+            break;
+        };
+
+        used_paths.insert(chosen.file_path.as_str());
+        current_lsn = chosen.last_lsn;
+        if chosen.backup_finish_utc > covered_until {
+            covered_until = chosen.backup_finish_utc;
+        }
+        steps.push(chosen.clone());
+    }
+
+    // 4) Detect any detached later log that reveals a missing gap in the chain.
+    if covered_until < limit
+        && let Some(detached) = candidate_logs
+            .iter()
+            .copied()
+            .find(|h| !used_paths.contains(h.file_path.as_str()) && h.first_lsn > current_lsn)
+    {
+        return Err(MsSqlError::LogGapDetected {
+            expected_lsn: current_lsn,
+            next_first_lsn: detached.first_lsn,
+            next_file: detached.file_path.clone(),
+        });
+    }
+
+    if let Some(requested) = target_utc
+        && covered_until < requested
+    {
+        return Err(MsSqlError::TargetTimeNotCovered {
+            covered_until: covered_until.to_rfc3339(),
+            requested: requested.to_rfc3339(),
+        });
+    }
+
+    Ok(RestorePlan {
+        database_name: full.database_name.clone(),
+        steps,
+        covered_until_utc: covered_until,
+        stop_at_utc: target_utc,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn utc(hour: u32, min: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 16, hour, min, 0).unwrap()
+    }
+
+    fn hdr(
+        path: &str,
+        kind: BackupKind,
+        first_lsn: u128,
+        last_lsn: u128,
+        finish: DateTime<Utc>,
+        guid: &str,
+        diff_base: Option<&str>,
+    ) -> BackupHeaderInfo {
+        BackupHeaderInfo {
+            file_path: path.to_string(),
+            database_name: "eazybusiness".to_string(),
+            backup_kind: kind,
+            is_copy_only: false,
+            is_damaged: false,
+            first_lsn,
+            last_lsn,
+            checkpoint_lsn: first_lsn,
+            database_backup_lsn: 100,
+            backup_set_guid: guid.to_string(),
+            differential_base_guid: diff_base.map(ToString::to_string),
+            recovery_fork_id: "fork-1".to_string(),
+            backup_start_utc: finish,
+            backup_finish_utc: finish,
+        }
+    }
+
+    #[test]
+    fn builds_full_diff_log_chain_to_stopat_target() {
+        let headers = vec![
+            hdr(
+                "full.bak",
+                BackupKind::Full,
+                100,
+                120,
+                utc(1, 5),
+                "g-full",
+                None,
+            ),
+            hdr(
+                "diff.bak",
+                BackupKind::Diff,
+                200,
+                220,
+                utc(5, 5),
+                "g-diff",
+                Some("g-full"),
+            ),
+            hdr(
+                "log1.trn",
+                BackupKind::Log,
+                210,
+                260,
+                utc(5, 15),
+                "g-l1",
+                None,
+            ),
+            hdr(
+                "log2.trn",
+                BackupKind::Log,
+                260,
+                310,
+                utc(5, 25),
+                "g-l2",
+                None,
+            ),
+            hdr(
+                "log3.trn",
+                BackupKind::Log,
+                310,
+                360,
+                utc(5, 35),
+                "g-l3",
+                None,
+            ),
+        ];
+
+        let plan = resolve_restore_chain(&headers, Some(utc(5, 20))).unwrap();
+        let names: Vec<&str> = plan.steps.iter().map(|s| s.file_path.as_str()).collect();
+        assert_eq!(names, vec!["full.bak", "diff.bak", "log1.trn", "log2.trn"]);
+        assert_eq!(plan.covered_until_utc, utc(5, 25));
+    }
+
+    #[test]
+    fn handles_quiet_night_empty_logs_with_equal_first_and_last_lsn() {
+        let headers = vec![
+            hdr(
+                "full.bak",
+                BackupKind::Full,
+                100,
+                120,
+                utc(1, 5),
+                "g-full",
+                None,
+            ),
+            hdr(
+                "log_quiet_1.trn",
+                BackupKind::Log,
+                120,
+                120,
+                utc(1, 15),
+                "g-l1",
+                None,
+            ),
+            hdr(
+                "log_quiet_2.trn",
+                BackupKind::Log,
+                120,
+                120,
+                utc(1, 25),
+                "g-l2",
+                None,
+            ),
+        ];
+
+        let plan = resolve_restore_chain(&headers, Some(utc(1, 20))).unwrap();
+        let names: Vec<&str> = plan.steps.iter().map(|s| s.file_path.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["full.bak", "log_quiet_1.trn", "log_quiet_2.trn"]
+        );
+        assert_eq!(plan.covered_until_utc, utc(1, 25));
+    }
+
+    #[test]
+    fn detects_missing_log_gap_immediately() {
+        let headers = vec![
+            hdr(
+                "full.bak",
+                BackupKind::Full,
+                100,
+                120,
+                utc(1, 5),
+                "g-full",
+                None,
+            ),
+            hdr(
+                "log1.trn",
+                BackupKind::Log,
+                120,
+                150,
+                utc(1, 15),
+                "g-l1",
+                None,
+            ),
+            // log2 (150..200) is missing!
+            hdr(
+                "log3.trn",
+                BackupKind::Log,
+                200,
+                250,
+                utc(1, 35),
+                "g-l3",
+                None,
+            ),
+        ];
+
+        let err = resolve_restore_chain(&headers, None).unwrap_err();
+        assert!(matches!(
+            err,
+            MsSqlError::LogGapDetected {
+                expected_lsn: 150,
+                next_first_lsn: 200,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ignores_damaged_backups_and_wrong_recovery_fork() {
+        let mut damaged_diff = hdr(
+            "bad_diff.bak",
+            BackupKind::Diff,
+            200,
+            220,
+            utc(5, 5),
+            "g-diff",
+            Some("g-full"),
+        );
+        damaged_diff.is_damaged = true;
+
+        let mut wrong_fork_log = hdr(
+            "fork2.trn",
+            BackupKind::Log,
+            120,
+            200,
+            utc(1, 15),
+            "g-l1",
+            None,
+        );
+        wrong_fork_log.recovery_fork_id = "fork-2".to_string();
+
+        let headers = vec![
+            hdr(
+                "full.bak",
+                BackupKind::Full,
+                100,
+                120,
+                utc(1, 5),
+                "g-full",
+                None,
+            ),
+            damaged_diff,
+            wrong_fork_log,
+        ];
+
+        let plan = resolve_restore_chain(&headers, None).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].file_path, "full.bak");
+    }
+}
