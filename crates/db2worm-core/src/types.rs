@@ -54,14 +54,22 @@ pub enum WormProtectionLevel {
     Standard,
 }
 
+impl WormProtectionLevel {
+    #[must_use]
+    pub const fn label(self, locale: crate::i18n::Locale) -> &'static str {
+        let key = match self {
+            Self::Verified => crate::i18n::MessageKey::WormLevelVerified,
+            Self::Configured => crate::i18n::MessageKey::WormLevelConfigured,
+            Self::SnapshotProtected => crate::i18n::MessageKey::WormLevelSnapshotProtected,
+            Self::Standard => crate::i18n::MessageKey::WormLevelStandard,
+        };
+        crate::i18n::translate(locale, key)
+    }
+}
+
 impl fmt::Display for WormProtectionLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Verified => write!(f, "VERIFIED (Unveränderlichkeit bestätigt)"),
-            Self::Configured => write!(f, "CONFIGURED (WORM-Ordner aktiv / Probe bestanden)"),
-            Self::SnapshotProtected => write!(f, "SNAPSHOT_PROTECTED (Nur Snapshot-geschützt)"),
-            Self::Standard => write!(f, "STANDARD (Keine bestätigte Unveränderlichkeit)"),
-        }
+        f.write_str(self.label(crate::i18n::Locale::En))
     }
 }
 
