@@ -217,6 +217,8 @@ mod tests {
             .unwrap();
 
         // Simulate brand-new disaster recovery server with an empty SQLite DB.
+        // Also place a `_probe` directory on NAS to verify internal directories are ignored.
+        std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
         assert_eq!(store.schema_version().unwrap(), 1);
@@ -226,6 +228,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(imported, 1);
+
+        // Add DIFF + LOG with varying WORM levels to exercise conservative rank & filtered queries
+        let mut m_diff = mk_manifest_at(
+            "eazybusiness",
+            BackupKind::Diff,
+            Utc::now() + Duration::minutes(1),
+            len,
+            false,
+        );
+        m_diff.worm_level_at_upload = WormProtectionLevel::SnapshotProtected;
+        let mut m_log = mk_manifest_at(
+            "eazybusiness",
+            BackupKind::Log,
+            Utc::now() + Duration::minutes(2),
+            len,
+            false,
+        );
+        m_log.worm_level_at_upload = WormProtectionLevel::Standard;
+        store
+            .record_backup("synology-1", "DB2WORM/eazybusiness/DIFF/d.7z", &m_diff)
+            .unwrap();
+        store
+            .record_backup("synology-1", "DB2WORM/eazybusiness/LOG/l.7z", &m_log)
+            .unwrap();
+        assert_eq!(
+            store.list_backups(Some("eazybusiness"), 10).unwrap().len(),
+            3
+        );
 
         // Update WORM level to Verified (simulating db2worm-watch confirmation).
         assert_eq!(
@@ -242,10 +272,13 @@ mod tests {
         let summaries = store.database_summaries().unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].database_name, "eazybusiness");
-        assert_eq!(summaries[0].worm_level, WormProtectionLevel::Verified);
+        // Conservative rank reports lowest WORM level (Standard from m_log)
+        assert_eq!(summaries[0].worm_level, WormProtectionLevel::Standard);
         assert!(summaries[0].latest_full_utc.is_some());
+        assert!(summaries[0].latest_diff_utc.is_some());
+        assert!(summaries[0].latest_log_utc.is_some());
 
-        // Restore test + audit search roundtrip.
+        // Restore test + audit search (both filtered and unfiltered, Success and Failure)
         let op = OperationId::new();
         store
             .record_restore_test(&RestoreTestRecord {
@@ -265,6 +298,15 @@ mod tests {
         store
             .record_audit_event(&AuditEvent::success(op, "backup.full", "Uploaded to NAS"))
             .unwrap();
+        store
+            .record_audit_event(&AuditEvent::failure(
+                OperationId::new(),
+                "backup.log",
+                "E_TEST",
+                "Simulated error",
+            ))
+            .unwrap();
+        assert_eq!(store.list_audit_events(None, 10).unwrap().len(), 2);
         assert_eq!(
             store.list_audit_events(Some("Uploaded"), 10).unwrap().len(),
             1

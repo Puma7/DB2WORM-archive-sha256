@@ -1,13 +1,15 @@
+mod cli;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::process::Stdio;
 
 use chrono::{DateTime, Duration, Utc};
 use db2worm_core::{DEFAULT_KEY_EXPIRY_WARNING_DAYS, NetworkProfile};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::process::Command;
+
+pub use cli::{find_tailscale_binary, run_preflight};
 
 #[derive(Debug, Error)]
 pub enum TailscaleError {
@@ -81,12 +83,6 @@ struct RawNode {
     key_expiry: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct RawDebugPrefs {
-    run_unattended: Option<bool>,
-}
-
 /// Returns true if `ip` lies inside Tailscale's CGNAT IPv4 range (`100.64.0.0/10`) or ULA IPv6 range (`fd7a:115c:a1e0::/48`).
 #[must_use]
 pub fn is_tailscale_ip(ip: IpAddr) -> bool {
@@ -104,118 +100,6 @@ fn is_tailnet_v4(ip: Ipv4Addr) -> bool {
 fn is_tailnet_v6(ip: Ipv6Addr) -> bool {
     let seg = ip.segments();
     seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
-}
-
-#[must_use]
-pub fn find_tailscale_binary() -> Option<PathBuf> {
-    let candidates: &[&str] = if cfg!(windows) {
-        &[r"C:\Program Files\Tailscale\tailscale.exe"]
-    } else {
-        &["/usr/bin/tailscale", "/usr/local/bin/tailscale"]
-    };
-
-    for candidate in candidates {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-
-    if let Ok(path_var) = std::env::var("PATH") {
-        let name = if cfg!(windows) {
-            "tailscale.exe"
-        } else {
-            "tailscale"
-        };
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Runs the full Tailscale pre-flight gate against a target IP address.
-pub async fn run_preflight(
-    config: &TailscaleConfig,
-    target_ip: IpAddr,
-) -> Result<PreflightReport, TailscaleError> {
-    if config.profile == NetworkProfile::OfflineLan {
-        return Ok(PreflightReport {
-            profile: config.profile,
-            target_ip,
-            passed: true,
-            backend_state: None,
-            self_dns_name: None,
-            self_key_expiry: None,
-            target_peer_hostname: None,
-            target_peer_online: None,
-            target_peer_key_expiry: None,
-            unattended_mode: None,
-            warnings: vec![
-                "Offline-LAN profile active: Tailscale check skipped (enforce SMB3 transport encryption)."
-                    .to_string(),
-            ],
-            errors: Vec::new(),
-        });
-    }
-
-    let binary = config
-        .binary_path
-        .clone()
-        .or_else(find_tailscale_binary)
-        .ok_or(TailscaleError::BinaryNotFound)?;
-
-    let status_out = Command::new(&binary)
-        .args(["status", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
-
-    if !status_out.status.success() {
-        return Err(TailscaleError::CommandFailed {
-            code: status_out.status.code(),
-            stderr: String::from_utf8_lossy(&status_out.stderr)
-                .trim()
-                .to_string(),
-        });
-    }
-
-    let status_json = String::from_utf8_lossy(&status_out.stdout);
-
-    let unattended_mode = query_windows_unattended(&binary).await;
-
-    evaluate_status_json(
-        config,
-        target_ip,
-        &status_json,
-        unattended_mode,
-        Utc::now(),
-        cfg!(windows),
-    )
-}
-
-async fn query_windows_unattended(binary: &PathBuf) -> Option<bool> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let output = Command::new(binary)
-        .args(["debug", "prefs"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let parsed: RawDebugPrefs = serde_json::from_slice(&output.stdout).ok()?;
-    parsed.run_unattended
 }
 
 /// Pure, deterministic evaluator for unit tests and live runs alike.

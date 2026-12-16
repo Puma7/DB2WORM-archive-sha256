@@ -428,6 +428,23 @@ mod tests {
         let restored = out_dir.join("eazybusiness_FULL.bak");
         assert!(verify_file_sha256(&restored, &orig_hash).unwrap());
 
+        // Corrupt archive error paths for test_archive & extract_archive + overwriting existing archive
+        let corrupt = dir.path().join("corrupt.7z");
+        std::fs::write(&corrupt, b"not-a-valid-7z-archive").unwrap();
+        assert!(matches!(
+            archiver.test_archive(&corrupt, None).await,
+            Err(ArchiverError::CommandFailed { .. })
+        ));
+        assert!(matches!(
+            archiver.extract_archive(&corrupt, &out_dir, None).await,
+            Err(ArchiverError::CommandFailed { .. })
+        ));
+        // Overwriting an existing archive path cleans and re-creates it cleanly
+        archiver
+            .compress_file(&input, &archive, None)
+            .await
+            .unwrap();
+
         // Validation guards: invalid compression level and missing input file.
         let mut bad_level = archiver.config().clone();
         bad_level.compression_level = 10;

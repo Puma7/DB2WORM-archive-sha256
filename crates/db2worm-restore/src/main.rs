@@ -197,6 +197,17 @@ mod tests {
         assert!(sql.contains("STOPAT = '2026-12-16T13:42:00'"));
         assert!(sql.contains("WITH RECOVERY;"));
         assert!(sql.contains("DBCC CHECKDB (N'eazybusiness_RestoreTest')"));
+
+        // Overwrite allowed + DIFF + LOG without STOPAT
+        let steps_no_stop = vec![
+            (BackupKind::Full, r"C:\Restore\full.bak".to_string()),
+            (BackupKind::Diff, r"C:\Restore\diff.bak".to_string()),
+            (BackupKind::Log, r"C:\Restore\log1.trn".to_string()),
+        ];
+        let sql_full =
+            generate_mssql_restore_script("eazybusiness", true, &steps_no_stop, None).unwrap();
+        assert!(sql_full.contains("RESTORE LOG [eazybusiness]"));
+        assert!(!sql_full.contains("STOPAT"));
     }
 
     #[tokio::test]
@@ -254,6 +265,7 @@ mod tests {
         };
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
+        std::fs::create_dir_all(nas.join("DB2WORM").join("_probe")).unwrap();
         upload_backup_atomic(&backend, "DB2WORM", &packed_path, &manifest)
             .await
             .unwrap();
@@ -277,5 +289,22 @@ mod tests {
         .unwrap();
         assert_eq!(extracted.len(), 1);
         assert!(std::path::Path::new(&extracted[0].1).is_file());
+
+        // Tampered manifest hash MUST trigger RestoreError::ChecksumMismatch!
+        let mut tampered_manifests = timelines[0].manifests.clone();
+        tampered_manifests[0].archive_sha256 = "0".repeat(64);
+        assert!(matches!(
+            stage_and_decrypt_chain(
+                &backend,
+                "DB2WORM",
+                &tampered_manifests,
+                &plan,
+                &archiver,
+                Some(&pw),
+                &tmp.path().join("restore_bad"),
+            )
+            .await,
+            Err(RestoreError::ChecksumMismatch(_))
+        ));
     }
 }

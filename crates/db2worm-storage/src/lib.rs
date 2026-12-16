@@ -92,6 +92,46 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt.len(), 1);
         assert_eq!(rebuilt[0], manifest);
+
+        // Error branches: AlreadyExists, NotFound on read/delete, rename locked/already exists
+        assert!(matches!(
+            backend
+                .write_file_from_local(&local_archive, &outcome.archive_rel_path)
+                .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+        assert!(matches!(
+            backend
+                .write_bytes(&outcome.manifest_rel_path, b"dup")
+                .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+        assert!(matches!(
+            backend.read_bytes("DB2Worm/missing.7z").await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend.delete_file("DB2Worm/missing.7z").await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend
+                .rename_no_replace(&outcome.archive_rel_path, "DB2Worm/other.7z")
+                .await,
+            Err(StorageError::AccessDenied { .. })
+        ));
+        assert!(
+            backend
+                .list_dir("DB2Worm/does-not-exist")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            backend.file_size("DB2Worm/does-not-exist").await.unwrap(),
+            None
+        );
+        assert_eq!(backend.file_size("DB2Worm").await.unwrap(), None);
     }
 
     #[test]

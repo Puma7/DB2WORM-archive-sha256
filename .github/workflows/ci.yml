@@ -68,7 +68,7 @@ jobs:
         # External network/socket/SCM entrypoints are tested via docker/docker-compose.test.yml.
         run: >
           cargo llvm-cov --workspace
-          --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-cli/src/main\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web\.rs|db2worm-daemon/src/pipeline\.rs)$'
+          --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale/src/cli\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-cli/src/main\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web\.rs|db2worm-daemon/src/pipeline\.rs)$'
           --fail-under-lines 95
           --summary-only
 
