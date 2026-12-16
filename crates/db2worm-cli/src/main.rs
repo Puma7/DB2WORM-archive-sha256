@@ -7,9 +7,10 @@ use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use db2worm_archiver::{DEFAULT_COMPRESSION_LEVEL, SevenZipArchiver, SevenZipConfig};
 use db2worm_core::{
-    BackupId, BackupKind, BackupManifest, DatabaseEngine, DiskGuardConfig, MANIFEST_SCHEMA_VERSION,
-    NetworkProfile, SecretString, WormProtectionLevel, available_space_bytes,
-    check_available_space, required_staging_bytes, sha256_file, verify_file_sha256,
+    ActionableError, BackupId, BackupKind, BackupManifest, DatabaseEngine, DiskGuardConfig, Locale,
+    MANIFEST_SCHEMA_VERSION, MessageKey, NetworkProfile, OperationId, SecretString,
+    WormProtectionLevel, available_space_bytes, check_available_space, required_staging_bytes,
+    sha256_file, translate, verify_file_sha256,
 };
 use db2worm_db_mssql::{MsSqlClient, MsSqlConfig};
 use db2worm_storage::{
@@ -24,9 +25,13 @@ use tracing::{error, info};
 #[command(
     name = "db2worm-poc",
     version,
-    about = "DB2Worm Phase-0 Proof of Concept CLI (Tailscale, 7-Zip, SMB3+WORM, MS SQL)"
+    about = "DB2WORM Phase-0 Proof of Concept CLI (Tailscale, 7-Zip, SMB3+WORM, MS SQL)"
 )]
 struct Cli {
+    /// Output language (`en` primary default, `de` German fallback).
+    #[arg(long, global = true, default_value = "en", env = "DB2WORM_LANG")]
+    lang: String,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -128,17 +133,43 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
-    match dispatch(cli).await {
+    let locale = Locale::parse_or_default(&cli.lang);
+    let op_id = OperationId::new();
+    let next_step_key = next_step_for_command(&cli.command);
+
+    info!(operation_id = %op_id, lang = locale.code(), "Starting db2worm-poc command");
+
+    match dispatch(cli.command, locale, op_id).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            error!("{err}");
+            let actionable = ActionableError::new(
+                op_id,
+                "E_POC_CMD",
+                err.to_string(),
+                translate(locale, next_step_key),
+            );
+            error!(operation_id = %op_id, "{actionable}");
+            eprintln!("{actionable}");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    match cli.command {
+const fn next_step_for_command(cmd: &Commands) -> MessageKey {
+    match cmd {
+        Commands::CheckTailscale { .. } => MessageKey::NextStepCheckTailscale,
+        Commands::TestSmb { .. } => MessageKey::NextStepCheckWormConfig,
+        Commands::TestMssql { .. } => MessageKey::NextStepCheckMssqlAuth,
+        Commands::Test7z { .. } | Commands::SelfTest => MessageKey::NextStepCheckLogs,
+    }
+}
+
+async fn dispatch(
+    command: Commands,
+    locale: Locale,
+    op_id: OperationId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
         Commands::CheckTailscale { target_ip, profile } => {
             let cfg = TailscaleConfig {
                 profile: profile.into(),
@@ -158,6 +189,7 @@ async fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             expected_bin_sha256,
         } => {
             run_test_7z(
+                op_id,
                 input,
                 SecretString::new(password),
                 level,
@@ -174,6 +206,8 @@ async fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             worm_probe_wait_secs,
         } => {
             run_test_smb(
+                op_id,
+                locale,
                 unc,
                 username,
                 SecretString::new(password),
@@ -196,6 +230,7 @@ async fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             copy_only,
         } => {
             run_test_mssql(
+                op_id,
                 host,
                 port,
                 instance,
@@ -209,11 +244,12 @@ async fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )
             .await
         }
-        Commands::SelfTest => run_self_test().await,
+        Commands::SelfTest => run_self_test(op_id, locale).await,
     }
 }
 
 async fn run_test_7z(
+    op_id: OperationId,
     input: PathBuf,
     password: SecretString,
     level: u8,
@@ -225,7 +261,12 @@ async fn run_test_7z(
 
     let archiver = SevenZipArchiver::new(cfg)?;
     let bin_hash = archiver.verify_binary()?;
-    info!(binary = %archiver.config().binary_path.display(), sha256 = %bin_hash, "7-Zip binary verified");
+    info!(
+        operation_id = %op_id,
+        binary = %archiver.config().binary_path.display(),
+        sha256 = %bin_hash,
+        "7-Zip binary verified"
+    );
 
     let (orig_hash, orig_len) = sha256_file(&input)?;
     let tmp = tempdir()?;
@@ -235,6 +276,7 @@ async fn run_test_7z(
         .compress_file(&input, &out_7z, Some(&password))
         .await?;
     info!(
+        operation_id = %op_id,
         orig_len,
         archive_len = res.archive_size_bytes,
         sha256 = %res.archive_sha256,
@@ -245,7 +287,7 @@ async fn run_test_7z(
     if archiver.list_archive(&out_7z, None).await.is_ok() {
         return Err("SECURITY FAILURE: archive listed without password despite -mhe=on!".into());
     }
-    info!("Header encryption confirmed: listing without password was rejected");
+    info!(operation_id = %op_id, "Header encryption confirmed: listing without password was rejected");
 
     let extract_dir = tmp.path().join("extracted");
     archiver
@@ -256,11 +298,14 @@ async fn run_test_7z(
     if !verify_file_sha256(&restored, &orig_hash)? {
         return Err("SHA-256 mismatch after 7z extraction!".into());
     }
-    info!("Roundtrip extraction SHA-256 matches byte-for-byte: OK");
+    info!(operation_id = %op_id, "Roundtrip extraction SHA-256 matches byte-for-byte: OK");
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_test_smb(
+    op_id: OperationId,
+    locale: Locale,
     unc: String,
     username: String,
     password: SecretString,
@@ -272,7 +317,7 @@ async fn run_test_smb(
     cfg.require_encryption = require_encryption;
 
     let backend = Smb3StorageBackend::connect(&cfg).await?;
-    info!("Pure-Rust SMB3 connection established (zero OS mount)");
+    info!(operation_id = %op_id, "Pure-Rust SMB3 connection established (zero OS mount)");
 
     let tmp = tempdir()?;
     let now = Utc::now();
@@ -282,7 +327,7 @@ async fn run_test_smb(
     let local_file = tmp.path().join(&archive_name);
     std::fs::write(
         &local_file,
-        b"DB2Worm Phase-0 SMB3 atomic upload probe payload\n",
+        b"DB2WORM Phase-0 SMB3 atomic upload probe payload\n",
     )?;
     let (sha, len) = sha256_file(&local_file)?;
 
@@ -310,18 +355,24 @@ async fn run_test_smb(
     };
 
     let outcome = upload_backup_atomic(&backend, &subdir, &local_file, &manifest).await?;
-    info!(?outcome, "Atomic SMB3 upload succeeded");
+    info!(operation_id = %op_id, ?outcome, "Atomic SMB3 upload succeeded");
 
     let manifests =
         reconstruct_manifests_in_dir(&backend, &format!("{subdir}/poc_db/FULL")).await?;
     info!(
+        operation_id = %op_id,
         count = manifests.len(),
         "Reconstructed manifests directly from SMB3 share"
     );
 
     if let Some(wait_secs) = worm_probe_wait_secs {
         let probe = run_worm_probe(&backend, &subdir, Duration::from_secs(wait_secs)).await?;
-        info!(level = %probe.detected_level, note = %probe.note, "WORM probe completed");
+        info!(
+            operation_id = %op_id,
+            level = probe.detected_level.label(locale),
+            note = %probe.note,
+            "WORM probe completed"
+        );
     }
 
     backend.close().await?;
@@ -330,6 +381,7 @@ async fn run_test_smb(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_test_mssql(
+    op_id: OperationId,
     host: String,
     port: Option<u16>,
     instance: Option<String>,
@@ -351,7 +403,7 @@ async fn run_test_mssql(
 
     let mut client = MsSqlClient::connect(&cfg).await?;
     let (banner, login, is_sysadmin) = client.server_banner().await?;
-    info!(login = %login, is_sysadmin, "Connected to SQL Server");
+    info!(operation_id = %op_id, login = %login, is_sysadmin, "Connected to SQL Server");
     println!(
         "SQL Server:\n{}\n",
         banner.lines().next().unwrap_or(&banner)
@@ -421,7 +473,10 @@ async fn run_test_mssql(
     Ok(())
 }
 
-async fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_self_test(
+    op_id: OperationId,
+    locale: Locale,
+) -> Result<(), Box<dyn std::error::Error>> {
     let work = tempdir()?;
     let staging = work.path().join("staging");
     let nas = work.path().join("simulated_worm_nas");
@@ -435,6 +490,7 @@ async fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
     let needed = required_staging_bytes(1024 * 1024, BackupKind::Full, &disk_cfg);
     let disk = check_available_space(&staging, needed)?;
     info!(
+        operation_id = %op_id,
         mount = %disk.mount_point.display(),
         available_gb = disk.available_bytes / db2worm_core::GIB,
         "1/4 Disk-Guard OK"
@@ -462,6 +518,7 @@ async fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
         .compress_file(&sample_bak, &archive_path, Some(&pw))
         .await?;
     info!(
+        operation_id = %op_id,
         sevenzip_sha256 = %bin_sha,
         orig_len,
         packed_len = packed.archive_size_bytes,
@@ -470,7 +527,7 @@ async fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Atomic WORM-safe upload + active WORM probe
     let backend = LocalStorageBackend::new_simulated_worm(&nas)?;
-    let probe = run_worm_probe(&backend, "DB2Worm", Duration::ZERO).await?;
+    let probe = run_worm_probe(&backend, "DB2WORM", Duration::ZERO).await?;
     assert_eq!(probe.detected_level, WormProtectionLevel::Configured);
 
     let manifest = BackupManifest {
@@ -496,16 +553,21 @@ async fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
     };
 
-    let outcome = upload_backup_atomic(&backend, "DB2Worm", &archive_path, &manifest).await?;
-    info!(archive = %outcome.archive_rel_path, "3/4 Atomic WORM upload & probe OK");
+    let outcome = upload_backup_atomic(&backend, "DB2WORM", &archive_path, &manifest).await?;
+    info!(
+        operation_id = %op_id,
+        archive = %outcome.archive_rel_path,
+        worm_level = probe.detected_level.label(locale),
+        "3/4 Atomic WORM upload & probe OK"
+    );
 
     // 4. Disaster-Recovery manifest reconstruction + decrypt + byte-exact SHA-256 check
-    let manifests = reconstruct_manifests_in_dir(&backend, "DB2Worm/eazybusiness/FULL").await?;
+    let manifests = reconstruct_manifests_in_dir(&backend, "DB2WORM/eazybusiness/FULL").await?;
     if manifests.len() != 1 || manifests[0] != manifest {
         return Err("Manifest reconstruction mismatch".into());
     }
     let nas_archive_local = nas
-        .join("DB2Worm")
+        .join("DB2WORM")
         .join("eazybusiness")
         .join("FULL")
         .join(&manifests[0].archive_file_name);
@@ -516,7 +578,7 @@ async fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
     if !verify_file_sha256(&restore_dir.join("eazybusiness_FULL.bak"), &orig_sha)? {
         return Err("Restored payload hash mismatch".into());
     }
-    info!("4/4 SQLite-free manifest reconstruction & decrypt verification OK");
-    println!("\nALL DB2Worm Phase-0 self-test checks PASSED.");
+    info!(operation_id = %op_id, "4/4 SQLite-free manifest reconstruction & decrypt verification OK");
+    println!("\n{}", translate(locale, MessageKey::SelfTestPassed));
     Ok(())
 }
