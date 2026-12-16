@@ -1,23 +1,38 @@
-# Contributing to DB2Worm
+# Contributing to DB2WORM
 
-Vielen Dank für dein Interesse an **DB2Worm**!
+Thank you for your interest in **DB2WORM**!
 
-## Lizenz & Urheberrecht
+## External Contributions: Issues Only
 
-DB2Worm steht unter der **MIT License** (siehe `LICENSE`).
+External contributions are accepted **exclusively as GitHub Issues** (bug reports, feature requests, security hardening ideas, or architectural proposals).
 
-* Alle Beiträge werden unter derselben Lizenz (`MIT`) eingereicht.
-* Mitwirkende bestätigen per **Developer Certificate of Origin (DCO)** (`git commit -s`), dass sie berechtigt sind, ihren Beitrag unter der Projektlizenz einzureichen.
+* **Pull Requests are created only by the internal team and its agents.**
+* Accepted community proposals are implemented internally and linked directly to the originating GitHub Issue.
+* External Pull Requests may be closed with a link to an Issue so the idea can be tracked and implemented cleanly.
 
-## Entwicklungs-Standards
+## License
 
-1. **KISS & YAGNI:** Verständlicher, modularer Code schlägt clevere Abstraktionen.
-2. **Branching:** Niemals direkt auf `main` arbeiten (`feature/*`, `fix/*`, `chore/*`).
-3. **Conventional Commits:** `feat:`, `fix:`, `docs:`, `test:`, `chore:`.
-4. **Green Build vor jedem PR:**
+DB2WORM is licensed under the **MIT License** (see [LICENSE](LICENSE)).
+
+## Quality Bar (Internal Team & Agents)
+
+Every change must satisfy the standards in [AGENTS.md](AGENTS.md):
+
+1. Dedicated branch per task (`feature/*`, `fix/*`, `chore/*`) — never push directly to `main`.
+2. Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
+3. **English** primary language for all code, messages, and docs (with German `de` i18n fallback).
+4. **Green Build + Quality Gates:**
    ```powershell
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
+   cargo llvm-cov --workspace --fail-under-lines 95
+   cargo mutants --workspace
    ```
-5. **Keine Secrets committen:** Zugangsdaten, `.bak`/`.trn`/`.7z`-Dateien und lokale Testdaten bleiben strikt außerhalb von Git.
+5. Never commit secrets, real IPs, credentials, or backup files.
+
+---
+
+### Kurzfassung (Deutsch / Fallback)
+
+Externe Beiträge zu **DB2WORM** werden ausschließlich als **GitHub Issues** angenommen. Pull Requests werden nur vom internen Team und dessen Agenten erstellt und mit dem jeweiligen Issue verknüpft. Das Projekt steht unter der **MIT-Lizenz** ([LICENSE](LICENSE)); alle verbindlichen Entwicklungs- und Teststandards stehen in [AGENTS.md](AGENTS.md).
