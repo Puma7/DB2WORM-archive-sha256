@@ -158,9 +158,7 @@ pub fn resolve_restore_chain(
         let chosen = candidate_logs[idx];
         used_paths.insert(chosen.file_path.as_str());
         current_lsn = chosen.last_lsn;
-        if chosen.backup_finish_utc > covered_until {
-            covered_until = chosen.backup_finish_utc;
-        }
+        covered_until = covered_until.max(chosen.backup_finish_utc);
         steps.push(chosen.clone());
     }
 

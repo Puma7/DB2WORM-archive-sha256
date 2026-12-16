@@ -110,9 +110,7 @@ pub fn resolve_pg_pitr_chain(
             });
         };
         chosen.push((*seg).clone());
-        if seg.archived_at_utc > covered_until {
-            covered_until = seg.archived_at_utc;
-        }
+        covered_until = covered_until.max(seg.archived_at_utc);
         if cur == (stop_tl, stop_log, stop_seg) {
             break;
         }
@@ -124,9 +122,7 @@ pub fn resolve_pg_pitr_chain(
     while covered_until < limit {
         if let Some(seg) = wal_by_coords.get(&next_cur) {
             chosen.push((*seg).clone());
-            if seg.archived_at_utc > covered_until {
-                covered_until = seg.archived_at_utc;
-            }
+            covered_until = covered_until.max(seg.archived_at_utc);
             next_cur = next_wal_coords(next_cur.0, next_cur.1, next_cur.2);
         } else {
             // If a later WAL exists on this timeline beyond a missing segment, fail with WalGapDetected!

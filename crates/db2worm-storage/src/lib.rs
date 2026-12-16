@@ -297,12 +297,62 @@ mod tests {
 
         let mutable_dir = tempdir().unwrap();
         let mutable_backend = LocalStorageBackend::new(mutable_dir.path()).unwrap();
-        let mutable_res = run_worm_probe(&mutable_backend, "DB2Worm", Duration::ZERO)
+        let t_start = std::time::Instant::now();
+        let mutable_res = run_worm_probe(&mutable_backend, "DB2Worm", Duration::from_millis(40))
             .await
             .unwrap();
+        assert!(t_start.elapsed() >= Duration::from_millis(30));
         assert_eq!(mutable_res.detected_level, WormProtectionLevel::Standard);
         assert!(!mutable_res.overwrite_blocked);
         assert!(!mutable_res.delete_blocked);
+
+        // Partial protection (blocks overwrite ONLY, still allows delete) MUST be classified as Standard (not WORM!)
+        struct OverwriteOnlyBlock(LocalStorageBackend);
+        #[async_trait::async_trait]
+        impl StorageBackend for OverwriteOnlyBlock {
+            async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+                self.0.ensure_dir(d).await
+            }
+            async fn list_dir(&self, d: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.0.list_dir(d).await
+            }
+            async fn write_file_from_local(
+                &self,
+                l: &std::path::Path,
+                r: &str,
+            ) -> Result<u64, StorageError> {
+                self.0.write_file_from_local(l, r).await
+            }
+            async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+                self.0.write_bytes(r, d).await
+            }
+            async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.read_bytes(r).await
+            }
+            async fn file_size(&self, r: &str) -> Result<Option<u64>, StorageError> {
+                self.0.file_size(r).await
+            }
+            async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+                self.0.rename_no_replace(f, t).await
+            }
+            async fn overwrite_existing(&self, r: &str, _d: &[u8]) -> Result<(), StorageError> {
+                Err(StorageError::AccessDenied {
+                    path: r.to_string(),
+                    detail: "overwrite blocked".to_string(),
+                })
+            }
+            async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+                self.0.delete_file(r).await
+            }
+        }
+        let partial_dir = tempdir().unwrap();
+        let partial = OverwriteOnlyBlock(LocalStorageBackend::new(partial_dir.path()).unwrap());
+        let partial_res = run_worm_probe(&partial, "DB2Worm", Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(partial_res.overwrite_blocked);
+        assert!(!partial_res.delete_blocked);
+        assert_eq!(partial_res.detected_level, WormProtectionLevel::Standard);
     }
 
     #[test]

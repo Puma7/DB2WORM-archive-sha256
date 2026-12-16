@@ -40,7 +40,7 @@ mod tests {
         assert_eq!(next_wal_coords(1, 0xA, 0xFE), (1, 0xA, 0xFF));
         assert_eq!(next_wal_coords(1, 0xA, 0xFF), (1, 0xB, 0x00));
         assert!(matches!(
-            parse_wal_filename("short"),
+            parse_wal_filename("000000010000000A"),
             Err(PgError::InvalidWalFilename(_))
         ));
         assert!(matches!(
@@ -109,24 +109,49 @@ mod tests {
         assert_eq!(early.wal_segments.len(), 3);
         assert_eq!(early.covered_until_utc, utc(2, 15));
 
+        // Requesting basebackup finish time (`utc(2, 0)`) still MUST include BOTH start_wal (FE) and stop_wal (FF)!
+        let at_base =
+            resolve_pg_pitr_chain(std::slice::from_ref(&base), &wals, Some(utc(2, 0))).unwrap();
+        assert_eq!(at_base.wal_segments.len(), 2);
+        assert_eq!(at_base.covered_until_utc, utc(2, 1));
+
         // Requesting a time beyond latest WAL MUST return TargetTimeNotCovered!
         assert!(matches!(
             resolve_pg_pitr_chain(std::slice::from_ref(&base), &wals, Some(utc(3, 0))),
             Err(PgError::TargetTimeNotCovered { .. })
         ));
 
-        // Missing WAL inside basebackup start..=stop range MUST fail with WalGapDetected!
-        let missing_start = vec![wals[1].clone(), wals[2].clone()];
+        // Missing WAL inside basebackup start..=stop range MUST report exact expected & next_available (ignoring earlier WAL FD)!
+        let missing_start = vec![
+            PgWalSegmentInfo {
+                file_name: "0000000100000001000000FD".to_string(),
+                path: "wal/FD".to_string(),
+                archived_at_utc: utc(1, 50),
+            },
+            wals[1].clone(),
+            wals[2].clone(),
+        ];
         assert!(matches!(
             resolve_pg_pitr_chain(std::slice::from_ref(&base), &missing_start, None),
-            Err(PgError::WalGapDetected { timeline: 1, .. })
+            Err(PgError::WalGapDetected {
+                timeline: 1,
+                expected,
+                next_available,
+            }) if expected == "0000000100000001000000FE"
+                && next_available == "0000000100000001000000FF"
         ));
 
-        // Timeline mismatch between base.timeline_id and start_wal / stop_wal MUST fail!
-        let mut wrong_tl = base.clone();
-        wrong_tl.timeline_id = 9;
+        // Timeline mismatch on ONLY stop_wal OR ONLY start_wal MUST fail!
+        let mut wrong_stop_tl = base.clone();
+        wrong_stop_tl.stop_wal = "0000000200000001000000FF".to_string();
         assert!(matches!(
-            resolve_pg_pitr_chain(&[wrong_tl], &wals, None),
+            resolve_pg_pitr_chain(&[wrong_stop_tl], &wals, None),
+            Err(PgError::InvalidWalFilename(_))
+        ));
+        let mut wrong_start_tl = base.clone();
+        wrong_start_tl.start_wal = "0000000200000001000000FE".to_string();
+        assert!(matches!(
+            resolve_pg_pitr_chain(&[wrong_start_tl], &wals, None),
             Err(PgError::InvalidWalFilename(_))
         ));
 
