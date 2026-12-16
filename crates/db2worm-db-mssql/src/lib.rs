@@ -26,5 +26,22 @@ mod tests {
             quote_literal(r"C:\SQLBackup\o'clock.bak").unwrap(),
             r"N'C:\SQLBackup\o''clock.bak'"
         );
+        assert!(quote_literal("").is_err());
+        assert!(quote_literal("bad\0path").is_err());
+
+        let sql_cfg = MsSqlConfig::with_sql_login(
+            "127.0.0.1",
+            Some(DEFAULT_MSSQL_PORT),
+            None,
+            "backup_svc",
+            db2worm_core::SecretString::new("pw"),
+        );
+        assert_eq!(sql_cfg.port, Some(1433));
+        assert!(sql_cfg.trust_server_certificate);
+
+        let win_cfg =
+            MsSqlConfig::with_windows_integrated("127.0.0.1", None, Some("WAWI".to_string()));
+        assert_eq!(win_cfg.instance_name.as_deref(), Some("WAWI"));
+        assert!(matches!(win_cfg.auth, MsSqlAuth::WindowsIntegrated));
     }
 }

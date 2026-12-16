@@ -393,4 +393,109 @@ mod tests {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].file_path, "full.bak");
     }
+
+    #[test]
+    fn errors_when_no_full_exists_or_target_time_not_covered() {
+        assert!(matches!(
+            resolve_restore_chain(&[], None),
+            Err(MsSqlError::NoFullBackupFound)
+        ));
+
+        let headers = vec![hdr(
+            "full.bak",
+            BackupKind::Full,
+            100,
+            120,
+            utc(5, 0),
+            "g-full",
+            None,
+        )];
+        assert!(matches!(
+            resolve_restore_chain(&headers, Some(utc(4, 0))),
+            Err(MsSqlError::NoFullBackupFound)
+        ));
+        assert!(matches!(
+            resolve_restore_chain(&headers, Some(utc(6, 0))),
+            Err(MsSqlError::TargetTimeNotCovered { .. })
+        ));
+    }
+
+    #[test]
+    fn prefers_regular_full_over_copy_only_and_never_attaches_diff_to_copy_only() {
+        let mut copy_only = hdr(
+            "copy_only.bak",
+            BackupKind::Full,
+            100,
+            120,
+            utc(1, 5),
+            "g-co",
+            None,
+        );
+        copy_only.is_copy_only = true;
+        let diff_wrong = hdr(
+            "diff.bak",
+            BackupKind::Diff,
+            120,
+            140,
+            utc(5, 5),
+            "g-diff",
+            Some("g-co"),
+        );
+
+        let plan_co = resolve_restore_chain(&[copy_only.clone(), diff_wrong], None).unwrap();
+        assert_eq!(plan_co.steps.len(), 1);
+        assert_eq!(plan_co.steps[0].file_path, "copy_only.bak");
+
+        let regular = hdr(
+            "regular.bak",
+            BackupKind::Full,
+            100,
+            120,
+            utc(1, 5),
+            "g-reg",
+            None,
+        );
+        let plan_reg = resolve_restore_chain(&[copy_only, regular], None).unwrap();
+        assert_eq!(plan_reg.steps[0].file_path, "regular.bak");
+        assert_eq!(plan_reg.steps[0].to_manifest_lsn().first_lsn, "100");
+    }
+
+    #[test]
+    fn resolves_1000_log_chain_quickly_without_regression() {
+        let mut headers = Vec::with_capacity(1001);
+        let base_time = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        headers.push(hdr(
+            "full.bak",
+            BackupKind::Full,
+            1000,
+            1010,
+            base_time,
+            "g-full",
+            None,
+        ));
+        for i in 0u128..1000 {
+            let start = 1010 + i * 10;
+            let end = start + 10;
+            let t = base_time + chrono::Duration::minutes((i as i64) + 1);
+            headers.push(hdr(
+                &format!("log_{i:04}.trn"),
+                BackupKind::Log,
+                start,
+                end,
+                t,
+                &format!("g-{i}"),
+                None,
+            ));
+        }
+
+        let started = std::time::Instant::now();
+        let plan = resolve_restore_chain(&headers, None).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(plan.steps.len(), 1001);
+        assert!(
+            elapsed.as_millis() < 250,
+            "1000-log chain resolution took too long: {elapsed:?}"
+        );
+    }
 }

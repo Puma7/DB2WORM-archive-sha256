@@ -87,6 +87,60 @@ mod tests {
         assert_eq!(rebuilt[0], manifest);
     }
 
+    #[test]
+    fn normalize_rel_path_blocks_traversal_and_normalizes_separators() {
+        assert_eq!(normalize_rel_path("").unwrap(), "");
+        assert_eq!(normalize_rel_path("a\\b//./c").unwrap(), "a/b/c");
+        assert!(matches!(
+            normalize_rel_path("/etc/passwd"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_rel_path(r"C:\Windows\System32"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_rel_path("a/../secret"),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert_eq!(join_rel("", "file.7z"), "file.7z");
+        assert_eq!(join_rel("dir", "file.7z"), "dir/file.7z");
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_boundary_allows_two_locked_and_cleans_unlocked_parts() {
+        let nas_dir = tempdir().unwrap();
+        let staging_dir = tempdir().unwrap();
+        let local_archive = staging_dir.path().join("backup.7z");
+        std::fs::write(&local_archive, b"payload-data").unwrap();
+
+        let backend = LocalStorageBackend::new(nas_dir.path()).unwrap();
+        backend
+            .ensure_dir("DB2WORM/eazybusiness/FULL")
+            .await
+            .unwrap();
+
+        for i in 1..=2 {
+            let stuck = format!("DB2WORM/eazybusiness/FULL/locked_{i}.7z.part");
+            backend.write_bytes(&stuck, b"half").await.unwrap();
+            backend.lock_path(&stuck).unwrap();
+        }
+        backend
+            .write_bytes("DB2WORM/eazybusiness/FULL/unlocked.7z.part", b"tmp")
+            .await
+            .unwrap();
+
+        let manifest = sample_manifest(&local_archive, "ok_attempt.7z");
+        let outcome = upload_backup_atomic(&backend, "DB2WORM", &local_archive, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(outcome.cleaned_part_files, 1);
+        assert_eq!(outcome.stuck_part_files, 2);
+
+        let dup = upload_backup_atomic(&backend, "DB2WORM", &local_archive, &manifest).await;
+        assert!(matches!(dup, Err(StorageError::AlreadyExists(_))));
+    }
+
     #[tokio::test]
     async fn circuit_breaker_trips_on_three_locked_part_files() {
         let nas_dir = tempdir().unwrap();
@@ -96,23 +150,91 @@ mod tests {
 
         let backend = LocalStorageBackend::new(nas_dir.path()).unwrap();
         backend
-            .ensure_dir("DB2Worm/eazybusiness/FULL")
+            .ensure_dir("DB2WORM/eazybusiness/FULL")
             .await
             .unwrap();
         for i in 1..=3 {
-            let stuck = format!("DB2Worm/eazybusiness/FULL/aborted_{i}.7z.part");
+            let stuck = format!("DB2WORM/eazybusiness/FULL/aborted_{i}.7z.part");
             backend.write_bytes(&stuck, b"half").await.unwrap();
             backend.lock_path(&stuck).unwrap();
         }
 
         let manifest = sample_manifest(&local_archive, "next_attempt.7z");
-        let err = upload_backup_atomic(&backend, "DB2Worm", &local_archive, &manifest)
+        let err = upload_backup_atomic(&backend, "DB2WORM", &local_archive, &manifest)
             .await
             .unwrap_err();
         assert!(matches!(
             err,
             StorageError::CircuitBreakerTripped { stuck_count: 3, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn remote_size_mismatch_aborts_and_cleans_partial_upload() {
+        struct TruncatingBackend(LocalStorageBackend);
+
+        #[async_trait::async_trait]
+        impl StorageBackend for TruncatingBackend {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.0.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.0.list_dir(rel_dir).await
+            }
+            async fn write_file_from_local(
+                &self,
+                _local_path: &std::path::Path,
+                rel_dest: &str,
+            ) -> Result<u64, StorageError> {
+                self.0.write_bytes(rel_dest, b"short").await?;
+                Ok(5)
+            }
+            async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+                self.0.write_bytes(rel_dest, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.0.read_bytes(rel_path).await
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                self.0.file_size(rel_path).await
+            }
+            async fn rename_no_replace(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), StorageError> {
+                self.0.rename_no_replace(from_rel, to_rel).await
+            }
+            async fn overwrite_existing(
+                &self,
+                rel_path: &str,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                self.0.overwrite_existing(rel_path, data).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.0.delete_file(rel_path).await
+            }
+        }
+
+        let nas_dir = tempdir().unwrap();
+        let staging_dir = tempdir().unwrap();
+        let local_archive = staging_dir.path().join("backup.7z");
+        std::fs::write(&local_archive, b"much-longer-archive-content").unwrap();
+
+        let backend = TruncatingBackend(LocalStorageBackend::new(nas_dir.path()).unwrap());
+        let manifest = sample_manifest(&local_archive, "truncated.7z");
+        let err = upload_backup_atomic(&backend, "DB2WORM", &local_archive, &manifest)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::RemoteSizeMismatch { .. }));
+        assert!(
+            backend
+                .list_dir("DB2WORM/eazybusiness/FULL")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

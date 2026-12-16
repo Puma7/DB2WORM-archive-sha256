@@ -175,14 +175,13 @@ pub async fn run_worm_probe(
     let (detected_level, note) = if overwrite_blocked && delete_blocked {
         (
             WormProtectionLevel::Configured,
-            "WORM-Probe bestanden: Überschreiben und Löschen wurden vom Speicher blockiert."
-                .to_string(),
+            "WORM probe passed: storage blocked both overwrite and deletion.".to_string(),
         )
     } else {
         (
             WormProtectionLevel::Standard,
             format!(
-                "WARNUNG: Speicher verhält sich veränderbar (overwrite_blocked={overwrite_blocked}, delete_blocked={delete_blocked}). WORM-Auto-Lock-Frist oder Freigabe-Einstellung prüfen!"
+                "WARNING: storage behaved mutably (overwrite_blocked={overwrite_blocked}, delete_blocked={delete_blocked}). Check WORM Auto-Lock timer and share permissions."
             ),
         )
     };

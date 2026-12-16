@@ -427,5 +427,19 @@ mod tests {
             .unwrap();
         let restored = out_dir.join("eazybusiness_FULL.bak");
         assert!(verify_file_sha256(&restored, &orig_hash).unwrap());
+
+        // Validation guards: invalid compression level and missing input file.
+        let mut bad_level = archiver.config().clone();
+        bad_level.compression_level = 10;
+        assert!(matches!(
+            SevenZipArchiver::new(bad_level),
+            Err(ArchiverError::InvalidCompressionLevel(10))
+        ));
+        assert!(matches!(
+            archiver
+                .compress_file(&dir.path().join("missing.bak"), &archive, None)
+                .await,
+            Err(ArchiverError::InputNotFound(_))
+        ));
     }
 }

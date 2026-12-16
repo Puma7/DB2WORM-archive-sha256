@@ -155,7 +155,7 @@ pub async fn run_preflight(
             target_peer_key_expiry: None,
             unattended_mode: None,
             warnings: vec![
-                "Offline-LAN-Profil aktiv: Tailscale-Prüfung übersprungen (SMB3-Verschlüsselung empfohlen)."
+                "Offline-LAN profile active: Tailscale check skipped (enforce SMB3 transport encryption)."
                     .to_string(),
             ],
             errors: Vec::new(),
@@ -233,15 +233,15 @@ pub fn evaluate_status_json(
 
     if !is_tailscale_ip(target_ip) {
         errors.push(format!(
-            "Ziel-IP {target_ip} liegt außerhalb des Tailscale-Adressbereichs (100.64.0.0/10 bzw. fd7a:115c:a1e0::/48)."
+            "Target IP {target_ip} is outside the Tailscale address range (100.64.0.0/10 or fd7a:115c:a1e0::/48)."
         ));
     }
 
     let backend_state = raw.backend_state.clone();
     if backend_state.as_deref() != Some("Running") {
         errors.push(format!(
-            "Tailscale-Backend ist nicht im Zustand 'Running' (aktuell: {}).",
-            backend_state.as_deref().unwrap_or("unbekannt")
+            "Tailscale backend is not in 'Running' state (current: {}).",
+            backend_state.as_deref().unwrap_or("unknown")
         ));
     }
 
@@ -251,7 +251,7 @@ pub fn evaluate_status_json(
         .as_ref()
         .and_then(|n| parse_expiry(n.key_expiry.as_deref()));
     check_key_expiry(
-        "Dieser Server",
+        "Local server",
         self_key_expiry,
         now_utc,
         config.key_expiry_warning_days,
@@ -275,11 +275,11 @@ pub fn evaluate_status_json(
                 .unwrap_or_else(|| target_str.clone());
             if peer.online != Some(true) {
                 errors.push(format!(
-                    "Tailscale-Ziel-Peer '{name}' ({target_ip}) ist offline."
+                    "Tailscale target peer '{name}' ({target_ip}) is offline."
                 ));
             }
             check_key_expiry(
-                &format!("Ziel-NAS '{name}'"),
+                &format!("Target NAS '{name}'"),
                 expiry,
                 now_utc,
                 config.key_expiry_warning_days,
@@ -289,7 +289,7 @@ pub fn evaluate_status_json(
             (Some(name), peer.online, expiry)
         } else {
             errors.push(format!(
-                "Kein Tailscale-Peer mit Ziel-IP {target_ip} im aktuellen Tailnet gefunden."
+                "No Tailscale peer with target IP {target_ip} found in the active tailnet."
             ));
             (None, None, None)
         };
@@ -299,13 +299,13 @@ pub fn evaluate_status_json(
             Some(true) => {}
             Some(false) => {
                 warnings.push(
-                    "Windows Tailscale Unattended Mode ist AUS! Nach einem Neustart ohne RDP-Anmeldung bricht der Backup-Tunnel ab (`tailscale up --unattended`)."
+                    "Windows Tailscale Unattended Mode is DISABLED. Backup tunnel will drop after reboot without an RDP session (`tailscale up --unattended`)."
                         .to_string(),
                 );
             }
             None => {
                 warnings.push(
-                    "Tailscale Unattended Mode konnte nicht automatisch ausgelesen werden — bitte manuell prüfen."
+                    "Could not read Tailscale Unattended Mode automatically — please verify manually."
                         .to_string(),
                 );
             }
@@ -352,13 +352,13 @@ fn check_key_expiry(
     };
     if exp <= now_utc {
         errors.push(format!(
-            "{label}: Tailscale-Schlüssel ist seit {} abgelaufen!",
+            "{label}: Tailscale node key expired on {}!",
             exp.to_rfc3339()
         ));
     } else if exp <= now_utc + Duration::days(warning_days) {
         let days_left = (exp - now_utc).num_days();
         warnings.push(format!(
-            "{label}: Tailscale-Schlüssel läuft in {days_left} Tagen ab ({}) — Key Expiry deaktivieren!",
+            "{label}: Tailscale node key expires in {days_left} days ({}) — disable Key Expiry!",
             exp.format("%Y-%m-%d")
         ));
     }
@@ -393,20 +393,28 @@ mod tests {
 
     #[test]
     fn tailscale_ip_classification() {
+        assert!(is_tailscale_ip(IpAddr::from_str("100.64.0.0").unwrap()));
         assert!(is_tailscale_ip(IpAddr::from_str("100.64.0.10").unwrap()));
-        assert!(is_tailscale_ip(IpAddr::from_str("100.64.0.1").unwrap()));
         assert!(is_tailscale_ip(
-            IpAddr::from_str("100.127.255.254").unwrap()
+            IpAddr::from_str("100.127.255.255").unwrap()
         ));
+        assert!(!is_tailscale_ip(
+            IpAddr::from_str("100.63.255.255").unwrap()
+        ));
+        assert!(!is_tailscale_ip(IpAddr::from_str("100.128.0.0").unwrap()));
+        assert!(!is_tailscale_ip(IpAddr::from_str("99.64.0.1").unwrap()));
         assert!(!is_tailscale_ip(IpAddr::from_str("192.168.1.50").unwrap()));
-        assert!(!is_tailscale_ip(IpAddr::from_str("100.128.0.1").unwrap()));
         assert!(is_tailscale_ip(
             IpAddr::from_str("fd7a:115c:a1e0::1").unwrap()
         ));
+        assert!(!is_tailscale_ip(
+            IpAddr::from_str("fd7a:115c:a1e1::1").unwrap()
+        ));
+        assert!(!is_tailscale_ip(IpAddr::from_str("::1").unwrap()));
     }
 
     #[test]
-    fn preflight_passes_for_healthy_tailnet_and_warns_without_unattended() {
+    fn preflight_passes_for_healthy_tailnet_and_checks_unattended_variants() {
         let cfg = TailscaleConfig::default();
         let target = IpAddr::from_str("100.64.0.10").unwrap();
         let now = Utc::now();
@@ -416,32 +424,84 @@ mod tests {
         assert!(ok.passed);
         assert!(ok.warnings.is_empty());
         assert_eq!(ok.target_peer_hostname.as_deref(), Some("backup-nas"));
+        assert_eq!(ok.target_peer_online, Some(true));
+        assert_eq!(
+            ok.self_dns_name.as_deref(),
+            Some("sql-server.tailnet.ts.net.")
+        );
 
         let no_unattended =
             evaluate_status_json(&cfg, target, SAMPLE_STATUS_OK, Some(false), now, true).unwrap();
         assert!(no_unattended.passed);
         assert_eq!(no_unattended.warnings.len(), 1);
         assert!(no_unattended.warnings[0].contains("Unattended Mode"));
+
+        let unknown_unattended =
+            evaluate_status_json(&cfg, target, SAMPLE_STATUS_OK, None, now, true).unwrap();
+        assert!(unknown_unattended.passed);
+        assert_eq!(unknown_unattended.warnings.len(), 1);
+        assert!(unknown_unattended.warnings[0].contains("manually"));
+
+        // Linux host does not emit Windows Unattended Mode warning.
+        let linux_ok =
+            evaluate_status_json(&cfg, target, SAMPLE_STATUS_OK, Some(false), now, false).unwrap();
+        assert!(linux_ok.passed);
+        assert!(linux_ok.warnings.is_empty());
     }
 
     #[test]
-    fn preflight_blocks_non_tailnet_ip_and_offline_peer() {
+    fn preflight_blocks_stopped_backend_offline_peer_and_invalid_json() {
         let cfg = TailscaleConfig::default();
-        let lan_ip = IpAddr::from_str("192.168.178.20").unwrap();
-        let rep =
-            evaluate_status_json(&cfg, lan_ip, SAMPLE_STATUS_OK, Some(true), Utc::now(), true)
-                .unwrap();
+        let target = IpAddr::from_str("100.64.0.10").unwrap();
+        let now = Utc::now();
+
+        let stopped = SAMPLE_STATUS_OK.replace("Running", "Stopped");
+        let rep = evaluate_status_json(&cfg, target, &stopped, Some(true), now, false).unwrap();
         assert!(!rep.passed);
-        assert!(rep.errors.len() >= 2);
+        assert!(rep.errors.iter().any(|e| e.contains("Stopped")));
+
+        let offline = SAMPLE_STATUS_OK.replace(
+            r#""HostName": "backup-nas",
+                "DNSName": "backup-nas.tailnet.ts.net.",
+                "TailscaleIPs": ["100.64.0.10"],
+                "Online": true"#,
+            r#""HostName": "backup-nas",
+                "DNSName": "backup-nas.tailnet.ts.net.",
+                "TailscaleIPs": ["100.64.0.10"],
+                "Online": false"#,
+        );
+        let rep_off = evaluate_status_json(&cfg, target, &offline, Some(true), now, false).unwrap();
+        assert!(!rep_off.passed);
+        assert!(rep_off.errors.iter().any(|e| e.contains("offline")));
+
+        let lan_ip = IpAddr::from_str("192.168.178.20").unwrap();
+        let rep_lan =
+            evaluate_status_json(&cfg, lan_ip, SAMPLE_STATUS_OK, Some(true), now, true).unwrap();
+        assert!(!rep_lan.passed);
+        assert!(rep_lan.errors.len() >= 2);
+
+        assert!(matches!(
+            evaluate_status_json(&cfg, target, "{invalid-json", None, now, false),
+            Err(TailscaleError::InvalidJson(_))
+        ));
     }
 
     #[test]
-    fn preflight_warns_on_expiring_key_and_fails_on_expired_key() {
+    fn preflight_handles_far_future_expiring_and_expired_keys() {
         let cfg = TailscaleConfig::default();
         let target = IpAddr::from_str("100.64.0.10").unwrap();
         let now = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
+
+        let far_future = SAMPLE_STATUS_OK.replace(
+            r#""KeyExpiry": "0001-01-01T00:00:00Z""#,
+            r#""KeyExpiry": "2027-06-01T12:00:00Z""#,
+        );
+        let far_rep =
+            evaluate_status_json(&cfg, target, &far_future, Some(true), now, false).unwrap();
+        assert!(far_rep.passed);
+        assert!(far_rep.warnings.is_empty());
 
         let expiring_json = SAMPLE_STATUS_OK.replace(
             r#""KeyExpiry": "0001-01-01T00:00:00Z""#,
@@ -459,5 +519,21 @@ mod tests {
         let fail_rep =
             evaluate_status_json(&cfg, target, &expired_json, Some(true), now, false).unwrap();
         assert!(!fail_rep.passed);
+        assert_eq!(fail_rep.errors.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn offline_lan_profile_passes_without_tailscale_cli() {
+        let cfg = TailscaleConfig {
+            profile: NetworkProfile::OfflineLan,
+            binary_path: None,
+            ..Default::default()
+        };
+        let rep = run_preflight(&cfg, IpAddr::from_str("192.168.10.50").unwrap())
+            .await
+            .unwrap();
+        assert!(rep.passed);
+        assert_eq!(rep.profile, NetworkProfile::OfflineLan);
+        assert_eq!(rep.warnings.len(), 1);
     }
 }
