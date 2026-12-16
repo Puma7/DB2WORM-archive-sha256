@@ -1,15 +1,22 @@
 pub mod backend;
 pub mod error;
 pub mod local;
+pub mod profiles;
 pub mod protocol;
+pub mod s3;
 pub mod smb3;
 
 pub use backend::{RemoteEntry, StorageBackend, join_rel, normalize_rel_path};
 pub use error::StorageError;
 pub use local::LocalStorageBackend;
+pub use profiles::{NasVendorProfile, ProfileAssessment};
 pub use protocol::{
     UploadOutcome, WormProbeResult, reconstruct_manifests_in_dir, run_worm_probe,
     upload_backup_atomic,
+};
+pub use s3::{
+    ObjectLockStatus, S3Config, S3ObjectLockBackend, S3ObjectLockMode, build_sigv4_headers,
+    extract_host_from_endpoint, sha256_hex,
 };
 pub use smb3::{Smb3Config, Smb3StorageBackend};
 
@@ -256,5 +263,95 @@ mod tests {
         assert_eq!(mutable_res.detected_level, WormProtectionLevel::Standard);
         assert!(!mutable_res.overwrite_blocked);
         assert!(!mutable_res.delete_blocked);
+    }
+
+    #[test]
+    fn nas_profiles_clamp_worm_levels_honestly_in_en_and_de() {
+        use db2worm_core::Locale;
+
+        assert_eq!(
+            NasVendorProfile::SynologyWriteOnce.clamp_level(WormProtectionLevel::Verified),
+            WormProtectionLevel::Verified
+        );
+        assert_eq!(
+            NasVendorProfile::UbiquitiUniFiEnas.clamp_level(WormProtectionLevel::Verified),
+            WormProtectionLevel::Configured
+        );
+        // Non-ENAS UniFi UNAS must NEVER claim file-level WORM!
+        assert_eq!(
+            NasVendorProfile::UbiquitiUniFiUnas.clamp_level(WormProtectionLevel::Verified),
+            WormProtectionLevel::SnapshotProtected
+        );
+        assert_eq!(
+            NasVendorProfile::GenericSmb.clamp_level(WormProtectionLevel::Configured),
+            WormProtectionLevel::Standard
+        );
+
+        for profile in [
+            NasVendorProfile::SynologyWriteOnce,
+            NasVendorProfile::UbiquitiUniFiEnas,
+            NasVendorProfile::UbiquitiUniFiUnas,
+            NasVendorProfile::TrueNas,
+            NasVendorProfile::S3ObjectLock,
+            NasVendorProfile::GenericSmb,
+            NasVendorProfile::LocalUsbOffline,
+        ] {
+            let en = profile.assess(Locale::En);
+            let de = profile.assess(Locale::De);
+            assert!(!en.guidance.is_empty());
+            assert_ne!(en.guidance, de.guidance);
+        }
+    }
+
+    #[test]
+    fn s3_sigv4_signer_and_endpoint_parser_work_deterministically() {
+        use chrono::TimeZone;
+
+        assert_eq!(
+            extract_host_from_endpoint("https://s3.eu-central-1.amazonaws.com/").unwrap(),
+            "s3.eu-central-1.amazonaws.com"
+        );
+        assert_eq!(
+            extract_host_from_endpoint("http://100.64.0.10:8333").unwrap(),
+            "100.64.0.10:8333"
+        );
+        assert!(extract_host_from_endpoint("no-scheme.example.com").is_err());
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
+        let extra = vec![
+            (
+                "x-amz-object-lock-mode".to_string(),
+                S3ObjectLockMode::Compliance.as_header_value().to_string(),
+            ),
+            (
+                "x-amz-object-lock-retain-until-date".to_string(),
+                "2027-01-15T12:00:00Z".to_string(),
+            ),
+        ];
+        let headers = build_sigv4_headers(
+            "PUT",
+            "/db2worm-bucket/backup.7z",
+            "",
+            "s3.example.internal",
+            "eu-central-1",
+            "AKIAEXAMPLE",
+            "secret-key",
+            &sha256_hex(b"payload"),
+            &extra,
+            now,
+        )
+        .unwrap();
+
+        let auth = headers
+            .get(reqwest::header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261216/eu-central-1/s3/aws4_request"
+        ));
+        assert!(auth.contains("x-amz-object-lock-mode"));
+        assert!(auth.contains("Signature="));
+        assert_eq!(S3ObjectLockMode::Governance.as_header_value(), "GOVERNANCE");
     }
 }
