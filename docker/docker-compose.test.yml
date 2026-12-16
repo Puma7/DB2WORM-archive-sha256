@@ -1,0 +1,73 @@
+# Multi-system integration test environment for DB2WORM:
+#   - Microsoft SQL Server 2022 Developer Edition
+#   - PostgreSQL 17
+#   - Samba 4 SMB3 NAS share (simulated backup target)
+#   - DB2WORM independent watcher (`db2worm-watch`)
+#
+# Usage:
+#   docker compose -f docker/docker-compose.test.yml up -d
+#   docker compose -f docker/docker-compose.test.yml down -v
+
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: db2worm-test-mssql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: "Developer"
+      MSSQL_SA_PASSWORD: "${DB2WORM_TEST_MSSQL_SA_PASSWORD:-Db2Worm_Test!2026}"
+    ports:
+      - "127.0.0.1:14330:1433"
+    volumes:
+      - mssql_backups:/var/opt/mssql/backups
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$${MSSQL_SA_PASSWORD}\" -C -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: db2worm-test-postgres
+    environment:
+      POSTGRES_USER: "postgres"
+      POSTGRES_PASSWORD: "${DB2WORM_TEST_PG_PASSWORD:-Db2Worm_Pg!2026}"
+      POSTGRES_DB: "db2worm_test"
+    ports:
+      - "127.0.0.1:54320:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d db2worm_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  samba-nas:
+    image: dperson/samba:latest
+    container_name: db2worm-test-nas
+    command: >-
+      -p
+      -u "sqlbackup;${DB2WORM_TEST_SMB_PASSWORD:-Db2Worm_Smb!2026}"
+      -s "sqlbackup;/mount/sqlbackup;yes;no;no;sqlbackup"
+    ports:
+      - "127.0.0.1:4450:445"
+    volumes:
+      - nas_share:/mount/sqlbackup
+
+  watcher:
+    build:
+      context: ..
+      dockerfile: crates/db2worm-watch/Dockerfile
+    container_name: db2worm-test-watcher
+    profiles: ["watch"]
+    environment:
+      DB2WORM_BACKUP_ROOT: "/backups/DB2WORM"
+      DB2WORM_STATE_DIR: "/state"
+      DB2WORM_REQUIRED_DBS: "TestDB"
+    volumes:
+      - nas_share:/backups:ro
+      - watch_state:/state
+
+volumes:
+  mssql_backups:
+  nas_share:
+  watch_state:
