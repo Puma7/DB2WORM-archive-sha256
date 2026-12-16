@@ -58,6 +58,13 @@ cargo run -p db2worm-daemon -- print-windows-service
 cargo run -p db2worm-restore -- --local-dir .\nas-root scan
 ```
 
+### Packaging & Releases
+
+Tagging `v*` triggers `.github/workflows/release.yml` to build and publish:
+- **Windows Server (`x64`):** WiX v4 MSI installer (`installer/wix/db2worm.wxs`, installs the `DB2WORM` Windows Service + SHA-256-verified official 7-Zip `24.09`) and portable `.zip`
+- **Linux (`x64`):** `.tar.gz` archive containing `db2wormd`, `db2worm-restore`, `db2worm-watch`, SHA-256-verified `7zz`, and `packaging/linux/install.sh` (hardened `systemd` service)
+- **`SHA256SUMS.txt`** covering every published artifact
+
 ### Multi-System Docker Test Environment
 
 See [docker/README.md](docker/README.md) and [docker/docker-compose.test.yml](docker/docker-compose.test.yml) to spin up real local **MS SQL Server 2022**, **PostgreSQL 17**, **Samba SMB3**, and the **`db2worm-watch`** container.
