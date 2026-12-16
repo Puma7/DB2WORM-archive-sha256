@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/db2worm-core",
+    "crates/db2worm-archiver",
+    "crates/db2worm-tailscale",
+    "crates/db2worm-storage",
+    "crates/db2worm-db-mssql",
+    "crates/db2worm-cli",
+]
+
+[workspace.package]
+version = "0.1.0-poc"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Puma7/DB2WORM"
+rust-version = "1.93"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[workspace.dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+smb = "0.13"
+sysinfo = "0.33"
+tempfile = "3"
+thiserror = "2"
+tiberius = { package = "tiberius-ng", version = "0.13", default-features = false, features = ["rustls", "chrono", "tds73", "winauth", "sql-browser-tokio"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde"] }
+zeroize = { version = "1", features = ["derive"] }
+
+db2worm-core = { path = "crates/db2worm-core" }
+db2worm-archiver = { path = "crates/db2worm-archiver" }
+db2worm-tailscale = { path = "crates/db2worm-tailscale" }
+db2worm-storage = { path = "crates/db2worm-storage" }
+db2worm-db-mssql = { path = "crates/db2worm-db-mssql" }

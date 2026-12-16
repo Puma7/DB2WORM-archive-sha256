@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Local test data, secrets, backups & databases
+*.bak
+*.trn
+*.7z
+*.part
+*.dat
+*.key
+*.pfx
+*.pem
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+secrets/
+staging/
