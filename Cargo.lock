@@ -839,6 +839,7 @@ name = "db2worm-daemon"
 version = "1.0.0-rc.1"
 dependencies = [
  "askama",
+ "async-trait",
  "axum",
  "chrono",
  "clap",
@@ -850,6 +851,7 @@ dependencies = [
  "db2worm-notify",
  "db2worm-restore",
  "db2worm-storage",
+ "db2worm-tailscale",
  "db2worm-watch",
  "reqwest",
  "serde",

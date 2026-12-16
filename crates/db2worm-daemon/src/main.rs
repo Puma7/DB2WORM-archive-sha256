@@ -302,8 +302,11 @@ mod tests {
             ))
             .unwrap();
 
+        let mut cfg = DaemonConfig::default();
+        cfg.storage.local_path = Some(dir.path().join("nas"));
+        cfg.storage.smb_unc = None;
         let state = Arc::new(AppState {
-            config: DaemonConfig::default(),
+            config: Mutex::new(cfg),
             catalog: Mutex::new(store),
             config_path: dir.path().join("db2worm.toml"),
         });
@@ -401,6 +404,77 @@ mod tests {
             .await
             .unwrap();
         assert!(health.contains(r#""status":"ok""#));
+
+        // POST /settings/save MUST reject Production mode without recovery_key_confirmed!
+        let rejected = client
+            .post(format!("{base}/settings/save"))
+            .form(&[
+                ("locale", "en"),
+                ("theme", "light"),
+                ("mode", "production"),
+                ("quota_gb", "2048"),
+                ("retention_days", "35"),
+                ("worm_lock_days", "30"),
+                ("full_hour_utc", "1"),
+                ("full_minute_utc", "5"),
+                ("log_interval_minutes", "10"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(rejected.contains("Rejected:"));
+        assert!(rejected.contains("recovery_key_confirmed"));
+
+        // POST /settings/save succeeds with recovery_key_confirmed=true and persists to TOML!
+        let saved = client
+            .post(format!("{base}/settings/save"))
+            .form(&[
+                ("locale", "de"),
+                ("theme", "dark"),
+                ("mode", "production"),
+                ("quota_gb", "2048"),
+                ("retention_days", "40"),
+                ("worm_lock_days", "30"),
+                ("full_hour_utc", "2"),
+                ("full_minute_utc", "15"),
+                ("log_interval_minutes", "10"),
+                ("recovery_key_confirmed", "true"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(saved.contains("Einstellungen gespeichert"));
+        assert!(saved.contains(r#"lang="de" data-theme="dark""#));
+        let reloaded = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+        assert_eq!(reloaded.mode, OperatingMode::Production);
+        assert_eq!(reloaded.storage.retention_days, 40);
+
+        // POST /actions/reconstruct & /actions/worm-probe run against configured storage
+        let recon = client
+            .post(format!("{base}/actions/reconstruct"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(recon.contains("Catalog reconstructed from NAS"));
+
+        let probe = client
+            .post(format!("{base}/actions/worm-probe"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(probe.contains("WORM Probe Result:"));
 
         let unit = render_systemd_unit(
             std::path::Path::new("/usr/local/bin/db2wormd"),

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod pipeline;
 pub mod scheduler;
 pub mod service;
 pub mod web;
@@ -16,6 +17,10 @@ use tracing::info;
 
 pub use config::{
     ConfigError, DaemonConfig, OperatingMode, ScheduleConfig, StorageTargetConfig, Theme,
+};
+pub use pipeline::{
+    BackupJobOutcome, BackupProducer, PipelineError, ProducedBackup, check_network_gate,
+    execute_automated_restore_test, execute_backup_pipeline, open_configured_storage,
 };
 pub use scheduler::{
     CutoverError, CutoverPhase, CutoverPreconditions, CutoverStateMachine,
@@ -51,7 +56,7 @@ pub async fn run_daemon_server(
 
     let bind_addr = cfg.bind_addr.clone();
     let state = Arc::new(AppState {
-        config: cfg,
+        config: Mutex::new(cfg),
         catalog: Mutex::new(store),
         config_path: cfg_path,
     });
@@ -76,11 +81,11 @@ pub async fn run_daemon_server(
                         continue;
                     }
                     last_tick_key = Some(key);
-                    let actions = due_actions_at(
-                        &sched_state.config.schedule,
-                        sched_state.config.mode,
-                        now,
-                    );
+                    let actions = sched_state
+                        .config
+                        .lock()
+                        .map(|c| due_actions_at(&c.schedule, c.mode, now))
+                        .unwrap_or_default();
                     if !actions.is_empty() {
                         let tick_op = OperationId::new();
                         info!(operation_id = %tick_op, ?actions, "Scheduled backup actions due");

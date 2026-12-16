@@ -1,8 +1,94 @@
 {% extends "base.html" %}
 {% block content %}
+{% if !status_message.is_empty() %}
+<div class="card" style="border-left: 4px solid {% if status_is_error %}#b91c1c{% else %}#15803d{% endif %};">
+  <strong>{{ status_message }}</strong>
+</div>
+{% endif %}
+
 <div class="card">
   <h2>{{ heading_settings }}</h2>
-  <p class="muted">Active configuration (sanitized, no passwords):</p>
+  <form method="post" action="/settings/save">
+    <div class="grid">
+      <div>
+        <label>Language<br>
+          <select name="locale">
+            <option value="en"{% if cfg_locale == "en" %} selected{% endif %}>English (en)</option>
+            <option value="de"{% if cfg_locale == "de" %} selected{% endif %}>Deutsch (de)</option>
+          </select>
+        </label>
+      </div>
+      <div>
+        <label>Theme<br>
+          <select name="theme">
+            <option value="light"{% if cfg_theme == "light" %} selected{% endif %}>Light</option>
+            <option value="dark"{% if cfg_theme == "dark" %} selected{% endif %}>Dark</option>
+          </select>
+        </label>
+      </div>
+      <div>
+        <label>Operating Mode<br>
+          <select name="mode">
+            <option value="test"{% if cfg_mode == "test" %} selected{% endif %}>Test (COPY_ONLY FULL)</option>
+            <option value="production"{% if cfg_mode == "production" %} selected{% endif %}>Production (FULL + DIFF + LOG)</option>
+          </select>
+        </label>
+      </div>
+      <div>
+        <label>NAS Quota (GB)<br>
+          <input type="number" name="quota_gb" min="1" value="{{ cfg_quota_gb }}">
+        </label>
+      </div>
+      <div>
+        <label>Retention (Days)<br>
+          <input type="number" name="retention_days" min="1" value="{{ cfg_retention_days }}">
+        </label>
+      </div>
+      <div>
+        <label>WORM Lock (Days)<br>
+          <input type="number" name="worm_lock_days" min="0" value="{{ cfg_worm_lock_days }}">
+        </label>
+      </div>
+      <div>
+        <label>FULL Hour (UTC)<br>
+          <input type="number" name="full_hour_utc" min="0" max="23" value="{{ cfg_full_hour_utc }}">
+        </label>
+      </div>
+      <div>
+        <label>FULL Minute (UTC)<br>
+          <input type="number" name="full_minute_utc" min="0" max="59" value="{{ cfg_full_minute_utc }}">
+        </label>
+      </div>
+      <div>
+        <label>LOG Interval (min)<br>
+          <input type="number" name="log_interval_minutes" min="1" max="60" value="{{ cfg_log_interval_minutes }}">
+        </label>
+      </div>
+    </div>
+    <p style="margin-top:0.75rem;">
+      <label>
+        <input type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %}>
+        7-Zip Recovery Key exported &amp; verified (required for encrypted Production mode)
+      </label>
+    </p>
+    <button type="submit">{{ btn_save }}</button>
+  </form>
+</div>
+
+<div class="card">
+  <h3>{{ heading_actions }}</h3>
+  <div style="display:flex; gap:0.75rem; flex-wrap:wrap;">
+    <form method="post" action="/actions/reconstruct">
+      <button type="submit">{{ btn_reconstruct }}</button>
+    </form>
+    <form method="post" action="/actions/worm-probe">
+      <button type="submit">{{ btn_worm_probe }}</button>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Active Configuration (sanitized, no passwords)</h3>
   <pre>{{ config_toml }}</pre>
 </div>
 

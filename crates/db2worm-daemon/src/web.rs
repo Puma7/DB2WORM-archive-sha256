@@ -1,25 +1,38 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{Form, Query, State};
 use axum::http::header;
 use axum::response::{Html, IntoResponse};
-use axum::routing::get;
+use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogStore, compute_storage_forecast};
-use db2worm_core::{BackupKind, GIB, Locale, WormProtectionLevel};
+use db2worm_core::{
+    AuditEvent, BackupKind, GIB, Locale, OperationId, SecretString, WormProtectionLevel,
+    sanitize_identifier,
+};
 use db2worm_db_mssql::{BackupHeaderInfo, quote_ident, quote_literal, resolve_restore_chain};
+use db2worm_restore::reconstruct_all_timelines;
+use db2worm_storage::{join_rel, normalize_rel_path, run_worm_probe};
 use serde::Deserialize;
 
 use crate::config::{DaemonConfig, OperatingMode, Theme};
+use crate::pipeline::open_configured_storage;
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 
 pub struct AppState {
-    pub config: DaemonConfig,
+    pub config: Mutex<DaemonConfig>,
     pub catalog: Mutex<CatalogStore>,
     pub config_path: PathBuf,
+}
+
+impl AppState {
+    fn config_snapshot(&self) -> DaemonConfig {
+        self.config.lock().map(|c| c.clone()).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -29,6 +42,20 @@ pub struct UiParams {
     pub q: Option<String>,
     pub db: Option<String>,
     pub stop_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SettingsForm {
+    pub locale: String,
+    pub theme: String,
+    pub mode: String,
+    pub quota_gb: u64,
+    pub retention_days: u32,
+    pub worm_lock_days: u32,
+    pub full_hour_utc: u32,
+    pub full_minute_utc: u32,
+    pub log_interval_minutes: u32,
+    pub recovery_key_confirmed: Option<String>,
 }
 
 struct UiChrome {
@@ -205,6 +232,22 @@ struct SettingsTemplate {
     current_path: String,
     page_title: String,
     heading_settings: String,
+    heading_actions: String,
+    btn_save: String,
+    btn_reconstruct: String,
+    btn_worm_probe: String,
+    status_message: String,
+    status_is_error: bool,
+    cfg_locale: String,
+    cfg_theme: String,
+    cfg_mode: String,
+    cfg_quota_gb: u64,
+    cfg_retention_days: u32,
+    cfg_worm_lock_days: u32,
+    cfg_full_hour_utc: u32,
+    cfg_full_minute_utc: u32,
+    cfg_log_interval_minutes: u32,
+    cfg_recovery_key_confirmed: bool,
     config_toml: String,
     systemd_unit: String,
     windows_cmds: String,
@@ -216,6 +259,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/restore", get(restore_handler))
         .route("/history", get(history_handler))
         .route("/settings", get(settings_handler))
+        .route("/settings/save", post(save_settings_handler))
+        .route("/actions/reconstruct", post(reconstruct_action_handler))
+        .route("/actions/worm-probe", post(worm_probe_action_handler))
         .route("/export/backups.csv", get(export_backups_csv))
         .route("/export/config.toml", get(export_config_toml))
         .route("/health", get(health_handler))
@@ -248,8 +294,9 @@ async fn dashboard_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
-    let (locale, theme) = resolve_ui_prefs(&state.config, &params);
-    let chrome = UiChrome::build(locale, theme, state.config.mode);
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &params);
+    let chrome = UiChrome::build(locale, theme, cfg.mode);
 
     let (summaries, all_rows, last_test) = if let Ok(cat) = state.catalog.lock() {
         (
@@ -268,12 +315,12 @@ async fn dashboard_handler(
     let used_bytes: u64 = manifests
         .iter()
         .fold(0u64, |acc, m| acc.saturating_add(m.archive_size_bytes));
-    let quota_bytes = state.config.storage.quota_gb.saturating_mul(GIB);
+    let quota_bytes = cfg.storage.quota_gb.saturating_mul(GIB);
     let forecast = compute_storage_forecast(
         &manifests,
         used_bytes,
         quota_bytes,
-        state.config.storage.retention_days,
+        cfg.storage.retention_days,
         Utc::now(),
     );
 
@@ -320,7 +367,7 @@ async fn dashboard_handler(
         })
         .collect();
 
-    let nas_assessment = state.config.storage.vendor_profile.assess(locale);
+    let nas_assessment = cfg.storage.vendor_profile.assess(locale);
 
     let (
         kpi_recoverable,
@@ -385,8 +432,9 @@ async fn restore_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
-    let (locale, theme) = resolve_ui_prefs(&state.config, &params);
-    let chrome = UiChrome::build(locale, theme, state.config.mode);
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &params);
+    let chrome = UiChrome::build(locale, theme, cfg.mode);
     let selected_db = params.db.clone().unwrap_or_default();
     let stop_at = params.stop_at.clone().unwrap_or_default();
 
@@ -518,8 +566,9 @@ async fn history_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
-    let (locale, theme) = resolve_ui_prefs(&state.config, &params);
-    let chrome = UiChrome::build(locale, theme, state.config.mode);
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &params);
+    let chrome = UiChrome::build(locale, theme, cfg.mode);
     let search_query = params.q.clone().unwrap_or_default();
 
     let raw_events = state
@@ -579,20 +628,263 @@ async fn settings_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
-    let (locale, theme) = resolve_ui_prefs(&state.config, &params);
-    let chrome = UiChrome::build(locale, theme, state.config.mode);
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &params);
+    render_settings_page(
+        &cfg,
+        &state.config_path,
+        locale,
+        theme,
+        String::new(),
+        false,
+    )
+}
 
-    let config_toml = state
-        .config
+async fn save_settings_handler(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<SettingsForm>,
+) -> impl IntoResponse {
+    let op_id = OperationId::new();
+    let mut candidate = state.config_snapshot();
+    candidate.locale = Locale::parse_or_default(&form.locale);
+    candidate.theme = Theme::parse_or_default(&form.theme);
+    candidate.mode = if form.mode.eq_ignore_ascii_case("production") {
+        OperatingMode::Production
+    } else {
+        OperatingMode::Test
+    };
+    candidate.storage.quota_gb = form.quota_gb;
+    candidate.storage.retention_days = form.retention_days;
+    candidate.storage.worm_lock_days = form.worm_lock_days;
+    candidate.schedule.full_hour_utc = form.full_hour_utc;
+    candidate.schedule.full_minute_utc = form.full_minute_utc;
+    candidate.schedule.log_interval_minutes = form.log_interval_minutes;
+    candidate.recovery_key_confirmed = form
+        .recovery_key_confirmed
+        .as_deref()
+        .is_some_and(|v| v == "true" || v == "on" || v == "1");
+
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            if let Ok(mut guard) = state.config.lock() {
+                *guard = candidate.clone();
+            }
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "settings.save",
+                    format!(
+                        "Updated settings (mode={:?}, lang={}, theme={})",
+                        candidate.mode,
+                        candidate.locale.code(),
+                        candidate.theme.as_str()
+                    ),
+                ));
+            }
+            let msg = match candidate.locale {
+                Locale::En => format!("Settings saved successfully (op={op_id})."),
+                Locale::De => format!("Einstellungen gespeichert (op={op_id})."),
+            };
+            render_settings_page(
+                &candidate,
+                &state.config_path,
+                candidate.locale,
+                candidate.theme,
+                msg,
+                false,
+            )
+        }
+        Err(err) => {
+            let current = state.config_snapshot();
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "settings.save",
+                    "E_SETTINGS_VALIDATION",
+                    err.to_string(),
+                ));
+            }
+            let msg = format!("Rejected: {err} (op={op_id})");
+            render_settings_page(
+                &current,
+                &state.config_path,
+                current.locale,
+                current.theme,
+                msg,
+                true,
+            )
+        }
+    }
+}
+
+async fn reconstruct_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
+        .ok()
+        .map(SecretString::new);
+
+    let result: Result<usize, String> = async {
+        let backend = open_configured_storage(&cfg, smb_pw.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        let timelines = reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir)
+            .await
+            .map_err(|e| e.to_string())?;
+        let root = normalize_rel_path(&cfg.storage.subdir).map_err(|e| e.to_string())?;
+        let mut imported = 0usize;
+        if let Ok(cat) = state.catalog.lock() {
+            for tl in timelines {
+                let db_dir = join_rel(&root, &sanitize_identifier(&tl.database_name));
+                for m in &tl.manifests {
+                    let tier_dir = join_rel(&db_dir, m.backup_kind.as_str());
+                    let rel = join_rel(&tier_dir, &m.archive_file_name);
+                    cat.record_backup(&cfg.storage.target_id, &rel, m)
+                        .map_err(|e| e.to_string())?;
+                    imported += 1;
+                }
+            }
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "catalog.reconstruct",
+                format!("Reconstructed {imported} backup manifest(s) from NAS"),
+            ));
+        }
+        Ok(imported)
+    }
+    .await;
+
+    match result {
+        Ok(count) => render_settings_page(
+            &cfg,
+            &state.config_path,
+            cfg.locale,
+            cfg.theme,
+            format!("Catalog reconstructed from NAS: {count} backup(s) imported (op={op_id})."),
+            false,
+        ),
+        Err(err) => {
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "catalog.reconstruct",
+                    "E_CATALOG_RECONSTRUCT",
+                    err.clone(),
+                ));
+            }
+            render_settings_page(
+                &cfg,
+                &state.config_path,
+                cfg.locale,
+                cfg.theme,
+                format!("Catalog reconstruction failed: {err} (op={op_id})"),
+                true,
+            )
+        }
+    }
+}
+
+async fn worm_probe_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
+        .ok()
+        .map(SecretString::new);
+
+    let result: Result<WormProtectionLevel, String> = async {
+        let backend = open_configured_storage(&cfg, smb_pw.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        let probe = run_worm_probe(
+            backend.as_ref(),
+            &cfg.storage.subdir,
+            Duration::from_secs(0),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(cfg.storage.vendor_profile.clamp_level(probe.detected_level))
+    }
+    .await;
+
+    match result {
+        Ok(level) => {
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "storage.worm_probe",
+                    format!("Active WORM probe completed: {level:?}"),
+                ));
+            }
+            render_settings_page(
+                &cfg,
+                &state.config_path,
+                cfg.locale,
+                cfg.theme,
+                format!(
+                    "WORM Probe Result: {} (op={op_id}).",
+                    level.label(cfg.locale)
+                ),
+                false,
+            )
+        }
+        Err(err) => {
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "storage.worm_probe",
+                    "E_WORM_PROBE",
+                    err.clone(),
+                ));
+            }
+            render_settings_page(
+                &cfg,
+                &state.config_path,
+                cfg.locale,
+                cfg.theme,
+                format!("WORM probe failed: {err} (op={op_id})"),
+                true,
+            )
+        }
+    }
+}
+
+fn render_settings_page(
+    cfg: &DaemonConfig,
+    config_path: &std::path::Path,
+    locale: Locale,
+    theme: Theme,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
+    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let config_toml = cfg
         .to_pretty_toml()
         .unwrap_or_else(|e| format!("# error rendering config: {e}"));
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/db2wormd"));
-    let systemd_unit = render_systemd_unit(&bin, &state.config_path, &state.config.data_dir);
-    let windows_cmds = render_windows_service_commands(&bin, &state.config_path);
+    let systemd_unit = render_systemd_unit(&bin, config_path, &cfg.data_dir);
+    let windows_cmds = render_windows_service_commands(&bin, config_path);
 
-    let heading_settings = match locale {
-        Locale::En => "Settings & Service Setup",
-        Locale::De => "Einstellungen & Dienst-Einrichtung",
+    let (heading_settings, heading_actions, btn_save, btn_reconstruct, btn_worm_probe) =
+        match locale {
+            Locale::En => (
+                "Settings & Service Setup",
+                "Maintenance Actions",
+                "Save Settings",
+                "Reconstruct Catalog from NAS",
+                "Run WORM Probe",
+            ),
+            Locale::De => (
+                "Einstellungen & Dienst-Einrichtung",
+                "Wartungsaktionen",
+                "Einstellungen speichern",
+                "Katalog vom NAS rekonstruieren",
+                "WORM-Probe ausführen",
+            ),
+        };
+
+    let cfg_mode = match cfg.mode {
+        OperatingMode::Test => "test",
+        OperatingMode::Production => "production",
     };
 
     render_template(SettingsTemplate {
@@ -608,6 +900,22 @@ async fn settings_handler(
         current_path: "/settings".to_string(),
         page_title: "Settings".to_string(),
         heading_settings: heading_settings.to_string(),
+        heading_actions: heading_actions.to_string(),
+        btn_save: btn_save.to_string(),
+        btn_reconstruct: btn_reconstruct.to_string(),
+        btn_worm_probe: btn_worm_probe.to_string(),
+        status_message,
+        status_is_error,
+        cfg_locale: cfg.locale.code().to_string(),
+        cfg_theme: cfg.theme.as_str().to_string(),
+        cfg_mode: cfg_mode.to_string(),
+        cfg_quota_gb: cfg.storage.quota_gb,
+        cfg_retention_days: cfg.storage.retention_days,
+        cfg_worm_lock_days: cfg.storage.worm_lock_days,
+        cfg_full_hour_utc: cfg.schedule.full_hour_utc,
+        cfg_full_minute_utc: cfg.schedule.full_minute_utc,
+        cfg_log_interval_minutes: cfg.schedule.log_interval_minutes,
+        cfg_recovery_key_confirmed: cfg.recovery_key_confirmed,
         config_toml,
         systemd_unit,
         windows_cmds,
@@ -651,8 +959,8 @@ async fn export_backups_csv(State(state): State<Arc<AppState>>) -> impl IntoResp
 }
 
 async fn export_config_toml(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let body = state
-        .config
+    let cfg = state.config_snapshot();
+    let body = cfg
         .to_pretty_toml()
         .unwrap_or_else(|e| format!("# error: {e}"));
     (
