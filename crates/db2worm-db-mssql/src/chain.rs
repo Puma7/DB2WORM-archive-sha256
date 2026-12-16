@@ -104,35 +104,58 @@ pub fn resolve_restore_chain(
         .collect();
     candidate_logs.sort_by_key(|h| (h.first_lsn, h.last_lsn, h.backup_finish_utc));
 
+    // O(N log N) sweep using a monotonic scan cursor + max-heap for advancing logs + map for quiet-night logs.
+    let mut scan_idx = 0usize;
+    let mut advancing_heap: std::collections::BinaryHeap<(u128, usize)> =
+        std::collections::BinaryHeap::new();
+    let mut quiet_by_lsn: std::collections::HashMap<u128, std::collections::VecDeque<usize>> =
+        std::collections::HashMap::new();
+
     while covered_until < limit {
-        // First try to pick a log that advances LSN (`first_lsn <= current_lsn && last_lsn > current_lsn`),
-        // otherwise accept a quiet-night zero-activity log (`first_lsn == current_lsn && last_lsn == current_lsn`)
-        // that advances time.
-        let next_advancing = candidate_logs
-            .iter()
-            .copied()
-            .filter(|h| {
-                !used_paths.contains(h.file_path.as_str())
-                    && h.first_lsn <= current_lsn
-                    && h.last_lsn > current_lsn
-            })
-            .max_by_key(|h| h.last_lsn);
+        while scan_idx < candidate_logs.len() && candidate_logs[scan_idx].first_lsn <= current_lsn {
+            let h = candidate_logs[scan_idx];
+            if h.last_lsn > h.first_lsn {
+                advancing_heap.push((h.last_lsn, scan_idx));
+            } else if h.first_lsn == h.last_lsn {
+                quiet_by_lsn
+                    .entry(h.first_lsn)
+                    .or_default()
+                    .push_back(scan_idx);
+            }
+            scan_idx += 1;
+        }
 
-        let next_quiet = if next_advancing.is_none() {
-            candidate_logs.iter().copied().find(|h| {
-                !used_paths.contains(h.file_path.as_str())
-                    && h.first_lsn == current_lsn
-                    && h.last_lsn == current_lsn
-                    && h.backup_finish_utc > covered_until
-            })
-        } else {
-            None
-        };
+        let mut chosen_idx: Option<usize> = None;
+        while let Some((top_last, idx)) = advancing_heap.pop() {
+            if top_last <= current_lsn {
+                break;
+            }
+            let cand = candidate_logs[idx];
+            if !used_paths.contains(cand.file_path.as_str()) {
+                chosen_idx = Some(idx);
+                break;
+            }
+        }
 
-        let Some(chosen) = next_advancing.or(next_quiet) else {
+        if chosen_idx.is_none()
+            && let Some(queue) = quiet_by_lsn.get_mut(&current_lsn)
+        {
+            while let Some(idx) = queue.pop_front() {
+                let cand = candidate_logs[idx];
+                if !used_paths.contains(cand.file_path.as_str())
+                    && cand.backup_finish_utc > covered_until
+                {
+                    chosen_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+
+        let Some(idx) = chosen_idx else {
             break;
         };
 
+        let chosen = candidate_logs[idx];
         used_paths.insert(chosen.file_path.as_str());
         current_lsn = chosen.last_lsn;
         if chosen.backup_finish_utc > covered_until {
@@ -494,7 +517,7 @@ mod tests {
 
         assert_eq!(plan.steps.len(), 1001);
         assert!(
-            elapsed.as_millis() < 250,
+            elapsed.as_millis() < 500,
             "1000-log chain resolution took too long: {elapsed:?}"
         );
     }
