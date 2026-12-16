@@ -13,8 +13,8 @@
 1. **No custom backup engine, no homegrown crypto:**
    * Native database engines handle backup & verification (MS SQL: `BACKUP DATABASE/LOG`, `CHECKSUM`, `RESTORE VERIFYONLY`, `DBCC CHECKDB`; PostgreSQL: `pg_dump` / `pg_basebackup` + WAL).
    * Official, **SHA-256 hash-verified `7zz`/`7z.exe`** handles LZMA2 compression and AES-256 encryption including encrypted headers (`-mhe=on`).
-2. **Single binary, unified API + MCP + Web UI:**
-   * Background service (`Windows Service` / `systemd`) with embedded local Web UI (`Askama + HTMX`, zero Node.js build pipeline) **plus** documented REST/OpenAPI backend API **plus** MCP server (`db2worm mcp`) sharing centralized per-account/per-token authorization checks.
+2. **Single binary, dead-simple operation:**
+   * Background service (`Windows Service` / `systemd`) with a tiny embedded local Web UI (`Askama + HTMX`, zero Node.js build pipeline) for a handful of clear settings, live status, and guided restore. No bloated API/MCP framework required (optional read-only health/status hooks only if genuinely needed later).
 3. **Open, tool-independent recovery format (Data Sovereignty):**
    * Standard `.7z` archives containing untouched native `.bak`/`.trn` (or PostgreSQL dumps) alongside human-readable `.manifest.json` files. Emergency restore works with any standard 7-Zip + SQL Server / PostgreSQL even if `DB2WORM` is gone.
 4. **SQLite is never a Single Point of Failure:**
@@ -30,7 +30,6 @@
 flowchart TB
     subgraph SRV["Database Server (Windows Service / Linux systemd)"]
         UI["Embedded Local Web UI (Askama + HTMX, en/de, Light default + Dark)"]
-        API["Unified Backend API + MCP Server (127.0.0.1 + Central AuthZ)"]
         DAEMON["db2wormd (Rust Core, Scheduler, Disk-Guard, Forecast, OperationId)"]
         CAT["Local Catalog (SQLite WAL - reconstructible from NAS)"]
         DBMOD["Database Adapters (V1: MS SQL / V2: PostgreSQL)"]
@@ -53,8 +52,7 @@ flowchart TB
         NOTIFY["SMTP / Webhooks / Healthchecks.io / Uptime Kuma"]
     end
 
-    UI <--> API
-    API <--> DAEMON
+    UI <--> DAEMON
     DAEMON <--> CAT
     DAEMON --> DBMOD
     DBMOD --> STAGE
@@ -69,7 +67,7 @@ flowchart TB
 ```
 
 ### Three Focused Binaries from One Workspace
-1. **`db2wormd`** (Primary Service): Background service, embedded Web UI, unified REST API + MCP server, scheduler, backup/verify/7z/SMB3, automated restore tests.
+1. **`db2wormd`** (Primary Service): Background service, tiny embedded local Web UI, scheduler, backup/verify/7z/SMB3, and automated restore tests — install once and run forever.
 2. **`db2worm-watch`** (Independent NAS Watcher): Tiny Rust binary / Docker container running directly on the NAS. Independently verifies manifests, LSN continuity, actual WORM lock status, and freshness — alerting even if the database server is completely dead (works 100% offline).
 3. **`db2worm-restore`** (Portable Disaster Recovery): Standalone zero-install executable. Launch on a fresh machine -> connect to NAS -> enter decryption key -> reconstruct catalog from manifests -> restore to exact point in time.
 
@@ -94,7 +92,7 @@ flowchart TB
    * Dynamic `DiskGuard` for `FULL`, `DIFF`, and `LOG`.
    * Completeness check against `sys.databases`, `FULL` recovery model guard, pseudo-simple detection for new DBs, foreign backup detection (`DIFF` & `LOG`), 3-step guided cutover with rollback, weekly-slice `msdb` history cleanup, dual-check local cleanup, dependency-aware NAS retention, and storage exhaustion forecasting.
 6. **Observability, Automated Restore Tests & Smart Alerting:**
-   * End-to-end **`operation_id` (`ULID`)** across logs, API, MCP, and every actionable error message (problem + next step + `operation_id`), strictly redacting secrets.
+   * End-to-end **`operation_id` (`ULID`)** across logs, watcher checks, and every actionable error message (problem + next step + `operation_id`), strictly redacting secrets.
    * Scheduled automated restore tests on an isolated instance (`DBCC CHECKDB` + Top-20 table row-count comparison + optional domain SQL checks + real RTO measurement).
    * Smart alerting with night-window awareness, deduplication, automatic recovery ("ALL CLEAR") notifications, and external Dead-Man's-Switch (`PING_URL`).
 
@@ -104,7 +102,8 @@ flowchart TB
 
 * **Languages:** English (`en`, default) + German (`de`).
 * **Themes:** Light mode (default) + Dark mode.
-* **Data-rich tables** (Databases, Backup History, Events, Restore Tests): search, sorting, filtering, user-customizable columns (show/hide/resize), export of the active filtered/sorted view (CSV/JSON), and bulk configuration import/export.
+* **Simplicity First:** Only the settings that actually matter (database connection, schedule, NAS target & WORM probe, 7-Zip encryption key, retention, alerts).
+* **History & Audit Views:** Search/filter on backup & event history plus JSON/CSV export of config & restore reports.
 * **Core Dashboard:** "Recoverable up to HH:MM", database status matrix, last verified restore test + measured duration, WORM protection level, watcher status, and storage capacity forecast.
 * **Point-in-Time Restore Wizard:** Choose DB + timestamp (`STOPAT`) -> automatic chain & integrity verification -> safe default "Restore as new test DB", script export, or double-confirmed production restore.
 
@@ -123,7 +122,7 @@ flowchart TB
 ## 6. Phased Roadmap
 
 * **Phase 0 (Done — `0.1.0-poc`):** 6-crate Rust workspace (`core`, `archiver`, `tailscale`, `storage`, `db-mssql`, `cli`), PoC CLI, CI with coverage & mutation gates.
-* **Phase 1 (Foundation):** `db2wormd` (Windows Service), SQLite catalog + manifest reconstruction, unified REST API + MCP server (`db2worm mcp`), embedded Web UI (Askama + HTMX, `en`/`de`, Light/Dark, setup wizard, searchable/exportable tables).
+* **Phase 1 (Foundation):** `db2wormd` (Windows Service), SQLite catalog + manifest reconstruction, compact embedded Web UI (Askama + HTMX, `en`/`de`, Light/Dark, minimal setup wizard & status dashboard).
 * **Phase 2 (Backup Core):** MS SQL (SQL Login + Windows Auth) `FULL`/`DIFF`/`LOG` + `VERIFYONLY` + 7-Zip + Pure-Rust SMB3 + active WORM probe + Tailscale gate + guided cutover.
 * **Phase 3 (Watcher & Operations):** Independent NAS container `db2worm-watch`, LSN gap auditing, storage forecast, dependency-aware retention, smart alerting + Dead-Man's-Switch.
 * **Phase 4 (Restore & V1.0):** Graphical PITR restore wizard (`STOPAT`), portable `db2worm-restore`, automated restore tests, full Docker E2E & chaos suite, signed Windows installer with hash-verified 7-Zip.

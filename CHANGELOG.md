@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
-- **Engineering & Agent Standards (`AGENTS.md`):** Established English-first (`en` primary, `de` fallback) localization policy, Issues-only external contribution workflow, Unified API + MCP architecture requirement, structured `operation_id` observability, and 95% overall / 100% critical-path test coverage + mutation testing gates.
+- **Engineering & Agent Standards (`AGENTS.md`):** Established English-first (`en` primary, `de` fallback) localization policy, lean KISS/YAGNI focus (no mandatory API/MCP bloat), Issues-only external contribution workflow, structured `operation_id` observability, and 95% overall / 100% critical-path test coverage + mutation testing gates.
 - **Observability & i18n Foundation (`db2worm-core`):** Added `OperationId` (`ULID`), structured `ActionableError` (problem + next step + `operation_id`), and `Locale` (`En` default, `De` fallback) translation catalog.
 - **CI Quality Gates (`.github/workflows/ci.yml`):** Added automated `cargo-llvm-cov` coverage enforcement and `cargo-mutants` mutation testing jobs alongside cross-platform Windows/Ubuntu checks.
 
