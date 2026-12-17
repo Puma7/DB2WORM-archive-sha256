@@ -459,6 +459,7 @@ mod tests {
         assert!(diff_del.contains(&f_other.backup_id));
 
         // Fail-closed when base FULL for retained DIFF/LOG is missing (dependencies cannot be established, #8)
+        // Expired COPY_ONLY FULL must remain deletable (kills `!older.is_copy_only &&` mutant on line 138)!
         let orphan_older = mk_lsn_manifest(
             BackupKind::Log,
             cutoff - Duration::days(5),
@@ -467,6 +468,13 @@ mod tests {
             "g-orph-old",
             None,
             "fork-1",
+        );
+        let orphan_copy_only = mk_manifest_at(
+            "erp",
+            BackupKind::Full,
+            cutoff - Duration::days(5),
+            GIB,
+            true,
         );
         let orphan_retained = mk_lsn_manifest(
             BackupKind::Diff,
@@ -478,7 +486,12 @@ mod tests {
             "fork-1",
         );
         let fail_closed = plan_retention(
-            &[orphan_older.clone(), orphan_retained, m_fresh_full],
+            &[
+                orphan_older.clone(),
+                orphan_copy_only.clone(),
+                orphan_retained,
+                m_fresh_full.clone(),
+            ],
             &default_pol,
             now,
         );
@@ -488,8 +501,15 @@ mod tests {
                 .iter()
                 .any(|m| m.backup_id == orphan_older.backup_id)
         );
+        assert!(
+            fail_closed
+                .deletable
+                .iter()
+                .any(|m| m.backup_id == orphan_copy_only.backup_id)
+        );
 
-        // Regression test for #67: Test-mode daily COPY_ONLY FULL series MUST prune old unlocked copies!
+        // Regression test for #67 + line 95 mutant killers:
+        // 1. Test-mode daily COPY_ONLY FULL series MUST prune old unlocked copies!
         let mut copy_only_series = Vec::new();
         for day in 0..120 {
             copy_only_series.push(mk_manifest_at(
@@ -503,6 +523,94 @@ mod tests {
         let co_plan = plan_retention(&copy_only_series, &default_pol, now);
         assert!(!co_plan.aborted_no_fresh_full);
         assert_eq!(co_plan.deletable.len(), 84); // Days 36..=119 deleted; Days 0..=35 retained!
+
+        // 2. Old-only COPY_ONLY FULLs without a fresh anchor MUST abort (kills `>=` -> `<` on line 95)!
+        let stale_co_only = vec![
+            mk_manifest_at(
+                "stale_co",
+                BackupKind::Full,
+                now - Duration::days(50),
+                GIB,
+                true,
+            ),
+            mk_manifest_at(
+                "stale_co",
+                BackupKind::Full,
+                now - Duration::days(10),
+                GIB,
+                true,
+            ),
+        ];
+        let stale_co_plan = plan_retention(&stale_co_only, &default_pol, now);
+        assert!(stale_co_plan.aborted_no_fresh_full);
+        assert!(stale_co_plan.deletable.is_empty());
+
+        // 3. Fresh COPY_ONLY LOG (not FULL) and fresh regular LOG MUST NOT satisfy fresh COPY_ONLY FULL guard!
+        let co_fresh_log_only = vec![
+            mk_manifest_at(
+                "co_log",
+                BackupKind::Full,
+                now - Duration::days(50),
+                GIB,
+                true,
+            ),
+            mk_manifest_at(
+                "co_log",
+                BackupKind::Log,
+                now - Duration::hours(1),
+                GIB,
+                true,
+            ),
+        ];
+        assert!(plan_retention(&co_fresh_log_only, &default_pol, now).aborted_no_fresh_full);
+        let reg_fresh_log_only = vec![
+            mk_manifest_at(
+                "reg_log",
+                BackupKind::Full,
+                now - Duration::days(50),
+                GIB,
+                true,
+            ),
+            mk_manifest_at(
+                "reg_log",
+                BackupKind::Log,
+                now - Duration::hours(1),
+                GIB,
+                false,
+            ),
+        ];
+        assert!(plan_retention(&reg_fresh_log_only, &default_pol, now).aborted_no_fresh_full);
+
+        // 4. Retained COPY_ONLY LOG must NOT protect an unrelated expired regular FULL (kills line 121 `||` -> `&&`)!
+        let retained_co_log_set = vec![
+            mk_manifest_at(
+                "co_ign",
+                BackupKind::Full,
+                cutoff - Duration::days(10),
+                GIB,
+                false,
+            ),
+            mk_manifest_at(
+                "co_ign",
+                BackupKind::Log,
+                cutoff + Duration::hours(1),
+                GIB,
+                true,
+            ),
+            mk_manifest_at(
+                "co_ign",
+                BackupKind::Full,
+                now - Duration::hours(1),
+                GIB,
+                false,
+            ),
+        ];
+        let retained_co_plan = plan_retention(&retained_co_log_set, &default_pol, now);
+        assert_eq!(retained_co_plan.deletable.len(), 1);
+        assert_eq!(
+            retained_co_plan.deletable[0].backup_id,
+            retained_co_log_set[0].backup_id
+        );
 
         // Mixed cutover: expired copy-only pruned while regular chain without fresh regular FULL stays aborted (#67)
         let mixed_cutover = vec![
@@ -521,7 +629,9 @@ mod tests {
         assert_eq!(mix_plan.deletable.len(), 1);
         assert!(mix_plan.deletable[0].is_copy_only);
 
-        // Anchor via DIFF protects FULL + DIFF + post-DIFF bridge/quiet LOGs while allowing pre-DIFF LOG pruning (#8)
+        // Anchor via DIFF protects FULL + DIFF + post-DIFF bridge/quiet LOGs + overlapping pre-timestamp LOG
+        // while allowing pre-DIFF LOGs, equal-LSN pre-timestamp LOGs, and expired COPY_ONLY LOGs to prune
+        // (kills parse_lsn None/Some(0)/Some(1), line 171 `||`->`&&`, line 187 `>`->`>=`, line 188 `&&`->`||`!)
         let f_diff_anchor = mk_lsn_manifest(
             BackupKind::Full,
             cutoff - Duration::hours(6),
@@ -540,6 +650,26 @@ mod tests {
             None,
             "fork-2",
         );
+        // Pre-timestamp LOG whose last_lsn == anchor.last_lsn (160): NOT needed after DIFF -> deletable!
+        let log_pre_eq_anchor = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::hours(4),
+            "140",
+            "160",
+            "g-lpre-eq",
+            None,
+            "fork-2",
+        );
+        // Overlapping LOG whose timestamp < anchor.created_at_utc YET last_lsn (170) > anchor.last_lsn (160) -> MUST be protected!
+        let log_overlap_before_ts = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::hours(3) - Duration::minutes(5),
+            "155",
+            "170",
+            "g-loverlap",
+            None,
+            "fork-2",
+        );
         let diff_anchor = mk_lsn_manifest(
             BackupKind::Diff,
             cutoff - Duration::hours(3),
@@ -549,6 +679,16 @@ mod tests {
             Some("g-fda"),
             "fork-2",
         );
+        let mut log_copy_only_bridge = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::hours(2) - Duration::minutes(10),
+            "160",
+            "180",
+            "g-lco-bridge",
+            None,
+            "fork-2",
+        );
+        log_copy_only_bridge.is_copy_only = true;
         let log_quiet_post_diff = mk_lsn_manifest(
             BackupKind::Log,
             cutoff - Duration::hours(2),
@@ -589,7 +729,10 @@ mod tests {
             &[
                 f_diff_anchor.clone(),
                 log_pre_diff.clone(),
+                log_pre_eq_anchor.clone(),
+                log_overlap_before_ts.clone(),
                 diff_anchor.clone(),
+                log_copy_only_bridge.clone(),
                 log_quiet_post_diff.clone(),
                 log_post_diff_bridge.clone(),
                 log_after_cutoff,
@@ -601,11 +744,14 @@ mod tests {
         let da_del: std::collections::HashSet<_> =
             da_plan.deletable.iter().map(|m| m.backup_id).collect();
         assert!(da_del.contains(&log_pre_diff.backup_id));
+        assert!(da_del.contains(&log_pre_eq_anchor.backup_id));
+        assert!(da_del.contains(&log_copy_only_bridge.backup_id));
         assert!(!da_del.contains(&f_diff_anchor.backup_id));
         assert!(!da_del.contains(&diff_anchor.backup_id));
+        assert!(!da_del.contains(&log_overlap_before_ts.backup_id));
         assert!(!da_del.contains(&log_quiet_post_diff.backup_id));
         assert!(!da_del.contains(&log_post_diff_bridge.backup_id));
-        assert_eq!(da_plan.protected_by_chain, 4);
+        assert_eq!(da_plan.protected_by_chain, 5);
     }
 
     #[tokio::test]

@@ -67,6 +67,24 @@ mod tests {
                 "token '{non_ulid}' should not normalize as ULID"
             );
         }
+        // Non-numeric / non-timestamp tokens with matching length/suffixes MUST keep distinct fingerprints
+        // (kills is_numeric_or_timestamp_token -> true and `&&` -> `||` mutants on iso_stamp)!
+        assert_ne!(
+            fingerprint_problems(&["Error alpha".to_string()]),
+            fingerprint_problems(&["Error beta".to_string()])
+        );
+        for (a, b) in [
+            ("Backup1234567890", "OtherX1234567890"), // len=16, digit, no 'Z', no 'T'
+            ("Err1Z", "Err2Z"),                       // ends with 'Z', digit, no 'T'
+            ("Host1T", "Host2T"),                     // contains 'T', digit, no 'Z'
+            ("202612170000000Z", "202612180000000Z"), // len=16, ends with 'Z', NO 'T'
+        ] {
+            assert_ne!(
+                fingerprint_problems(&[a.to_string()]),
+                fingerprint_problems(&[b.to_string()]),
+                "non-timestamp tokens '{a}' and '{b}' must not collapse"
+            );
+        }
 
         // Structured ProblemKey fingerprinting (#69) & per-scope isolation (#17)
         let k1 = vec![ProblemKey::new("eazybusiness", "Log", "E_BACKUP")];

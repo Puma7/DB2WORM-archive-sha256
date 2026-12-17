@@ -170,7 +170,6 @@ pub fn plan_retention(
                     if cand.backup_kind != BackupKind::Log
                         || cand.is_copy_only
                         || !same_fork(cand, m)
-                        || cand.created_at_utc > m.created_at_utc
                     {
                         continue;
                     }
