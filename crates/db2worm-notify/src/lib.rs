@@ -228,6 +228,13 @@ mod tests {
             serde_json::from_str(r#"{"reminder_hours": 12}"#).unwrap();
         assert_eq!(minimal_notify.reminder_hours, 12);
         assert!(minimal_notify.webhook_urls.is_empty());
+        // Typos like `webhook_url` MUST fail closed instead of silently disabling alerts!
+        assert!(
+            serde_json::from_str::<NotifyConfig>(
+                r#"{"webhook_url": ["https://hooks.example.com/a"]}"#
+            )
+            .is_err()
+        );
         assert_eq!(
             resolve_smtp_tls_mode(SmtpTlsMode::Auto, 465),
             SmtpTlsMode::ImplicitTls

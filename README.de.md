@@ -122,8 +122,12 @@ DB2WORM verspricht niemals mehr Unveränderlichkeit, als die zugrundeliegende Ha
 
 1. **`db2worm-*-windows-x64.zip`** (oder Linux `.tar.gz`) aus den [GitHub Releases](https://github.com/Puma7/DB2WORM/releases) herunterladen.
 2. Entpacken und **`Start-DB2WORM.cmd`** doppelklicken (unter Linux: `./db2wormd init-config --output ./db2worm.toml && ./db2wormd serve --config ./db2worm.toml`).
-3. Der Browser öffnet **`http://127.0.0.1:8742/settings`**. NAS (`\\<ip>\<share>`, SMB-Benutzer, Unterordner) oder S3 Object Lock eintragen und **Einstellungen speichern**.
-4. Auf **WORM-Testdatei senden** klicken (optional mit Einmal-SMB-Passwort, das nie gespeichert wird) — legt atomar eine SHA-256-geprüfte Testdatei in `<subdir>/_worm_probes/` ab. Danach per **WORM-Probe ausführen** die Unveränderlichkeit prüfen.
+3. Sobald `/health` bereit ist, öffnet der Browser **`http://127.0.0.1:8742/settings`**. Dort einstellen:
+   - **Network Profile:** Ohne Tailscale **`Air-Gapped Offline LAN`** wählen — **oder** bei **`Tailscale Strict`** die **Tailscale Target IP** auf die echte Tailscale-IP deines NAS (`100.x.y.z`) setzen.
+   - **Speicherziel:** SMB-UNC (`\\<nas-ip>\<share>`), SMB-Benutzer und Unterordner eintragen — oder S3 Object Lock (für S3 müssen `DB2WORM_S3_ACCESS_KEY` und `DB2WORM_S3_SECRET_KEY` als Umgebungsvariablen gesetzt sein) — und **Einstellungen speichern**.
+4. Im Abschnitt **Schnelltest** optional das Einmal-SMB-Passwort eingeben (nur im RAM, nie gespeichert), auf **WORM-Testdatei senden** klicken (lädt atomar eine SHA-256-geprüfte Testdatei in `<subdir>/_worm_probes/` hoch) und direkt daneben per **WORM-Probe ausführen** (nutzt dasselbe Passwortfeld) die Unveränderlichkeit prüfen.
+
+*(CLI-Hinweis: `db2wormd test-storage --file ...` lädt maximal 16 MiB unverschlüsselt im Klartext in `_worm_probes/` hoch — auf einem WORM-Ziel gilt die konfigurierte Sperrfrist.)*
 
 ### Aus dem Quellcode bauen & prüfen
 

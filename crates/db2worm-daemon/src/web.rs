@@ -187,12 +187,43 @@ fn verify_mutating_request(
     }
 }
 
+fn percent_decode_form(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn extract_urlencoded_field(body: &str, key: &str) -> Option<String> {
     for pair in body.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && k == key
         {
-            return Some(v.replace('+', " "));
+            return Some(percent_decode_form(v));
         }
     }
     None
@@ -1745,12 +1776,20 @@ async fn worm_probe_action_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
-    let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
-        .ok()
-        .map(SecretString::new);
+    // Accept optional one-time in-memory SMB password from Quick-Test form (passed to both
+    // immediate and delayed follow-up probe, never saved to config, catalog, or logs).
+    let smb_pw = extract_urlencoded_field(&body, "smb_password_once")
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new)
+        .or_else(|| {
+            std::env::var("DB2WORM_SMB_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new)
+        });
 
-    let result: Result<(WormProtectionLevel, Option<u64>), String> = async {
-        check_network_gate(&cfg).await.map_err(|e| e.to_string())?;
+    let result: Result<(WormProtectionLevel, Option<u64>, Vec<String>), String> = async {
+        let preflight = check_network_gate(&cfg).await.map_err(|e| e.to_string())?;
         let backend = open_configured_storage(&cfg, smb_pw.as_ref())
             .await
             .map_err(|e| e.to_string())?;
@@ -1812,12 +1851,12 @@ async fn worm_probe_action_handler(
         } else {
             None
         };
-        Ok((clamped, pending_grace))
+        Ok((clamped, pending_grace, preflight.warnings))
     }
     .await;
 
     match result {
-        Ok((level, pending_grace)) => {
+        Ok((level, pending_grace, warnings)) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -1829,6 +1868,11 @@ async fn worm_probe_action_handler(
             let suffix = pending_grace
                 .map(|s| format!(" (delayed confirmation scheduled after {s}s auto-lock grace)"))
                 .unwrap_or_default();
+            let warn_suffix = if warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" | Warnings: {}", warnings.join("; "))
+            };
             render_settings_page(
                 &cfg,
                 &state.config_path,
@@ -1836,7 +1880,7 @@ async fn worm_probe_action_handler(
                 cfg.locale,
                 cfg.theme,
                 format!(
-                    "WORM Probe Result: {}{suffix} (op={op_id}).",
+                    "WORM Probe Result: {}{suffix}{warn_suffix} (op={op_id}).",
                     level.label(cfg.locale)
                 ),
                 false,
@@ -1902,16 +1946,21 @@ async fn test_upload_action_handler(
                     ),
                 ));
             }
+            let warn_suffix = if report.preflight_warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" | Warnings: {}", report.preflight_warnings.join("; "))
+            };
             let msg = match cfg.locale {
                 Locale::En => format!(
-                    "WORM test file uploaded & SHA-256 verified: {} ({} B, sha256={}..., op={}). Verify on your NAS that deletion is blocked once auto-lock expires.",
+                    "WORM test file uploaded & SHA-256 verified: {} ({} B, sha256={}..., op={}){warn_suffix}. Verify on your NAS that deletion is blocked once auto-lock expires.",
                     report.remote_rel_path,
                     report.size_bytes,
                     &report.sha256[..12],
                     report.operation_id
                 ),
                 Locale::De => format!(
-                    "WORM-Testdatei hochgeladen & SHA-256 verifiziert: {} ({} B, sha256={}..., op={}). Prüfe auf dem NAS, dass Löschen nach Ablauf der Auto-Lock-Frist blockiert ist.",
+                    "WORM-Testdatei hochgeladen & SHA-256 verifiziert: {} ({} B, sha256={}..., op={}){warn_suffix}. Prüfe auf dem NAS, dass Löschen nach Ablauf der Auto-Lock-Frist blockiert ist.",
                     report.remote_rel_path,
                     report.size_bytes,
                     &report.sha256[..12],
@@ -1993,7 +2042,7 @@ fn render_settings_page(
             "Configured Database Targets",
             "Maintenance & Manual Actions",
             "Quick Storage & WORM Test (No Database Required)",
-            "Atomically uploads a small text file into <subdir>/_worm_probes/ and verifies its SHA-256 digest by reading it back.",
+            "Select 'Air-Gapped Offline LAN' above if not using Tailscale, or set the matching Tailscale Target IP. For S3 Object Lock, set DB2WORM_S3_ACCESS_KEY and DB2WORM_S3_SECRET_KEY in your environment. Both buttons below share the optional one-time SMB password (kept in RAM only, never saved).",
             "Guided Test -> Production Cutover",
             "Save Settings",
             "Add / Update Database",
@@ -2009,8 +2058,8 @@ fn render_settings_page(
             "Einstellungen & Dienst-Einrichtung",
             "Konfigurierte Datenbankziele",
             "Wartung & Manuelle Aktionen",
-            "Schnelltest: WORM-Testdatei senden (ohne Datenbank)",
-            "Lädt atomar eine kleine Testdatei in <subdir>/_worm_probes/ hoch und verifiziert den SHA-256-Hash durch Rücklesen.",
+            "Schnelltest: WORM-Testdatei & Probe (ohne Datenbank)",
+            "Ohne Tailscale oben 'Air-Gapped Offline LAN' wählen, sonst passende Tailscale Target IP eintragen. Für S3 Object Lock bitte DB2WORM_S3_ACCESS_KEY und DB2WORM_S3_SECRET_KEY als Umgebungsvariablen setzen. Beide Buttons unten nutzen das optionale Einmal-SMB-Passwort (nur im RAM, nie gespeichert).",
             "Geführte Test -> Produktion-Umstellung",
             "Einstellungen speichern",
             "Datenbank hinzufügen / aktualisieren",

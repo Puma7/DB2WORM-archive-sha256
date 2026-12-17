@@ -63,7 +63,7 @@ enum Commands {
     TestStorage {
         #[arg(long, default_value = "db2worm.toml")]
         config: PathBuf,
-        /// Optional local file to upload (generates a small timestamped `.txt` probe if omitted).
+        /// Optional local file to upload (max 16 MiB; WARNING: uploaded UNENCRYPTED in plaintext and subject to WORM lock retention! Generates a small timestamped `.txt` probe if omitted).
         #[arg(long)]
         file: Option<PathBuf>,
         /// Optional note written into the generated probe text file.
@@ -228,6 +228,14 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             note,
         } => {
             let cfg = DaemonConfig::load(&cfg_path)?;
+            if let Some(ref f) = file {
+                eprintln!(
+                    "WARNING: Uploading '{}' UNENCRYPTED in plaintext into '{}/_worm_probes/'. On a WORM target this file cannot be deleted for {} day(s).",
+                    f.display(),
+                    cfg.storage.subdir,
+                    cfg.storage.worm_lock_days
+                );
+            }
             let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -1098,6 +1106,7 @@ mod tests {
             "https://hooks.example.com/second".to_string(),
         ];
         let state = Arc::new(AppState::new(cfg, store, dir.path().join("db2worm.toml")));
+        let state_ref = Arc::clone(&state);
         let csrf = state.csrf_token.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1383,6 +1392,78 @@ mod tests {
         assert!(!test_upload.contains("OneTimeTestSecret!99"));
         let persisted_toml = std::fs::read_to_string(dir.path().join("db2worm.toml")).unwrap();
         assert!(!persisted_toml.contains("OneTimeTestSecret!99"));
+
+        // Verify one-time password actually feeds SMB auth for BOTH test-upload & worm-probe, and never leaks in error HTML or SQLite audit logs!
+        if std::env::var_os("DB2WORM_SMB_PASSWORD").is_none() {
+            let saved_cfg = state_ref.config_snapshot();
+            {
+                let mut g = state_ref.config.lock().unwrap();
+                g.storage.local_path = None;
+                g.storage.smb_unc = Some("invalid-unc-no-slashes".to_string());
+                g.storage.smb_username = Some("sqlbackup".to_string());
+            }
+            // Without one-time password -> fails at SMB password check
+            let probe_no_pw = client
+                .post(format!("{base}/actions/worm-probe"))
+                .form(&[("csrf_token", csrf.as_str())])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(probe_no_pw.contains("SMB password missing"));
+
+            // With one-time password -> passes SMB password check, hits UNC parse error (0ms), and NEVER leaks secret!
+            let secret = "OneTimeSmbSecret&%!=42";
+            let probe_with_pw = client
+                .post(format!("{base}/actions/worm-probe"))
+                .form(&[("csrf_token", csrf.as_str()), ("smb_password_once", secret)])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(probe_with_pw.contains("WORM probe failed:"));
+            assert!(!probe_with_pw.contains("SMB password missing"));
+            assert!(!probe_with_pw.contains(secret));
+
+            let upload_err = client
+                .post(format!("{base}/actions/test-upload"))
+                .form(&[
+                    ("csrf_token", csrf.as_str()),
+                    ("note", "err-path"),
+                    ("smb_password_once", secret),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(upload_err.contains("WORM test file upload failed"));
+            assert!(!upload_err.contains("SMB password missing"));
+            assert!(!upload_err.contains(secret));
+
+            // Audit log must NEVER contain either one-time secret across success or failure events!
+            let audit_events = state_ref
+                .catalog
+                .lock()
+                .unwrap()
+                .list_audit_events(None, 50)
+                .unwrap();
+            assert!(
+                audit_events
+                    .iter()
+                    .any(|e| e.action == "storage.test_upload")
+            );
+            assert!(audit_events.iter().all(|e| {
+                !e.detail.contains("OneTimeTestSecret!99") && !e.detail.contains(secret)
+            }));
+
+            *state_ref.config.lock().unwrap() = saved_cfg;
+        }
 
         // POST /actions/backup-now & /actions/restore-test dispatch asynchronously via JobCoordinator (#61)
         let backup_now = client

@@ -171,10 +171,12 @@ DB2WORM never exaggerates immutability. Every storage target is clamped to the h
 
 1. Download **`db2worm-*-windows-x64.zip`** (or the Linux `.tar.gz`) from [GitHub Releases](https://github.com/Puma7/DB2WORM/releases).
 2. Extract and double-click **`Start-DB2WORM.cmd`** (on Linux: run `./db2wormd init-config --output ./db2worm.toml && ./db2wormd serve --config ./db2worm.toml`).
-3. Your browser opens **`http://127.0.0.1:8742/settings`**. Enter your NAS (`\\<ip>\<share>`, SMB user, subdir) or S3 Object Lock endpoint and click **Save Settings**.
-4. Click **Send WORM Test File** (optionally entering a one-time SMB password that is never saved to disk) to atomically upload a SHA-256-verified probe file into `<subdir>/_worm_probes/`, then click **Run WORM Probe** to verify immutability directly from your PC.
+3. Once `/health` is ready, your browser opens **`http://127.0.0.1:8742/settings`**. Configure:
+   - **Network Profile:** Select **`Air-Gapped Offline LAN`** if testing without Tailscale, **or** keep **`Tailscale Strict`** and set **Tailscale Target IP** to your NAS's Tailscale IP (`100.x.y.z`).
+   - **Storage Target:** Enter your SMB UNC (`\\<nas-ip>\<share>`), SMB username, and backup subdir — or S3 Object Lock endpoint/bucket (S3 requires `DB2WORM_S3_ACCESS_KEY` and `DB2WORM_S3_SECRET_KEY` set in your environment) — then click **Save Settings**.
+4. In the **Quick Storage & WORM Test** box, optionally enter a one-time SMB password (kept in RAM only, never saved to disk), click **Send WORM Test File** to atomically upload a SHA-256-verified probe file into `<subdir>/_worm_probes/`, and then click **Run WORM Probe** (using the same optional password field) to confirm immutability.
 
-Or test any local file from the terminal:
+Or test a small non-sensitive file from the terminal *(note: `--file` uploads unencrypted plaintext, max 16 MiB, subject to WORM lock retention)*:
 
 ```bash
 DB2WORM_SMB_PASSWORD="..." db2wormd test-storage --config ./db2worm.toml --file ./sample.txt
