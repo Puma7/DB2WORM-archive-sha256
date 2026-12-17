@@ -4,8 +4,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
-    DaemonConfig, render_systemd_unit, render_windows_service_commands, run_daemon_server,
-    service::start_windows_service,
+    DaemonConfig, OperatingMode, ScheduledAction, execute_scheduled_action, render_systemd_unit,
+    render_windows_service_commands, run_daemon_server, service::start_windows_service,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -37,6 +37,14 @@ enum Commands {
     RunService {
         #[arg(long, default_value = "db2worm.toml")]
         config: PathBuf,
+    },
+    /// Executes a single backup or restore-test cycle immediately and prints a JSON report.
+    RunOnce {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Action to execute: `full`, `diff`, `log`, or `restore-test`.
+        #[arg(long, default_value = "full")]
+        action: String,
     },
     /// Prints a hardened Linux systemd unit file for `db2wormd`.
     PrintSystemd {
@@ -112,6 +120,41 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             run_daemon_server(cfg_path, op_id, shutdown_rx).await
         }
         Commands::RunService { .. } => Ok(()),
+        Commands::RunOnce {
+            config: cfg_path,
+            action,
+        } => {
+            let cfg = DaemonConfig::load(&cfg_path)?;
+            let sched_action = match action.trim().to_ascii_lowercase().as_str() {
+                "full" => match cfg.mode {
+                    OperatingMode::Test => ScheduledAction::FullCopyOnly,
+                    OperatingMode::Production => ScheduledAction::FullRegular,
+                },
+                "diff" => ScheduledAction::Diff,
+                "log" => ScheduledAction::Log,
+                "restore-test" => ScheduledAction::RestoreTest,
+                other => {
+                    return Err(format!(
+                        "Unsupported --action '{other}' (expected: full, diff, log, restore-test)"
+                    )
+                    .into());
+                }
+            };
+            let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
+                &cfg.data_dir.join("catalog.db"),
+            )?);
+            let summary = execute_scheduled_action(&cfg, &cat, sched_action).await;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            if !summary.failed_dbs.is_empty() {
+                return Err(format!(
+                    "{} database action(s) failed (operation_id={})",
+                    summary.failed_dbs.len(),
+                    summary.operation_id
+                )
+                .into());
+            }
+            Ok(())
+        }
         Commands::PrintSystemd {
             binary,
             config,
@@ -140,7 +183,7 @@ mod tests {
     };
     use db2worm_daemon::{
         AppState, ConfigError, CutoverError, CutoverPhase, CutoverPreconditions,
-        CutoverStateMachine, OperatingMode, ScheduleConfig, ScheduledAction, Theme, build_router,
+        CutoverStateMachine, DatabaseTargetConfig, ScheduleConfig, Theme, build_router,
         due_actions_at,
     };
     use tempfile::tempdir;
@@ -204,6 +247,85 @@ mod tests {
         assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
         bad.schedule.restore_test_weekday = 8;
         assert!(matches!(bad.validate(), Err(ConfigError::Validation(_))));
+
+        // DatabaseTargetConfig validation guards (kill all new config.rs mutants)
+        let valid_mssql = DatabaseTargetConfig {
+            name: "eazybusiness".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: None,
+            instance_name: Some("WAWI".to_string()),
+            username: None,
+            password_env: None,
+            windows_auth: true,
+            sql_compress: false,
+            enabled: true,
+        };
+        let valid_pg = DatabaseTargetConfig {
+            name: "shopdb".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            username: Some("postgres".to_string()),
+            password_env: Some("DB2WORM_PG_PASSWORD".to_string()),
+            windows_auth: false,
+            sql_compress: false,
+            enabled: true,
+        };
+        let mut with_dbs = cfg.clone();
+        with_dbs.databases = vec![valid_mssql.clone(), valid_pg.clone()];
+        with_dbs.validate().unwrap();
+        let toml_roundtrip: DaemonConfig =
+            toml::from_str(&with_dbs.to_pretty_toml().unwrap()).unwrap();
+        assert_eq!(toml_roundtrip.databases.len(), 2);
+        assert!(toml_roundtrip.databases[0].enabled);
+
+        // Missing `enabled` field in TOML defaults cleanly to `true` (kills `default_true` mutant!)
+        let minimal_db_toml = r#"
+            name = "legacy"
+            engine = "mssql"
+            host = "127.0.0.1"
+        "#;
+        let parsed_db: DatabaseTargetConfig = toml::from_str(minimal_db_toml).unwrap();
+        assert!(parsed_db.enabled);
+
+        let mut bad_db = cfg.clone();
+        bad_db.databases = vec![DatabaseTargetConfig {
+            name: "   ".to_string(),
+            ..valid_mssql.clone()
+        }];
+        assert!(matches!(bad_db.validate(), Err(ConfigError::Validation(_))));
+
+        let mut bad_host = cfg.clone();
+        bad_host.databases = vec![DatabaseTargetConfig {
+            host: " ".to_string(),
+            ..valid_mssql
+        }];
+        assert!(matches!(
+            bad_host.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_pg_none = cfg.clone();
+        bad_pg_none.databases = vec![DatabaseTargetConfig {
+            username: None,
+            ..valid_pg.clone()
+        }];
+        assert!(matches!(
+            bad_pg_none.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_pg_blank = cfg.clone();
+        bad_pg_blank.databases = vec![DatabaseTargetConfig {
+            username: Some("   ".to_string()),
+            ..valid_pg
+        }];
+        assert!(matches!(
+            bad_pg_blank.validate(),
+            Err(ConfigError::Validation(_))
+        ));
     }
 
     #[test]
@@ -618,6 +740,58 @@ mod tests {
             .await
             .unwrap();
         assert!(probe.contains("WORM Probe Result:"));
+
+        // POST /actions/backup-now & /actions/restore-test report clean error when no databases configured
+        let backup_now = client
+            .post(format!("{base}/actions/backup-now"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(backup_now.contains("No enabled databases configured"));
+
+        let restore_test = client
+            .post(format!("{base}/actions/restore-test"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(restore_test.contains("No enabled databases configured"));
+
+        // POST /actions/cutover blocks when preconditions fail, and succeeds when all preconditions pass!
+        let cutover_blocked = client
+            .post(format!("{base}/actions/cutover"))
+            .form(&[
+                ("nas_restore_verified", "true"),
+                ("foreign_tool_disabled", "true"),
+                ("minutes_since_foreign", "5"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(cutover_blocked.contains("Cutover blocked"));
+
+        let cutover_ok = client
+            .post(format!("{base}/actions/cutover"))
+            .form(&[
+                ("nas_restore_verified", "true"),
+                ("foreign_tool_disabled", "true"),
+                ("minutes_since_foreign", "15"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(cutover_ok.contains("Production mode activated cleanly"));
 
         let unit = render_systemd_unit(
             std::path::Path::new("/usr/local/bin/db2wormd"),

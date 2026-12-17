@@ -78,6 +78,12 @@
 <div class="card">
   <h3>{{ heading_actions }}</h3>
   <div style="display:flex; gap:0.75rem; flex-wrap:wrap;">
+    <form method="post" action="/actions/backup-now">
+      <button type="submit">{{ btn_backup_now }}</button>
+    </form>
+    <form method="post" action="/actions/restore-test">
+      <button type="submit">{{ btn_restore_test }}</button>
+    </form>
     <form method="post" action="/actions/reconstruct">
       <button type="submit">{{ btn_reconstruct }}</button>
     </form>
@@ -85,6 +91,16 @@
       <button type="submit">{{ btn_worm_probe }}</button>
     </form>
   </div>
+</div>
+
+<div class="card">
+  <h3>{{ heading_cutover }}</h3>
+  <form method="post" action="/actions/cutover">
+    <p><label><input type="checkbox" name="nas_restore_verified" value="true"> NAS restore test verified</label></p>
+    <p><label><input type="checkbox" name="foreign_tool_disabled" value="true"> Competing backup tool (e.g., SqlBak) disabled</label></p>
+    <p><label>Minutes since last foreign backup: <input type="number" name="minutes_since_foreign" min="0" value="15" style="width:6rem;"></label></p>
+    <button type="submit">{{ btn_cutover }}</button>
+  </form>
 </div>
 
 <div class="card">

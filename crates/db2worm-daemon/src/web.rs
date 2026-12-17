@@ -20,7 +20,9 @@ use db2worm_storage::{join_rel, normalize_rel_path, run_worm_probe};
 use serde::Deserialize;
 
 use crate::config::{DaemonConfig, OperatingMode, Theme};
+use crate::executor::execute_scheduled_action;
 use crate::pipeline::open_configured_storage;
+use crate::scheduler::{CutoverPreconditions, CutoverStateMachine, ScheduledAction};
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 
 pub struct AppState {
@@ -56,6 +58,13 @@ pub struct SettingsForm {
     pub full_minute_utc: u32,
     pub log_interval_minutes: u32,
     pub recovery_key_confirmed: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CutoverForm {
+    pub nas_restore_verified: Option<String>,
+    pub foreign_tool_disabled: Option<String>,
+    pub minutes_since_foreign: Option<i64>,
 }
 
 struct UiChrome {
@@ -233,9 +242,13 @@ struct SettingsTemplate {
     page_title: String,
     heading_settings: String,
     heading_actions: String,
+    heading_cutover: String,
     btn_save: String,
+    btn_backup_now: String,
+    btn_restore_test: String,
     btn_reconstruct: String,
     btn_worm_probe: String,
+    btn_cutover: String,
     status_message: String,
     status_is_error: bool,
     cfg_locale: String,
@@ -260,8 +273,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/history", get(history_handler))
         .route("/settings", get(settings_handler))
         .route("/settings/save", post(save_settings_handler))
+        .route("/actions/backup-now", post(backup_now_action_handler))
+        .route("/actions/restore-test", post(restore_test_action_handler))
         .route("/actions/reconstruct", post(reconstruct_action_handler))
         .route("/actions/worm-probe", post(worm_probe_action_handler))
+        .route("/actions/cutover", post(cutover_action_handler))
         .route("/export/backups.csv", get(export_backups_csv))
         .route("/export/config.toml", get(export_config_toml))
         .route("/health", get(health_handler))
@@ -717,6 +733,146 @@ async fn save_settings_handler(
     }
 }
 
+async fn backup_now_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let action = match cfg.mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    let summary = execute_scheduled_action(&cfg, &state.catalog, action).await;
+    let is_err = !summary.failed_dbs.is_empty();
+    let msg = if is_err {
+        let errs: Vec<String> = summary
+            .failed_dbs
+            .iter()
+            .map(|(db, e)| format!("{db}: {e}"))
+            .collect();
+        format!(
+            "Backup finished with error(s) (ok={}, failed={}, op={}): {}",
+            summary.succeeded_dbs.len(),
+            summary.failed_dbs.len(),
+            summary.operation_id,
+            errs.join("; ")
+        )
+    } else {
+        format!(
+            "Backup succeeded for {} database(s): {} (op={}).",
+            summary.succeeded_dbs.len(),
+            summary.succeeded_dbs.join(", "),
+            summary.operation_id
+        )
+    };
+    render_settings_page(&cfg, &state.config_path, cfg.locale, cfg.theme, msg, is_err)
+}
+
+async fn restore_test_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let summary =
+        execute_scheduled_action(&cfg, &state.catalog, ScheduledAction::RestoreTest).await;
+    let is_err = !summary.failed_dbs.is_empty();
+    let msg = if is_err {
+        let errs: Vec<String> = summary
+            .failed_dbs
+            .iter()
+            .map(|(db, e)| format!("{db}: {e}"))
+            .collect();
+        format!(
+            "Restore test failed (op={}): {}",
+            summary.operation_id,
+            errs.join("; ")
+        )
+    } else {
+        format!(
+            "Restore test passed for {} database(s) (op={}).",
+            summary.succeeded_dbs.len(),
+            summary.operation_id
+        )
+    };
+    render_settings_page(&cfg, &state.config_path, cfg.locale, cfg.theme, msg, is_err)
+}
+
+async fn cutover_action_handler(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<CutoverForm>,
+) -> impl IntoResponse {
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let pre = CutoverPreconditions {
+        nas_restore_verified: form
+            .nas_restore_verified
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1"),
+        foreign_tool_disabled_confirmed: form
+            .foreign_tool_disabled
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1"),
+        minutes_since_last_foreign_backup: form.minutes_since_foreign,
+    };
+
+    let mut sm = CutoverStateMachine::default();
+    if let Err(err) = sm.begin(pre) {
+        if let Ok(cat) = state.catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "cutover.blocked",
+                "E_CUTOVER",
+                err.to_string(),
+            ));
+        }
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            current.locale,
+            current.theme,
+            format!("{err} (op={op_id})"),
+            true,
+        );
+    }
+
+    let mut candidate = current.clone();
+    candidate.mode = OperatingMode::Production;
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            if let Ok(mut guard) = state.config.lock() {
+                *guard = candidate.clone();
+            }
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "cutover.activated",
+                    "Production mode activated after verified cutover preconditions",
+                ));
+            }
+            render_settings_page(
+                &candidate,
+                &state.config_path,
+                candidate.locale,
+                candidate.theme,
+                format!("Production mode activated cleanly (op={op_id})."),
+                false,
+            )
+        }
+        Err(err) => {
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "cutover.blocked",
+                    "E_CUTOVER_CONFIG",
+                    err.to_string(),
+                ));
+            }
+            render_settings_page(
+                &current,
+                &state.config_path,
+                current.locale,
+                current.theme,
+                format!("Cutover blocked: {err} (op={op_id})"),
+                true,
+            )
+        }
+    }
+}
+
 async fn reconstruct_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
@@ -864,23 +1020,40 @@ fn render_settings_page(
     let systemd_unit = render_systemd_unit(&bin, config_path, &cfg.data_dir);
     let windows_cmds = render_windows_service_commands(&bin, config_path);
 
-    let (heading_settings, heading_actions, btn_save, btn_reconstruct, btn_worm_probe) =
-        match locale {
-            Locale::En => (
-                "Settings & Service Setup",
-                "Maintenance Actions",
-                "Save Settings",
-                "Reconstruct Catalog from NAS",
-                "Run WORM Probe",
-            ),
-            Locale::De => (
-                "Einstellungen & Dienst-Einrichtung",
-                "Wartungsaktionen",
-                "Einstellungen speichern",
-                "Katalog vom NAS rekonstruieren",
-                "WORM-Probe ausführen",
-            ),
-        };
+    let (
+        heading_settings,
+        heading_actions,
+        heading_cutover,
+        btn_save,
+        btn_backup_now,
+        btn_restore_test,
+        btn_reconstruct,
+        btn_worm_probe,
+        btn_cutover,
+    ) = match locale {
+        Locale::En => (
+            "Settings & Service Setup",
+            "Maintenance & Manual Actions",
+            "Guided Test -> Production Cutover",
+            "Save Settings",
+            "Run Backup Now",
+            "Run Restore Test",
+            "Reconstruct Catalog from NAS",
+            "Run WORM Probe",
+            "Activate Production Mode",
+        ),
+        Locale::De => (
+            "Einstellungen & Dienst-Einrichtung",
+            "Wartung & Manuelle Aktionen",
+            "Geführte Test -> Produktion-Umstellung",
+            "Einstellungen speichern",
+            "Backup jetzt starten",
+            "Restore-Test starten",
+            "Katalog vom NAS rekonstruieren",
+            "WORM-Probe ausführen",
+            "Produktionsbetrieb aktivieren",
+        ),
+    };
 
     let cfg_mode = match cfg.mode {
         OperatingMode::Test => "test",
@@ -901,9 +1074,13 @@ fn render_settings_page(
         page_title: "Settings".to_string(),
         heading_settings: heading_settings.to_string(),
         heading_actions: heading_actions.to_string(),
+        heading_cutover: heading_cutover.to_string(),
         btn_save: btn_save.to_string(),
+        btn_backup_now: btn_backup_now.to_string(),
+        btn_restore_test: btn_restore_test.to_string(),
         btn_reconstruct: btn_reconstruct.to_string(),
         btn_worm_probe: btn_worm_probe.to_string(),
+        btn_cutover: btn_cutover.to_string(),
         status_message,
         status_is_error,
         cfg_locale: cfg.locale.code().to_string(),
