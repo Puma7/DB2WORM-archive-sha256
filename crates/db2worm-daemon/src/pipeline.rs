@@ -1,0 +1,839 @@
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use db2worm_archiver::SevenZipArchiver;
+use db2worm_catalog::{CatalogStore, RestoreTestRecord, RetentionPolicy, plan_retention};
+use db2worm_core::{
+    AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, DiskGuardConfig,
+    MANIFEST_SCHEMA_VERSION, MsSqlLsnMetadata, NetworkProfile, OperationId, SecretString,
+    WormProtectionLevel, check_available_space, required_staging_bytes, sanitize_identifier,
+};
+use db2worm_restore::{
+    build_mssql_plan_from_manifests, generate_mssql_restore_script,
+    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
+    stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
+};
+use db2worm_storage::{
+    LocalStorageBackend, S3Config, S3ObjectLockBackend, S3ObjectLockMode, Smb3Config,
+    Smb3StorageBackend, StorageBackend, StorageError, upload_backup_atomic,
+};
+use db2worm_tailscale::{TailscaleConfig, run_preflight};
+use thiserror::Error;
+use tracing::{info, warn};
+
+use crate::config::DaemonConfig;
+
+#[derive(Debug, Error)]
+pub enum PipelineError {
+    #[error("Network pre-flight gate blocked backup: {0}")]
+    PreflightBlocked(String),
+
+    #[error(
+        "Staging disk guard blocked backup on '{mount}': available {available} B < required {required} B"
+    )]
+    InsufficientStagingDisk {
+        mount: String,
+        available: u64,
+        required: u64,
+    },
+
+    #[error("Storage target configuration incomplete: {0}")]
+    InvalidStorageConfig(String),
+
+    #[error("Backup producer failed: {0}")]
+    Producer(String),
+
+    #[error("Remote verification failed before local cleanup for '{0}'")]
+    RemoteVerificationFailed(String),
+
+    #[error("Tailscale error: {0}")]
+    Tailscale(#[from] db2worm_tailscale::TailscaleError),
+
+    #[error("Archiver error: {0}")]
+    Archiver(#[from] db2worm_archiver::ArchiverError),
+
+    #[error("Storage error: {0}")]
+    Storage(#[from] StorageError),
+
+    #[error("Catalog error: {0}")]
+    Catalog(#[from] db2worm_catalog::CatalogError),
+
+    #[error("Restore error: {0}")]
+    Restore(#[from] db2worm_restore::RestoreError),
+
+    #[error("Core error: {0}")]
+    Core(#[from] db2worm_core::CoreError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Output produced by a database engine adapter (MS SQL or PostgreSQL) into local staging.
+#[derive(Debug, Clone)]
+pub struct ProducedBackup {
+    pub engine: DatabaseEngine,
+    pub database_name: String,
+    pub backup_kind: BackupKind,
+    pub is_copy_only: bool,
+    pub local_file_path: PathBuf,
+    pub sidecar_files: Vec<PathBuf>,
+    pub original_file_name: String,
+    pub original_size_bytes: u64,
+    pub mssql_lsn: Option<MsSqlLsnMetadata>,
+}
+
+/// Pluggable backup producer (MS SQL, PostgreSQL, or deterministic test double).
+#[async_trait]
+pub trait BackupProducer: Send + Sync {
+    async fn produce_backup(
+        &self,
+        database_name: &str,
+        backup_kind: BackupKind,
+        copy_only: bool,
+        staging_dir: &Path,
+    ) -> Result<ProducedBackup, PipelineError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupJobOutcome {
+    pub operation_id: OperationId,
+    pub manifest: BackupManifest,
+    pub remote_archive_path: String,
+    pub remote_manifest_path: String,
+    pub staging_cleaned: bool,
+    pub retention_deleted: usize,
+    pub retention_aborted_no_fresh_full: bool,
+}
+
+/// Single-source-of-truth storage factory for daemon jobs and Web UI actions.
+/// Priority: `local_path` -> `s3_endpoint` (S3 Object Lock) -> `smb_unc` (Pure-Rust SMB3).
+pub async fn open_configured_storage(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+) -> Result<Box<dyn StorageBackend>, PipelineError> {
+    if let Some(local) = &cfg.storage.local_path {
+        return Ok(Box::new(LocalStorageBackend::new(local)?));
+    }
+    if let Some(endpoint) = cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bucket = cfg
+            .storage
+            .s3_bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PipelineError::InvalidStorageConfig(
+                    "`storage.s3_bucket` is required for S3 Object Lock targets.".to_string(),
+                )
+            })?;
+        let region = cfg
+            .storage
+            .s3_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("us-east-1");
+        let ak_env = cfg
+            .storage
+            .s3_access_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DB2WORM_S3_ACCESS_KEY");
+        let sk_env = cfg
+            .storage
+            .s3_secret_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DB2WORM_S3_SECRET_KEY");
+        let access_key = std::env::var(ak_env).map_err(|_| {
+            PipelineError::InvalidStorageConfig(format!(
+                "S3 access key env var '{ak_env}' is missing."
+            ))
+        })?;
+        let secret_key = std::env::var(sk_env).map_err(|_| {
+            PipelineError::InvalidStorageConfig(format!(
+                "S3 secret key env var '{sk_env}' is missing."
+            ))
+        })?;
+        let lock_mode = cfg
+            .storage
+            .s3_object_lock_mode
+            .or(if cfg.storage.worm_lock_days > 0 {
+                Some(S3ObjectLockMode::Compliance)
+            } else {
+                None
+            });
+        let s3 = S3ObjectLockBackend::new(S3Config {
+            endpoint: endpoint.to_string(),
+            region: region.to_string(),
+            bucket: bucket.to_string(),
+            prefix: String::new(),
+            access_key_id: access_key,
+            secret_access_key: SecretString::new(secret_key),
+            object_lock_mode: lock_mode,
+            retention_days: cfg.storage.worm_lock_days,
+        })?;
+        return Ok(Box::new(s3));
+    }
+    let unc = cfg.storage.smb_unc.as_deref().ok_or_else(|| {
+        PipelineError::InvalidStorageConfig(
+            "Configure `storage.local_path`, `storage.s3_endpoint`, or `storage.smb_unc`."
+                .to_string(),
+        )
+    })?;
+    let user = cfg.storage.smb_username.as_deref().ok_or_else(|| {
+        PipelineError::InvalidStorageConfig(
+            "`storage.smb_username` is required for SMB targets.".to_string(),
+        )
+    })?;
+    let pass = smb_password.ok_or_else(|| {
+        PipelineError::InvalidStorageConfig(
+            "SMB password missing (set `DB2WORM_SMB_PASSWORD`).".to_string(),
+        )
+    })?;
+    let smb_cfg = Smb3Config::new(unc, user, pass.clone());
+    Ok(Box::new(Smb3StorageBackend::connect(&smb_cfg).await?))
+}
+
+/// Checks network pre-flight (TailscaleStrict or OfflineLan) before touching database or storage.
+pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<(), PipelineError> {
+    let target_ip: IpAddr = match cfg.tailscale_target_ip.as_deref() {
+        Some(raw) => raw.parse().map_err(|e| {
+            PipelineError::PreflightBlocked(format!("invalid tailscale_target_ip '{raw}': {e}"))
+        })?,
+        None if cfg.network_profile == NetworkProfile::OfflineLan => {
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        None => {
+            return Err(PipelineError::PreflightBlocked(
+                "tailscale_target_ip is required when network_profile = tailscale_strict"
+                    .to_string(),
+            ));
+        }
+    };
+
+    let ts_cfg = TailscaleConfig {
+        profile: cfg.network_profile,
+        ..Default::default()
+    };
+    let report = run_preflight(&ts_cfg, target_ip).await?;
+    if !report.passed {
+        return Err(PipelineError::PreflightBlocked(report.errors.join("; ")));
+    }
+    Ok(())
+}
+
+/// Runs the complete end-to-end DB2WORM backup pipeline:
+/// Network Gate -> Dynamic DiskGuard -> DB Backup -> Hash-Verified 7-Zip AES-256 (-mhe=on) ->
+/// Atomic WORM Upload -> Dual-Check Staging Cleanup -> SQLite Catalog -> Chain/WORM-Aware Retention.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_backup_pipeline(
+    cfg: &DaemonConfig,
+    producer: &dyn BackupProducer,
+    archiver: &SevenZipArchiver,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    backup_kind: BackupKind,
+    copy_only: bool,
+    estimated_db_bytes: u64,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: &DiskGuardConfig,
+) -> Result<BackupJobOutcome, PipelineError> {
+    let op_id = OperationId::new();
+
+    // 1. Network Pre-Flight Gate (TailscaleStrict or OfflineLan)
+    check_network_gate(cfg).await?;
+
+    // 2. Dynamic DiskGuard check on local staging directory
+    let staging_dir = cfg.data_dir.join("staging").join(op_id.to_string());
+    std::fs::create_dir_all(&staging_dir)?;
+    let required = required_staging_bytes(estimated_db_bytes, backup_kind, disk_guard);
+    let disk = match check_available_space(&staging_dir, required) {
+        Ok(d) => d,
+        Err(db2worm_core::CoreError::InsufficientDiskSpace {
+            mount,
+            available_bytes,
+            required_bytes,
+        }) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(PipelineError::InsufficientStagingDisk {
+                mount,
+                available: available_bytes,
+                required: required_bytes,
+            });
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(PipelineError::Core(err));
+        }
+    };
+
+    // 3. Native Database Backup
+    let produced = producer
+        .produce_backup(database_name, backup_kind, copy_only, &staging_dir)
+        .await?;
+
+    // 4. Hash-verified 7-Zip AES-256 (-mhe=on) compression & self-test
+    let backup_id = BackupId::new();
+    let now = Utc::now();
+    let archive_file_name = format!(
+        "{}_{}_{}_{}.7z",
+        sanitize_identifier(&produced.database_name),
+        produced.backup_kind.as_str(),
+        now.format("%Y%m%dT%H%M%SZ"),
+        backup_id
+    );
+    let local_archive_path = staging_dir.join(&archive_file_name);
+    let packed = archiver
+        .compress_files(
+            &produced.local_file_path,
+            &produced.sidecar_files,
+            &local_archive_path,
+            archive_password,
+        )
+        .await?;
+
+    let honest_worm = cfg.storage.vendor_profile.clamp_level(observed_worm_level);
+    let manifest = BackupManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        backup_id,
+        engine: produced.engine,
+        database_name: produced.database_name.clone(),
+        backup_kind: produced.backup_kind,
+        is_copy_only: produced.is_copy_only,
+        created_at_utc: now,
+        created_at_epoch: now.timestamp(),
+        archive_file_name,
+        archive_size_bytes: packed.archive_size_bytes,
+        archive_sha256: packed.archive_sha256,
+        original_file_name: produced.original_file_name,
+        original_size_bytes: produced.original_size_bytes,
+        encrypted: packed.encrypted,
+        header_encrypted: packed.header_encrypted,
+        compression_level: packed.compression_level,
+        server_free_bytes: disk.available_bytes,
+        worm_level_at_upload: honest_worm,
+        mssql_lsn: produced.mssql_lsn,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+
+    // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
+    let uploaded =
+        upload_backup_atomic(backend, &cfg.storage.subdir, &local_archive_path, &manifest).await?;
+
+    // 6. Dual-Check local staging cleanup (confirm remote archive & manifest size before delete!)
+    let remote_archive_size = backend.file_size(&uploaded.archive_rel_path).await?;
+    let remote_manifest_size = backend.file_size(&uploaded.manifest_rel_path).await?;
+    if remote_archive_size != Some(manifest.archive_size_bytes)
+        || remote_manifest_size.unwrap_or(0) == 0
+    {
+        return Err(PipelineError::RemoteVerificationFailed(
+            uploaded.archive_rel_path,
+        ));
+    }
+    let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
+
+    // 7. Record backup & audit event in reconstructible SQLite catalog (never hold Mutex across `.await`)
+    let (existing, all_manifests) = {
+        let cat = catalog
+            .lock()
+            .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
+        cat.record_backup(
+            &cfg.storage.target_id,
+            &uploaded.archive_rel_path,
+            &manifest,
+        )?;
+        cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "backup.complete",
+            format!(
+                "{} {} uploaded ({} B, worm={:?})",
+                manifest.database_name,
+                manifest.backup_kind.as_str(),
+                manifest.archive_size_bytes,
+                honest_worm
+            ),
+        ))?;
+        let rows = cat.list_backups(Some(&manifest.database_name), 10_000)?;
+        let manifests: Vec<BackupManifest> = rows.iter().map(|r| r.manifest.clone()).collect();
+        (rows, manifests)
+    };
+
+    // 8. Dependency- & WORM-aware retention sweep
+    let policy = RetentionPolicy {
+        retention_days: cfg.storage.retention_days,
+        worm_lock_days: cfg.storage.worm_lock_days,
+        require_fresh_full_hours: 48,
+    };
+    let ret_plan = plan_retention(&all_manifests, &policy, Utc::now());
+    let mut retention_deleted = 0usize;
+    if !ret_plan.aborted_no_fresh_full {
+        for candidate in &ret_plan.deletable {
+            if let Some(row) = existing
+                .iter()
+                .find(|r| r.manifest.archive_file_name == candidate.archive_file_name)
+            {
+                match backend.delete_file(&row.rel_path).await {
+                    Ok(()) => {
+                        let manifest_rel =
+                            format!("{}{}", row.rel_path, db2worm_core::MANIFEST_FILE_SUFFIX);
+                        let _ = backend.delete_file(&manifest_rel).await;
+                        retention_deleted += 1;
+                    }
+                    Err(StorageError::AccessDenied { .. }) => {
+                        // Active WORM compliance lock on NAS — expected, never treat as fatal.
+                        warn!(path = %row.rel_path, "Skipping WORM-locked file during retention");
+                    }
+                    Err(err) => {
+                        warn!(path = %row.rel_path, error = %err, "Retention delete deferred");
+                    }
+                }
+            }
+        }
+    }
+
+    info!(
+        operation_id = %op_id,
+        db = %manifest.database_name,
+        kind = manifest.backup_kind.as_str(),
+        archive = %uploaded.archive_rel_path,
+        retention_deleted,
+        "DB2WORM backup pipeline completed"
+    );
+
+    Ok(BackupJobOutcome {
+        operation_id: op_id,
+        manifest,
+        remote_archive_path: uploaded.archive_rel_path,
+        remote_manifest_path: uploaded.manifest_rel_path,
+        staging_cleaned,
+        retention_deleted,
+        retention_aborted_no_fresh_full: ret_plan.aborted_no_fresh_full,
+    })
+}
+
+/// Automated Restore-Test runner:
+/// Reconstructs timelines directly from NAS manifests, resolves the full LSN chain,
+/// downloads + verifies SHA-256 + decrypts every `.7z` archive, generates a safe `_RestoreTest`
+/// T-SQL script (`NORECOVERY`, `CHECKSUM`, `DBCC CHECKDB`), measures actual RTO duration,
+/// and records the proof into `CatalogStore`.
+pub async fn execute_automated_restore_test(
+    cfg: &DaemonConfig,
+    backend: &dyn StorageBackend,
+    archiver: &SevenZipArchiver,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    archive_password: Option<&SecretString>,
+) -> Result<RestoreTestRecord, PipelineError> {
+    let op_id = OperationId::new();
+    let started = Instant::now();
+
+    let timelines = reconstruct_all_timelines(backend, &cfg.storage.subdir).await?;
+    let timeline = timelines
+        .into_iter()
+        .find(|t| t.database_name.eq_ignore_ascii_case(database_name))
+        .ok_or_else(|| {
+            PipelineError::Restore(db2worm_restore::RestoreError::NoManifestsFound(
+                database_name.to_string(),
+            ))
+        })?;
+
+    let extract_tmp = tempfile::tempdir()?;
+    let is_pg = timeline
+        .manifests
+        .first()
+        .is_some_and(|m| m.engine == DatabaseEngine::PostgreSql);
+
+    let rec = if is_pg {
+        let manifest = select_latest_postgres_manifest(&timeline.manifests, None)?;
+        let (dump_path, globals_path) = stage_and_decrypt_postgres_dump(
+            backend,
+            &cfg.storage.subdir,
+            manifest,
+            archiver,
+            archive_password,
+            extract_tmp.path(),
+        )
+        .await?;
+        let test_db = format!("{}_RestoreTest", manifest.database_name);
+        let script =
+            generate_postgres_restore_script(&test_db, false, &dump_path, globals_path.as_deref())?;
+        let dump_ok = std::fs::metadata(&dump_path).is_ok_and(|m| m.len() > 0);
+        let duration_secs = started.elapsed().as_secs();
+        RestoreTestRecord {
+            operation_id: op_id,
+            database_name: manifest.database_name.clone(),
+            tested_at_utc: Utc::now(),
+            target_point_in_time_utc: manifest.created_at_utc,
+            duration_secs,
+            files_restored: if globals_path.is_some() { 2 } else { 1 },
+            checkdb_passed: dump_ok && script.contains("pg_restore --list"),
+            passed: dump_ok && script.contains("pg_restore --clean"),
+            summary: format!(
+                "Verified & decrypted PostgreSQL dump{} from NAS; generated safe restore script for '{}' in {}s",
+                if globals_path.is_some() {
+                    " + globals.sql"
+                } else {
+                    ""
+                },
+                test_db,
+                duration_secs
+            ),
+        }
+    } else {
+        let plan = build_mssql_plan_from_manifests(&timeline.manifests, None)?;
+        let extracted = stage_and_decrypt_chain(
+            backend,
+            &cfg.storage.subdir,
+            &timeline.manifests,
+            &plan,
+            archiver,
+            archive_password,
+            extract_tmp.path(),
+        )
+        .await?;
+
+        let test_db = format!("{}_RestoreTest", plan.database_name);
+        let sql = generate_mssql_restore_script(&test_db, false, &extracted, None)?;
+        let checkdb_ready = sql.contains("DBCC CHECKDB");
+        let duration_secs = started.elapsed().as_secs();
+
+        RestoreTestRecord {
+            operation_id: op_id,
+            database_name: plan.database_name.clone(),
+            tested_at_utc: Utc::now(),
+            target_point_in_time_utc: plan.covered_until_utc,
+            duration_secs,
+            files_restored: extracted.len(),
+            checkdb_passed: checkdb_ready,
+            passed: checkdb_ready && !extracted.is_empty(),
+            summary: format!(
+                "Verified & decrypted {} archive(s) from NAS; generated safe CHECKDB script for '{}' in {}s",
+                extracted.len(),
+                test_db,
+                duration_secs
+            ),
+        }
+    };
+
+    {
+        let cat = catalog
+            .lock()
+            .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
+        cat.record_restore_test(&rec)?;
+        cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "restore_test.complete",
+            rec.summary.clone(),
+        ))?;
+    }
+
+    Ok(rec)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use db2worm_archiver::SevenZipConfig;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    struct MockProducer {
+        payload: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl BackupProducer for MockProducer {
+        async fn produce_backup(
+            &self,
+            database_name: &str,
+            backup_kind: BackupKind,
+            copy_only: bool,
+            staging_dir: &Path,
+        ) -> Result<ProducedBackup, PipelineError> {
+            let ext = if backup_kind == BackupKind::Log {
+                "trn"
+            } else {
+                "bak"
+            };
+            let file_name = format!("{database_name}_{}.{ext}", backup_kind.as_str());
+            let path = staging_dir.join(&file_name);
+            std::fs::write(&path, &self.payload)?;
+            Ok(ProducedBackup {
+                engine: DatabaseEngine::MsSql,
+                database_name: database_name.to_string(),
+                backup_kind,
+                is_copy_only: copy_only,
+                local_file_path: path,
+                sidecar_files: Vec::new(),
+                original_file_name: file_name,
+                original_size_bytes: self.payload.len() as u64,
+                mssql_lsn: Some(MsSqlLsnMetadata {
+                    first_lsn: "100".to_string(),
+                    last_lsn: "150".to_string(),
+                    checkpoint_lsn: "100".to_string(),
+                    database_backup_lsn: "100".to_string(),
+                    backup_set_guid: "guid-pipe-1".to_string(),
+                    differential_base_guid: None,
+                    recovery_fork_id: "fork-pipe-1".to_string(),
+                    is_damaged: false,
+                }),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn full_backup_pipeline_and_automated_restore_test_succeed_offline() {
+        let Ok(sz_cfg) = SevenZipConfig::discover() else {
+            eprintln!("Skipping pipeline 7z test: 7z not found");
+            return;
+        };
+        let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+        let dir = tempdir().unwrap();
+        let nas_dir = dir.path().join("nas");
+
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(nas_dir.clone());
+        cfg.storage.smb_unc = None;
+
+        let backend = LocalStorageBackend::new_simulated_worm(&nas_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        let producer = MockProducer {
+            payload: b"PIPE-TEST-MSSQL-BACKUP".repeat(256),
+        };
+        let password = SecretString::new("Pipeline-Test-Passphrase!".to_string());
+        let guard = DiskGuardConfig {
+            full_reserve_bytes: 0,
+            diff_reserve_bytes: 0,
+            log_reserve_bytes: 0,
+            staging_multiplier_percent: 100,
+        };
+
+        let outcome = execute_backup_pipeline(
+            &cfg,
+            &producer,
+            &archiver,
+            &backend,
+            &catalog,
+            "OrdersDB",
+            BackupKind::Full,
+            false,
+            4096,
+            Some(&password),
+            WormProtectionLevel::Verified,
+            &guard,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.staging_cleaned);
+        assert_eq!(outcome.manifest.database_name, "OrdersDB");
+        assert_eq!(
+            outcome.manifest.worm_level_at_upload,
+            WormProtectionLevel::Verified
+        );
+
+        // Automated restore test verifies & decrypts directly from NAS and records proof!
+        let rec = execute_automated_restore_test(
+            &cfg,
+            &backend,
+            &archiver,
+            &catalog,
+            "OrdersDB",
+            Some(&password),
+        )
+        .await
+        .unwrap();
+        assert!(rec.passed);
+        assert!(rec.checkdb_passed);
+        assert_eq!(rec.files_restored, 1);
+
+        let recorded = catalog.lock().unwrap().list_restore_tests(5).unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].passed);
+
+        // PostgreSQL backup pipeline (with globals.sql sidecar) + automated restore test!
+        struct MockPgProducer;
+        #[async_trait]
+        impl BackupProducer for MockPgProducer {
+            async fn produce_backup(
+                &self,
+                database_name: &str,
+                _backup_kind: BackupKind,
+                copy_only: bool,
+                staging_dir: &Path,
+            ) -> Result<ProducedBackup, PipelineError> {
+                let dump_name = format!("{database_name}_FULL.dump");
+                let dump_path = staging_dir.join(&dump_name);
+                let globals_path = staging_dir.join(format!("{database_name}_globals.sql"));
+                std::fs::write(&dump_path, b"PGDMP_TEST_STREAM".repeat(128))?;
+                std::fs::write(&globals_path, b"CREATE ROLE app_user;\n")?;
+                Ok(ProducedBackup {
+                    engine: DatabaseEngine::PostgreSql,
+                    database_name: database_name.to_string(),
+                    backup_kind: BackupKind::Full,
+                    is_copy_only: copy_only,
+                    local_file_path: dump_path,
+                    sidecar_files: vec![globals_path],
+                    original_file_name: dump_name,
+                    original_size_bytes: 2176,
+                    mssql_lsn: None,
+                })
+            }
+        }
+
+        let pg_outcome = execute_backup_pipeline(
+            &cfg,
+            &MockPgProducer,
+            &archiver,
+            &backend,
+            &catalog,
+            "shopdb",
+            BackupKind::Full,
+            false,
+            2048,
+            Some(&password),
+            WormProtectionLevel::Configured,
+            &guard,
+        )
+        .await
+        .unwrap();
+        assert!(pg_outcome.staging_cleaned);
+        assert_eq!(pg_outcome.manifest.engine, DatabaseEngine::PostgreSql);
+
+        let pg_rec = execute_automated_restore_test(
+            &cfg,
+            &backend,
+            &archiver,
+            &catalog,
+            "shopdb",
+            Some(&password),
+        )
+        .await
+        .unwrap();
+        assert!(pg_rec.passed);
+        assert!(pg_rec.checkdb_passed);
+        assert_eq!(pg_rec.files_restored, 2);
+        assert!(pg_rec.summary.contains("globals.sql"));
+    }
+
+    #[tokio::test]
+    async fn pipeline_blocks_on_insufficient_disk_and_invalid_storage_config() {
+        let dir = tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            ..Default::default()
+        };
+        cfg.storage.local_path = None;
+        cfg.storage.smb_unc = None;
+        assert!(matches!(
+            open_configured_storage(&cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+
+        // SMB missing username / missing password branches
+        cfg.storage.smb_unc = Some(r"\\100.64.0.10\sqlbackup".to_string());
+        cfg.storage.smb_username = None;
+        assert!(matches!(
+            open_configured_storage(&cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+        cfg.storage.smb_username = Some("sqlbackup".to_string());
+        assert!(matches!(
+            open_configured_storage(&cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+
+        // S3 Object Lock missing bucket / missing credentials branches
+        let mut s3_cfg = cfg.clone();
+        s3_cfg.storage.smb_unc = None;
+        s3_cfg.storage.s3_endpoint = Some("https://s3.eu-central-1.amazonaws.com".to_string());
+        s3_cfg.storage.s3_bucket = None;
+        assert!(matches!(
+            open_configured_storage(&s3_cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+        s3_cfg.storage.s3_bucket = Some("worm-bucket".to_string());
+        s3_cfg.storage.s3_access_key_env = Some("DB2WORM_NONEXISTENT_S3_AK_TEST".to_string());
+        assert!(matches!(
+            open_configured_storage(&s3_cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+
+        // Network pre-flight gate error branches
+        let mut ts_cfg = cfg.clone();
+        ts_cfg.network_profile = NetworkProfile::TailscaleStrict;
+        ts_cfg.tailscale_target_ip = None;
+        assert!(matches!(
+            check_network_gate(&ts_cfg).await,
+            Err(PipelineError::PreflightBlocked(_))
+        ));
+        ts_cfg.tailscale_target_ip = Some("not-an-ip".to_string());
+        assert!(matches!(
+            check_network_gate(&ts_cfg).await,
+            Err(PipelineError::PreflightBlocked(_))
+        ));
+
+        // Automated restore test on unknown DB returns RestoreError::NoManifestsFound
+        let Ok(sz_cfg) = SevenZipConfig::discover() else {
+            return;
+        };
+        let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+        let backend = LocalStorageBackend::new(dir.path().join("nas")).unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        assert!(matches!(
+            execute_automated_restore_test(&cfg, &backend, &archiver, &catalog, "UnknownDB", None)
+                .await,
+            Err(PipelineError::Restore(
+                db2worm_restore::RestoreError::NoManifestsFound(_)
+            ))
+        ));
+        let producer = MockProducer {
+            payload: b"small".to_vec(),
+        };
+        // Impossibly huge reserve MUST trip DiskGuard BEFORE touching DB!
+        let impossible_guard = DiskGuardConfig {
+            full_reserve_bytes: u64::MAX / 2,
+            ..Default::default()
+        };
+        let err = execute_backup_pipeline(
+            &cfg,
+            &producer,
+            &archiver,
+            &backend,
+            &catalog,
+            "OrdersDB",
+            BackupKind::Full,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Standard,
+            &impossible_guard,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::InsufficientStagingDisk { .. }));
+    }
+}

@@ -1,0 +1,33 @@
+name: Feature Request / Funktionsvorschlag
+description: Propose a new NAS vendor profile, database feature, or improvement (EN/DE)
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        External contributions to **DB2WORM** are accepted via GitHub Issues (see `CONTRIBUTING.md`). Accepted proposals are implemented and tested internally.
+        *(Externe Vorschläge werden über GitHub Issues eingereicht und nach Annahme intern umgesetzt.)*
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case (Anwendungsfall)
+      placeholder: What backup, WORM, restore, or monitoring problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / Lösungsvorschlag
+      placeholder: Keep it simple (KISS) — describe the ideal behavior, CLI/UI flow, or hardware/DB details.
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Target Environment / Zielumgebung
+      options:
+        - Windows Server + MS SQL
+        - Linux + PostgreSQL
+        - Cross-Platform (Windows & Linux)
+        - NAS / WORM Storage Hardware (Synology, UniFi, TrueNAS, S3, etc.)

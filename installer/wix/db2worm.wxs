@@ -1,0 +1,70 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package
+      Name="DB2WORM Immutable Database Backup"
+      Manufacturer="Puma7 (DB2WORM Open Source)"
+      Version="$(var.ProductVersion)"
+      UpgradeCode="9F38A6C2-7D1E-4C4B-9D8A-1C42F6E71204"
+      Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of DB2WORM is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="DB2WORM" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATAFOLDER" Name="DB2WORM" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="DB2WORM Service &amp; Recovery Tools" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="DataDirComponent" />
+    </Feature>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="DaemonBinary" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01001">
+        <File Id="Db2WormdExe" Source="$(var.DistDir)\db2wormd.exe" KeyPath="yes" />
+        <ServiceInstall
+            Id="Db2WormService"
+            Name="DB2WORM"
+            DisplayName="DB2WORM Backup Service"
+            Description="Immutable database backup service for MS SQL and PostgreSQL targeting WORM NAS/S3 storage."
+            Type="ownProcess"
+            Start="auto"
+            ErrorControl="normal"
+            Arguments='run-service --config "[DATAFOLDER]db2worm.toml"'>
+          <util:ServiceConfig
+              FirstFailureActionType="restart"
+              SecondFailureActionType="restart"
+              ThirdFailureActionType="restart"
+              RestartServiceDelayInSeconds="60"
+              ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl
+            Id="ControlDb2WormService"
+            Name="DB2WORM"
+            Stop="both"
+            Remove="uninstall"
+            Wait="yes" />
+      </Component>
+
+      <Component Id="RestoreBinary" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01002">
+        <File Id="Db2WormRestoreExe" Source="$(var.DistDir)\db2worm-restore.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="WatchBinary" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01003">
+        <File Id="Db2WormWatchExe" Source="$(var.DistDir)\db2worm-watch.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="SevenZipBundled" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01004">
+        <File Id="SevenZipExe" Source="$(var.DistDir)\7z.exe" KeyPath="yes" />
+        <File Id="SevenZipDll" Source="$(var.DistDir)\7z.dll" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="DataDirComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01005">
+      <CreateFolder />
+    </Component>
+  </Package>
+</Wix>

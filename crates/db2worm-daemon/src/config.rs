@@ -1,0 +1,291 @@
+use std::path::{Path, PathBuf};
+
+use db2worm_core::{DatabaseEngine, Locale, NetworkProfile};
+use db2worm_notify::NotifyConfig;
+use db2worm_storage::{NasVendorProfile, S3ObjectLockMode};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8742";
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("Configuration I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Invalid TOML configuration: {0}")]
+    TomlRead(#[from] toml::de::Error),
+
+    #[error("Failed to serialize TOML configuration: {0}")]
+    TomlWrite(#[from] toml::ser::Error),
+
+    #[error("Configuration validation failed: {0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl Theme {
+    #[must_use]
+    pub fn parse_or_default(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("dark") {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OperatingMode {
+    /// Safe parallel test mode: runs COPY_ONLY FULL only; DIFF and LOG remain disabled.
+    #[default]
+    Test,
+    /// Full production mode: regular FULL + DIFF + LOG + automated restore tests.
+    Production,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleConfig {
+    pub full_hour_utc: u32,
+    pub full_minute_utc: u32,
+    pub diff_start_hour_utc: u32,
+    pub diff_end_hour_utc: u32,
+    pub diff_interval_hours: u32,
+    pub diff_minute_utc: u32,
+    pub log_interval_minutes: u32,
+    pub log_offset_minute: u32,
+    /// ISO weekday (1 = Mon .. 7 = Sun).
+    pub restore_test_weekday: u32,
+    pub restore_test_hour_utc: u32,
+    pub restore_test_minute_utc: u32,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            full_hour_utc: 1,
+            full_minute_utc: 5,
+            diff_start_hour_utc: 5,
+            diff_end_hour_utc: 21,
+            diff_interval_hours: 4,
+            diff_minute_utc: 5,
+            log_interval_minutes: 10,
+            log_offset_minute: 5,
+            restore_test_weekday: 7, // Sunday
+            restore_test_hour_utc: 6,
+            restore_test_minute_utc: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageTargetConfig {
+    pub target_id: String,
+    pub vendor_profile: NasVendorProfile,
+    pub smb_unc: Option<String>,
+    pub smb_username: Option<String>,
+    pub local_path: Option<PathBuf>,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    #[serde(default)]
+    pub s3_bucket: Option<String>,
+    #[serde(default)]
+    pub s3_access_key_env: Option<String>,
+    #[serde(default)]
+    pub s3_secret_key_env: Option<String>,
+    #[serde(default)]
+    pub s3_object_lock_mode: Option<S3ObjectLockMode>,
+    pub subdir: String,
+    pub quota_gb: u64,
+    pub retention_days: u32,
+    pub worm_lock_days: u32,
+}
+
+impl Default for StorageTargetConfig {
+    fn default() -> Self {
+        Self {
+            target_id: "primary-nas".to_string(),
+            vendor_profile: NasVendorProfile::SynologyWriteOnce,
+            smb_unc: Some(r"\\100.64.0.10\sqlbackup".to_string()),
+            smb_username: Some("sqlbackup".to_string()),
+            local_path: None,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_bucket: None,
+            s3_access_key_env: None,
+            s3_secret_key_env: None,
+            s3_object_lock_mode: None,
+            subdir: "DB2WORM".to_string(),
+            quota_gb: 4096,
+            retention_days: 35,
+            worm_lock_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseTargetConfig {
+    pub name: String,
+    pub engine: DatabaseEngine,
+    pub host: String,
+    pub port: Option<u16>,
+    /// Optional MS SQL named instance (e.g., `WAWI` for `MSSQL$WAWI`).
+    pub instance_name: Option<String>,
+    pub username: Option<String>,
+    /// Environment variable name holding the database password (never store plaintext passwords in TOML).
+    pub password_env: Option<String>,
+    /// Use Windows Integrated Authentication (SSPI) for MS SQL Server.
+    #[serde(default)]
+    pub windows_auth: bool,
+    /// Enable SQL Server native backup compression (default `false` so 7-Zip performs single-pass compression).
+    #[serde(default)]
+    pub sql_compress: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    pub bind_addr: String,
+    pub locale: Locale,
+    pub theme: Theme,
+    pub data_dir: PathBuf,
+    pub mode: OperatingMode,
+    pub encrypt_archives: bool,
+    /// Must be explicitly set to `true` after the operator exports and verifies the 7-Zip recovery key.
+    pub recovery_key_confirmed: bool,
+    pub network_profile: NetworkProfile,
+    pub tailscale_target_ip: Option<String>,
+    pub storage: StorageTargetConfig,
+    #[serde(default)]
+    pub databases: Vec<DatabaseTargetConfig>,
+    pub schedule: ScheduleConfig,
+    pub notify: NotifyConfig,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: DEFAULT_BIND_ADDR.to_string(),
+            locale: Locale::En,
+            theme: Theme::Light,
+            data_dir: PathBuf::from("./db2worm-data"),
+            mode: OperatingMode::Test,
+            encrypt_archives: true,
+            recovery_key_confirmed: false,
+            network_profile: NetworkProfile::TailscaleStrict,
+            tailscale_target_ip: Some("100.64.0.10".to_string()),
+            storage: StorageTargetConfig::default(),
+            databases: Vec::new(),
+            schedule: ScheduleConfig::default(),
+            notify: NotifyConfig {
+                reminder_hours: db2worm_notify::DEFAULT_REMINDER_HOURS,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl DaemonConfig {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_pretty_toml()?)?;
+        Ok(())
+    }
+
+    pub fn to_pretty_toml(&self) -> Result<String, ConfigError> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.bind_addr.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "bind_addr must not be empty".to_string(),
+            ));
+        }
+        if self.mode == OperatingMode::Production
+            && self.encrypt_archives
+            && !self.recovery_key_confirmed
+        {
+            return Err(ConfigError::Validation(
+                "Production mode with encryption requires recovery_key_confirmed = true after exporting the 7-Zip recovery key."
+                    .to_string(),
+            ));
+        }
+        if self.schedule.full_hour_utc > 23 || self.schedule.full_minute_utc > 59 {
+            return Err(ConfigError::Validation(
+                "full schedule hour/minute out of range".to_string(),
+            ));
+        }
+        if self.schedule.diff_interval_hours == 0 || self.schedule.log_interval_minutes == 0 {
+            return Err(ConfigError::Validation(
+                "diff_interval_hours and log_interval_minutes must be >= 1".to_string(),
+            ));
+        }
+        if !(1..=7).contains(&self.schedule.restore_test_weekday) {
+            return Err(ConfigError::Validation(
+                "restore_test_weekday must be 1 (Mon) .. 7 (Sun)".to_string(),
+            ));
+        }
+        if let Some(ep) = self.storage.s3_endpoint.as_deref()
+            && !ep.trim().is_empty()
+            && self
+                .storage
+                .s3_bucket
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "storage.s3_bucket is required when storage.s3_endpoint is configured".to_string(),
+            ));
+        }
+        for db in &self.databases {
+            if db.name.trim().is_empty() || db.host.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "database name and host must not be empty".to_string(),
+                ));
+            }
+            if db.engine == DatabaseEngine::PostgreSql
+                && db.username.as_deref().is_none_or(|u| u.trim().is_empty())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "PostgreSQL database '{}' requires a non-empty username",
+                    db.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}

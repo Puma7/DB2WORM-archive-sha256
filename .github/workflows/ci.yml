@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feature/*", "fix/*", "chore/*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  check-and-test:
+    name: Build, Lint & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install 7-Zip on Ubuntu
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y 7zip
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full workspace unit, integration & E2E chaos tests
+        run: cargo test --workspace
+
+      - name: Smoke-test all DB2WORM binaries
+        run: |
+          cargo run -p db2worm-cli -- self-test
+          cargo run -p db2worm-daemon -- print-systemd
+          cargo run -p db2worm-daemon -- print-windows-service
+          cargo run -p db2worm-watch -- --help
+          cargo run -p db2worm-restore -- --help
+
+  coverage:
+    name: Coverage Gate (>=95% core & logic)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with llvm-tools
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install 7-Zip
+        run: sudo apt-get update && sudo apt-get install -y 7zip
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Enforce >= 95% line coverage on core, chain, storage, catalog, notify, watch, restore & scheduler modules
+        # External network/socket/SCM entrypoints are tested via docker/docker-compose.test.yml.
+        run: >
+          cargo llvm-cov --workspace
+          --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale/src/cli\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-cli/src/main\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web\.rs|db2worm-daemon/src/pipeline\.rs|db2worm-daemon/src/producers\.rs|db2worm-daemon/src/executor\.rs|db2worm-daemon/src/doctor\.rs)$'
+          --fail-under-lines 95
+          --summary-only
+
+  mutation-tests:
+    name: Mutation Testing (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: db2worm-core
+            files: "--file crates/db2worm-core/src/manifest.rs --file crates/db2worm-core/src/hash.rs --file crates/db2worm-core/src/i18n.rs --file crates/db2worm-core/src/observability.rs"
+          - crate: db2worm-storage
+            files: "--file crates/db2worm-storage/src/protocol.rs --file crates/db2worm-storage/src/backend.rs --file crates/db2worm-storage/src/profiles.rs"
+          - crate: db2worm-db-mssql
+            files: "--file crates/db2worm-db-mssql/src/chain.rs --file crates/db2worm-db-mssql/src/maintenance.rs"
+          - crate: db2worm-db-postgres
+            files: "--file crates/db2worm-db-postgres/src/chain.rs"
+          - crate: db2worm-catalog
+            files: "--file crates/db2worm-catalog/src/forecast.rs --file crates/db2worm-catalog/src/retention.rs"
+          - crate: db2worm-notify
+            files: "--file crates/db2worm-notify/src/dedup.rs"
+          - crate: db2worm-daemon
+            files: "--file crates/db2worm-daemon/src/scheduler.rs --file crates/db2worm-daemon/src/config.rs"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@cargo-mutants
+
+      - name: Run mutation tests on ${{ matrix.crate }}
+        run: cargo mutants -p ${{ matrix.crate }} ${{ matrix.files }} --timeout 60

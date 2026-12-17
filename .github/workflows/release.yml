@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version tag for dry-run packaging (e.g. v1.0.0-rc.1)"
+        required: false
+        default: "v1.0.0-rc.1"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  GIT_DEFAULT_HASH: sha256
+  SEVENZIP_WIN_URL: https://www.7-zip.org/a/7z2409-x64.msi
+  SEVENZIP_WIN_SHA256: ec6af1ea0367d16dde6639a89a080a524cebc4d4bedfe00ed0cac4b865a918d8
+  SEVENZIP_LINUX_URL: https://www.7-zip.org/a/7z2409-linux-x64.tar.xz
+  SEVENZIP_LINUX_SHA256: 914c7e20ad5ef8e4d3cf08620ff8894b28fe11b7eb99809d6930870fbe48a281
+
+jobs:
+  build-windows:
+    name: Package Windows MSI & ZIP
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+
+      - name: Download & SHA-256 verify official 7-Zip 24.09
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win, tmp-7z | Out-Null
+          Invoke-WebRequest -Uri $env:SEVENZIP_WIN_URL -OutFile tmp-7z\7z-x64.msi
+          $actual = (Get-FileHash -Algorithm SHA256 tmp-7z\7z-x64.msi).Hash.ToLowerInvariant()
+          if ($actual -ne $env:SEVENZIP_WIN_SHA256) {
+            throw "7-Zip MSI SHA-256 mismatch! Expected $env:SEVENZIP_WIN_SHA256, got $actual"
+          }
+          Start-Process msiexec.exe -Wait -ArgumentList "/a `"$PWD\tmp-7z\7z-x64.msi`" /qn TARGETDIR=`"$PWD\tmp-7z\extracted`""
+          $szExe = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.exe | Select-Object -First 1 -ExpandProperty FullName
+          $szDll = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.dll | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $szExe -or -not $szDll) {
+            throw "Failed to locate extracted 7z.exe / 7z.dll from official 7-Zip MSI"
+          }
+          Copy-Item target\release\db2wormd.exe dist-win\
+          Copy-Item target\release\db2worm-restore.exe dist-win\
+          Copy-Item target\release\db2worm-watch.exe dist-win\
+          Copy-Item $szExe dist-win\7z.exe
+          Copy-Item $szDll dist-win\7z.dll
+
+      - name: Build Windows MSI with WiX Toolset v4 & portable ZIP
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "${{ inputs.tag }}" }
+          $msiVer = ($tag -replace '^v', '' -replace '-.*$', '')
+          if ($msiVer -notmatch '^\d+\.\d+\.\d+$') { $msiVer = "1.0.0" }
+          dotnet tool update --global wix --version 4.0.5
+          wix extension add -g WixToolset.Util.wixext/4.0.5
+          wix build installer\wix\db2worm.wxs `
+            -arch x64 `
+            -ext WixToolset.Util.wixext `
+            -d ProductVersion=$msiVer `
+            -d DistDir=dist-win `
+            -o "db2worm-$tag-windows-x64.msi"
+          Compress-Archive -Path dist-win\* -DestinationPath "db2worm-$tag-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            db2worm-*-windows-x64.msi
+            db2worm-*-windows-x64.zip
+
+  build-linux:
+    name: Package Linux TAR.GZ
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+
+      - name: Download & SHA-256 verify official 7-Zip 24.09 Linux binary
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then TAG="${{ inputs.tag }}"; fi
+          mkdir -p dist-linux tmp-7z
+          curl -fsSL "${SEVENZIP_LINUX_URL}" -o tmp-7z/7z-linux.tar.xz
+          echo "${SEVENZIP_LINUX_SHA256}  tmp-7z/7z-linux.tar.xz" | sha256sum -c -
+          tar -xf tmp-7z/7z-linux.tar.xz -C tmp-7z 7zz
+          cp target/release/db2wormd target/release/db2worm-restore target/release/db2worm-watch dist-linux/
+          cp tmp-7z/7zz dist-linux/
+          cp packaging/linux/install.sh dist-linux/
+          chmod +x dist-linux/install.sh dist-linux/7zz
+          tar -czf "db2worm-${TAG}-linux-x64.tar.gz" -C dist-linux .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: db2worm-*-linux-x64.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS
+    if: github.ref_type == 'tag'
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-files
+        run: sha256sum db2worm-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: release-files/*

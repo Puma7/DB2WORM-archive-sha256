@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="grid">
+  <div class="card">
+    <div class="kpi-label">{{ kpi_recoverable }}</div>
+    <div class="kpi-value">{{ latest_recoverable }}</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">{{ kpi_databases }}</div>
+    <div class="kpi-value">{{ databases.len() }}</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">{{ kpi_storage }}</div>
+    <div class="kpi-value">{{ storage_usage_pct }}% <span class="muted" style="font-size:0.9rem;">({{ days_remaining }})</span></div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">{{ kpi_restore_test }}</div>
+    <div class="kpi-value">{{ last_restore_test }}</div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>{{ heading_databases }}</h2>
+  {% if databases.is_empty() %}
+    <p class="muted">{{ empty_databases }}</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr>
+        <th>Database</th>
+        <th>FULL</th>
+        <th>DIFF</th>
+        <th>LOG</th>
+        <th>{{ kpi_recoverable }}</th>
+        <th>WORM</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for db in databases %}
+      <tr>
+        <td><strong>{{ db.name }}</strong></td>
+        <td>{{ db.latest_full }}</td>
+        <td>{{ db.latest_diff }}</td>
+        <td>{{ db.latest_log }}</td>
+        <td>{{ db.recoverable_until }}</td>
+        <td><span class="badge {{ db.worm_badge_class }}">{{ db.worm_label }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h3>{{ heading_nas_guidance }}</h3>
+  <p>{{ nas_guidance }}</p>
+</div>
+{% endblock %}
