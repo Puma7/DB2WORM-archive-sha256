@@ -16,18 +16,23 @@ use tracing::{error, info, warn};
 
 use crate::config::DaemonConfig;
 use crate::jobs::{
-    ArchiveFormat, BrokenChainBehavior, CompressionPriority, SqlServerCompressionMode,
+    ArchiveFormat, BrokenChainBehavior, CompressionPriority, DbmsConnectionConfig,
+    SqlServerCompressionMode,
 };
 use crate::pipeline::{
-    PipelineError, PipelineExecutionOptions, check_network_gate,
+    LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
     execute_automated_restore_test_for_source, execute_backup_pipeline_with_options,
     open_configured_storage, replay_pending_uploads_for_source,
 };
 use crate::producers::{
-    ProducerExecutionOptions, build_producer_with_options, build_source_id,
-    cleanup_mssql_msdb_history_with_data_dir,
+    LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
+    build_producer_with_options, build_source_id, cleanup_mssql_msdb_history_with_data_dir,
 };
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
+use crate::standby::{
+    StandbyPromoteSummary, StandbyTaskRunSummary, execute_standby_task_with_executor,
+    promote_standby_task_with_executor,
+};
 
 /// Per-job execution overrides threaded end-to-end from `BackupJobConfig` (#88, #89).
 #[derive(Debug, Clone)]
@@ -551,6 +556,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     problem_keys.push(ProblemKey::new(&db.name, &action_scope, "E_7ZIP"));
                     continue;
                 };
+                let live_verifier = resolve_live_restore_verifier(cfg, db);
                 match execute_automated_restore_test_for_source(
                     cfg,
                     backend.as_ref(),
@@ -559,7 +565,9 @@ pub async fn execute_scheduled_action_with_job_options(
                     &db.name,
                     Some(source_id.as_str()),
                     archive_pw.as_ref(),
-                    None,
+                    live_verifier
+                        .as_ref()
+                        .map(|v| v as &dyn LiveRestoreVerifier),
                 )
                 .await
                 {
@@ -1275,6 +1283,448 @@ pub async fn execute_named_backup_job_with_op_id(
                 })
                 .await;
         }
+    }
+
+    summary
+}
+
+/// Resolves a live database verifier for automated restore tests (`RestoreTest`):
+/// 1) Dedicated enabled Warm-Standby target matching this DB & engine (preferred: offloads production server),
+/// 2) First enabled DBMS connection matching this engine,
+/// 3) The database target itself (isolated side-by-side `<db>_RestoreTest` + guaranteed `DROP DATABASE`).
+fn resolve_live_restore_verifier(
+    cfg: &DaemonConfig,
+    db: &crate::config::DatabaseTargetConfig,
+) -> Option<LiveDbRestoreVerifier> {
+    // 1) Prefer an explicitly configured standby/mirror task target of the same engine.
+    for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+        let matches_db = task.source_database.trim() == "*"
+            || task.source_database.trim().is_empty()
+            || task.source_database.eq_ignore_ascii_case(&db.name);
+        if matches_db
+            && let Some(conn) = cfg.connections.iter().find(|c| {
+                c.enabled
+                    && c.engine == db.engine
+                    && c.id.eq_ignore_ascii_case(&task.target_connection_id)
+            })
+        {
+            return Some(LiveDbRestoreVerifier::new(
+                conn.clone(),
+                cfg.data_dir.clone(),
+                task.relocate_data_dir.clone(),
+            ));
+        }
+    }
+    // 2) Fallback to any enabled connection matching this engine.
+    if let Some(conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.enabled && c.engine == db.engine)
+    {
+        return Some(LiveDbRestoreVerifier::new(
+            conn.clone(),
+            cfg.data_dir.clone(),
+            None,
+        ));
+    }
+    // 3) Fallback to isolated side-by-side restore test on the configured database host itself.
+    let synthetic = DbmsConnectionConfig {
+        id: format!("target-{}", db.name),
+        name: db.name.clone(),
+        engine: db.engine,
+        host: db.host.clone(),
+        port: db.port,
+        instance_name: db.instance_name.clone(),
+        windows_auth: db.windows_auth,
+        username: db.username.clone(),
+        password_env: db.password_env.clone(),
+        encrypt_connection: true,
+        trust_server_certificate: db.trust_server_certificate,
+        ca_cert_path: db.ca_cert_path.clone(),
+        sql_server_staging_dir: db.sql_server_staging_dir.clone(),
+        enabled: db.enabled,
+    };
+    Some(LiveDbRestoreVerifier::new(
+        synthetic,
+        cfg.data_dir.clone(),
+        None,
+    ))
+}
+
+async fn finalize_standby_alerts(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    mut summary: StandbyTaskRunSummary,
+) -> StandbyTaskRunSummary {
+    let scope = format!("standby:{}", summary.task_id.trim().to_ascii_lowercase());
+    let problem_keys: Vec<ProblemKey> = summary
+        .failed_dbs
+        .iter()
+        .map(|(db, err)| {
+            let code = if err.contains("CHECKDB") || err.contains("CORRUPTION") {
+                "E_CHECKDB_CORRUPTION"
+            } else if err.contains("Broken MS SQL") || err.contains("LSN") {
+                "E_STANDBY_CHAIN"
+            } else {
+                "E_STANDBY_SYNC"
+            };
+            ProblemKey::new(db, &scope, code)
+        })
+        .collect();
+
+    let state_path = cfg.data_dir.join("daemon_alert_state.json");
+    let current_state = AlertState::load(&state_path).unwrap_or_default();
+    let (decision, next_state) = plan_scoped_alert_transition(
+        &current_state,
+        &scope,
+        &problem_keys,
+        cfg.notify.reminder_hours,
+        Utc::now(),
+    );
+    summary.alert_decision = match &decision {
+        AlertDecision::SendNewAlert { .. } => "send_new_alert",
+        AlertDecision::SendReminder { .. } => "send_reminder",
+        AlertDecision::SuppressDuplicate => "suppress_duplicate",
+        AlertDecision::SendRecovery => "send_recovery",
+        AlertDecision::HealthyNoOp => "healthy_noop",
+    }
+    .to_string();
+
+    if let Ok(cat) = catalog.lock() {
+        let ev = if summary.failed_dbs.is_empty() {
+            AuditEvent::success(
+                summary.operation_id,
+                "standby.sync.complete",
+                format!(
+                    "Task '{}' synced {} DB(s): {}",
+                    summary.task_name,
+                    summary.succeeded_dbs.len(),
+                    summary.succeeded_dbs.join(", ")
+                ),
+            )
+        } else {
+            let detail = summary
+                .failed_dbs
+                .iter()
+                .map(|(db, e)| format!("[{db}] {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            AuditEvent::failure(
+                summary.operation_id,
+                "standby.sync.failed",
+                "E_STANDBY_SYNC",
+                format!("Task '{}': {detail}", summary.task_name),
+            )
+        };
+        let _ = cat.record_audit_event(&ev);
+    }
+
+    let mut state_committed = true;
+    if let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg)) {
+        if summary.failed_dbs.is_empty() {
+            if matches!(decision, AlertDecision::SendRecovery) {
+                let disp = notifier
+                    .dispatch_report(&NotificationMessage {
+                        operation_id: summary.operation_id,
+                        severity: "RECOVERY".to_string(),
+                        title: format!(
+                            "ALL CLEAR: DB2WORM Standby '{}' healthy",
+                            summary.task_name
+                        ),
+                        body: format!(
+                            "All {} standby database(s) synced and verified cleanly: {}",
+                            summary.succeeded_dbs.len(),
+                            summary.succeeded_dbs.join(", ")
+                        ),
+                    })
+                    .await;
+                if notifier.has_alert_channels() && !disp.all_succeeded() {
+                    state_committed = false;
+                }
+            }
+        } else if matches!(
+            decision,
+            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
+        ) {
+            let body = summary
+                .failed_dbs
+                .iter()
+                .map(|(db, err)| format!("[{db}] {err}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let disp = notifier
+                .dispatch_report(&NotificationMessage {
+                    operation_id: summary.operation_id,
+                    severity: "CRITICAL".to_string(),
+                    title: format!(
+                        "DB2WORM Standby / CHECKDB FAILED: '{}' ({} error(s))",
+                        summary.task_name,
+                        summary.failed_dbs.len()
+                    ),
+                    body,
+                })
+                .await;
+            if notifier.has_alert_channels() && !disp.all_succeeded() {
+                warn!(
+                    operation_id = %summary.operation_id,
+                    errors = ?disp.errors,
+                    "Standby alert delivery failed; deferring AlertState commit so next run retries"
+                );
+                state_committed = false;
+            }
+        }
+    }
+
+    if state_committed {
+        let _ = next_state.save(&state_path);
+    }
+    summary
+}
+
+/// Executes a configured Warm-Standby Mirror & isolated `DBCC CHECKDB` task end-to-end
+/// directly from WORM storage (zero SQLite dependency on Server B) and dispatches deduplicated
+/// CRITICAL / ALL CLEAR alerts on sync or corruption failures.
+pub async fn execute_standby_mirror_task(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    task_id: &str,
+    force_verify: bool,
+    op_id: OperationId,
+) -> StandbyTaskRunSummary {
+    let make_err = |name: String, db: String, msg: String| StandbyTaskRunSummary {
+        operation_id: op_id,
+        task_id: task_id.to_string(),
+        task_name: name,
+        results: Vec::new(),
+        succeeded_dbs: Vec::new(),
+        failed_dbs: vec![(db, msg)],
+        alert_decision: "none".to_string(),
+    };
+
+    let Some(task) = cfg
+        .restore_tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+        .cloned()
+    else {
+        let msg = format!("Standby restore task '{task_id}' not found in configuration.");
+        return finalize_standby_alerts(
+            cfg,
+            catalog,
+            make_err(task_id.to_string(), task_id.to_string(), msg),
+        )
+        .await;
+    };
+
+    let Some(target_conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+        .cloned()
+    else {
+        let msg = format!(
+            "Target DBMS connection '{}' for standby task '{}' not found.",
+            task.target_connection_id, task.name
+        );
+        return finalize_standby_alerts(
+            cfg,
+            catalog,
+            make_err(task.name.clone(), task.target_connection_id.clone(), msg),
+        )
+        .await;
+    };
+
+    if let Err(err) = check_network_gate(cfg).await {
+        return finalize_standby_alerts(
+            cfg,
+            catalog,
+            make_err(
+                task.name.clone(),
+                "network_gate".to_string(),
+                format!("Network pre-flight gate blocked standby sync: {err}"),
+            ),
+        )
+        .await;
+    }
+
+    let archiver = match SevenZipConfig::discover().and_then(SevenZipArchiver::new) {
+        Ok(a) => a,
+        Err(err) => {
+            return finalize_standby_alerts(
+                cfg,
+                catalog,
+                make_err(
+                    task.name.clone(),
+                    "7-zip".to_string(),
+                    format!("7-Zip unavailable for standby extraction: {err}"),
+                ),
+            )
+            .await;
+        }
+    };
+
+    let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+    let pw_env_key = task
+        .source_job_id
+        .as_deref()
+        .and_then(|jid| {
+            cfg.jobs
+                .iter()
+                .find(|j| j.id.eq_ignore_ascii_case(jid))
+                .map(|j| j.compression.password_env.as_str())
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("DB2WORM_7Z_PASSWORD");
+    let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, pw_env_key)
+        .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
+
+    let backend = match open_configured_storage(cfg, smb_pw.as_ref()).await {
+        Ok(b) => b,
+        Err(err) => {
+            return finalize_standby_alerts(
+                cfg,
+                catalog,
+                make_err(
+                    task.name.clone(),
+                    "storage".to_string(),
+                    format!("WORM storage connection failed for standby sync: {err}"),
+                ),
+            )
+            .await;
+        }
+    };
+
+    let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
+    let summary = execute_standby_task_with_executor(
+        &task,
+        &target_conn,
+        backend.as_ref(),
+        &archiver,
+        catalog,
+        &cfg.data_dir,
+        archive_pw.as_ref(),
+        &executor,
+        force_verify,
+        op_id,
+    )
+    .await;
+    let _ = backend.close().await;
+
+    finalize_standby_alerts(cfg, catalog, summary).await
+}
+
+/// Executes Emergency Disaster-Recovery Failover (`RESTORE DATABASE [db] WITH RECOVERY`)
+/// for a configured MS SQL warm-standby task, writes an audit event, and notifies operators.
+pub async fn promote_standby_mirror_task(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    task_id: &str,
+    target_db_override: Option<&str>,
+    op_id: OperationId,
+) -> StandbyPromoteSummary {
+    let Some(task) = cfg
+        .restore_tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+        .cloned()
+    else {
+        return StandbyPromoteSummary {
+            operation_id: op_id,
+            task_id: task_id.to_string(),
+            promoted_dbs: Vec::new(),
+            failed_dbs: vec![(
+                task_id.to_string(),
+                format!("Standby task '{task_id}' not found."),
+            )],
+        };
+    };
+    let Some(target_conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+        .cloned()
+    else {
+        return StandbyPromoteSummary {
+            operation_id: op_id,
+            task_id: task.id.clone(),
+            promoted_dbs: Vec::new(),
+            failed_dbs: vec![(
+                task.target_connection_id.clone(),
+                format!(
+                    "Target DBMS connection '{}' not found.",
+                    task.target_connection_id
+                ),
+            )],
+        };
+    };
+
+    let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
+    let summary = promote_standby_task_with_executor(
+        &task,
+        &target_conn,
+        &cfg.data_dir,
+        target_db_override,
+        &executor,
+        op_id,
+    )
+    .await;
+
+    if let Ok(cat) = catalog.lock() {
+        let ev = if summary.failed_dbs.is_empty() {
+            AuditEvent::success(
+                op_id,
+                "standby.promote.complete",
+                format!(
+                    "Promoted warm-standby DB(s) ONLINE on '{}': {}",
+                    target_conn.name,
+                    summary.promoted_dbs.join(", ")
+                ),
+            )
+        } else {
+            let detail = summary
+                .failed_dbs
+                .iter()
+                .map(|(db, e)| format!("[{db}] {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            AuditEvent::failure(op_id, "standby.promote.failed", "E_STANDBY_PROMOTE", detail)
+        };
+        let _ = cat.record_audit_event(&ev);
+    }
+
+    if let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg)) {
+        let (severity, title, body) = if summary.failed_dbs.is_empty() {
+            (
+                "WARNING",
+                format!(
+                    "DB2WORM FAILOVER PROMOTED ONLINE: '{}' ({})",
+                    task.name, target_conn.name
+                ),
+                format!(
+                    "Warm-standby database(s) promoted to read-write ONLINE via WITH RECOVERY: {}",
+                    summary.promoted_dbs.join(", ")
+                ),
+            )
+        } else {
+            (
+                "CRITICAL",
+                format!("DB2WORM FAILOVER PROMOTE FAILED: '{}'", task.name),
+                summary
+                    .failed_dbs
+                    .iter()
+                    .map(|(db, e)| format!("[{db}] {e}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        let _ = notifier
+            .dispatch_report(&NotificationMessage {
+                operation_id: op_id,
+                severity: severity.to_string(),
+                title,
+                body,
+            })
+            .await;
     }
 
     summary

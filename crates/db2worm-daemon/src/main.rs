@@ -6,8 +6,9 @@ use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, ServiceLogMakeWriter,
     anchor_relative_data_dir, execute_named_backup_job, execute_scheduled_action,
-    render_systemd_unit, render_windows_service_commands, run_daemon_server, run_doctor,
-    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
+    execute_standby_mirror_task, render_systemd_unit, render_windows_service_commands,
+    run_daemon_server, run_doctor, service::start_windows_service, upload_worm_test_file,
+    validate_action_for_mode,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -53,6 +54,17 @@ enum Commands {
         /// Optional named backup job ID from `[[jobs]]` (#88).
         #[arg(long)]
         job: Option<String>,
+    },
+    /// Executes a configured Warm-Standby Mirror sync & isolated `DBCC CHECKDB` verification immediately.
+    RunStandby {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Standby restore task ID from `[[restore_tasks]]`.
+        #[arg(long)]
+        task: String,
+        /// Force immediate isolated `*_DB2WORM_Check` restore + `DBCC CHECKDB` verification.
+        #[arg(long, default_value_t = false)]
+        verify_now: bool,
     },
     /// Runs a non-destructive pre-flight audit of all 6 DB2WORM security & reliability barriers.
     Doctor {
@@ -201,6 +213,28 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             if !summary.failed_dbs.is_empty() {
                 return Err(format!(
                     "{} database action(s) failed (operation_id={})",
+                    summary.failed_dbs.len(),
+                    summary.operation_id
+                )
+                .into());
+            }
+            Ok(())
+        }
+        Commands::RunStandby {
+            config: cfg_path,
+            task,
+            verify_now,
+        } => {
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
+            let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
+                &cfg.data_dir.join("catalog.db"),
+            )?);
+            let summary = execute_standby_mirror_task(&cfg, &cat, &task, verify_now, op_id).await;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            if !summary.failed_dbs.is_empty() {
+                return Err(format!(
+                    "{} standby database sync/check(s) failed (operation_id={})",
                     summary.failed_dbs.len(),
                     summary.operation_id
                 )
@@ -2695,6 +2729,164 @@ mod tests {
             "doctor should accept vault-stored DB2WORM_7Z_PASSWORD: {:?}",
             doc_rep.checks
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_ui_standby_tasks_save_run_verify_promote_and_live_status_work() {
+        use db2worm_daemon::{DbmsConnectionConfig, StandbyDbState, StandbyStateStore};
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        };
+        cfg.network_profile = db2worm_core::NetworkProfile::OfflineLan;
+        cfg.storage.local_path = Some(dir.path().join("worm"));
+        cfg.connections.push(DbmsConnectionConfig {
+            id: "hotspare-sql".to_string(),
+            name: "Hotspare SQL 2025".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(14339),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let state = Arc::new(AppState::new(cfg, catalog, cfg_path.clone()));
+        let csrf = state.csrf_token.clone();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        // 1) Invalid checkdb_hour_utc rejected cleanly
+        let bad_hour = client
+            .post(format!("{base}/restore/tasks/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=ERP+Standby&source_database=*&source_worm_subdir=DB2WORM&target_connection_id=hotspare-sql&restore_mode=no_recovery&poll_interval_minutes=10&enabled=true&verify_checkdb=true&checkdb_hour_utc=abc"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(bad_hour.contains("checkdb_hour_utc must be an integer"));
+
+        // 2) Valid standby task with verify_checkdb=true & checkdb_hour_utc=3 saves cleanly
+        let save_resp = client
+            .post(format!("{base}/restore/tasks/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=ERP+Standby&source_database=eazybusiness&source_worm_subdir=DB2WORM&target_connection_id=hotspare-sql&restore_mode=standby&poll_interval_minutes=10&enabled=true&run_after_backup=true&overwrite_existing=true&verify_checkdb=true&checkdb_hour_utc=3"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        let saved_cfg = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(saved_cfg.restore_tasks.len(), 1);
+        assert!(saved_cfg.restore_tasks[0].verify_checkdb);
+        assert_eq!(saved_cfg.restore_tasks[0].checkdb_hour_utc, Some(3));
+        let task_id = saved_cfg.restore_tasks[0].id.clone();
+
+        // 3) Seed live StandbyStateStore entry -> GET /restore displays CHECKDB OK badge & Emergency Failover!
+        let mut sb = StandbyStateStore::default();
+        sb.upsert(StandbyDbState {
+            task_id: task_id.clone(),
+            source_key: "eazybusiness".to_string(),
+            source_database: "eazybusiness".to_string(),
+            target_database: "eazybusiness".to_string(),
+            engine: DatabaseEngine::MsSql,
+            applied_full_guid: Some("guid-1".to_string()),
+            applied_recovery_fork_id: Some("fork-1".to_string()),
+            applied_last_lsn: Some("200".to_string()),
+            applied_backup_id: None,
+            covered_until_utc: Some(Utc::now()),
+            last_sync_utc: Some(Utc::now()),
+            last_checkdb_utc: Some(Utc::now()),
+            last_checkdb_passed: Some(true),
+            last_checkdb_summary: Some("0 errors".to_string()),
+            verified_full_guid: Some("guid-1".to_string()),
+            last_applied_steps: 2,
+            last_error: None,
+        });
+        sb.save(&data_dir).unwrap();
+
+        let restore_html = client
+            .get(format!("{base}/restore?lang=en"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(restore_html.contains("CHECKDB OK"));
+        assert!(restore_html.contains("03:00 UTC"));
+        assert!(restore_html.contains("Sync Now"));
+        assert!(restore_html.contains("Verify + CHECKDB"));
+        assert!(restore_html.contains("Emergency Failover (Promote ONLINE)"));
+
+        // 4) Sync Now & Verify + CHECKDB enqueue background jobs cleanly
+        let run_html = client
+            .post(format!("{base}/restore/tasks/run"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(run_html.contains("started in background"));
+
+        let verify_html = client
+            .post(format!("{base}/restore/tasks/verify"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(verify_html.contains("DBCC CHECKDB run"));
+
+        // 5) Emergency Failover Promote requires explicit confirm_promote=true checkbox!
+        let unconfirmed_promo = client
+            .post(format!("{base}/restore/tasks/promote"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(unconfirmed_promo.contains("Emergency Failover cancelled"));
 
         server.abort();
     }

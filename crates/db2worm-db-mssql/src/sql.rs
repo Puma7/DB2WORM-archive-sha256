@@ -1,5 +1,5 @@
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
-use db2worm_core::BackupKind;
+use db2worm_core::{BackupKind, MsSqlLogicalFile, sanitize_identifier};
 use serde::{Deserialize, Serialize};
 
 use crate::error::MsSqlError;
@@ -139,4 +139,210 @@ pub fn quote_literal(value: &str) -> Result<String, MsSqlError> {
         return Err(MsSqlError::InvalidInput(value.to_string()));
     }
     Ok(format!("N'{}'", value.replace('\'', "''")))
+}
+
+/// Live state of a target database on a standby/verification SQL Server instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetDbState {
+    NotFound,
+    Online,
+    Restoring,
+    Standby,
+    Other(String),
+}
+
+impl TargetDbState {
+    #[must_use]
+    pub fn from_sys_databases(state_desc: &str, is_in_standby: bool) -> Self {
+        if is_in_standby {
+            return Self::Standby;
+        }
+        match state_desc.trim().to_ascii_uppercase().as_str() {
+            "ONLINE" => Self::Online,
+            "RESTORING" => Self::Restoring,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    /// Returns `true` when incremental `RESTORE DIFF` / `RESTORE LOG` can be applied on top.
+    #[must_use]
+    pub const fn accepts_incremental_restore(&self) -> bool {
+        matches!(self, Self::Restoring | Self::Standby)
+    }
+}
+
+/// Recovery clause for a single live `RESTORE DATABASE` / `RESTORE LOG` step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MsSqlStepRecovery {
+    NoRecovery,
+    Recovery,
+    Standby { undo_file_path: String },
+}
+
+/// One diagnostic row returned by `DBCC CHECKDB (...) WITH NO_INFOMSGS, ALL_ERRORMSGS, DATA_PURITY, TABLERESULTS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckDbIssue {
+    pub error: i32,
+    pub level: i32,
+    pub state: i32,
+    pub message: String,
+    pub repair_level: Option<String>,
+}
+
+/// Structured outcome of a live `DBCC CHECKDB` run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckDbReport {
+    pub database_name: String,
+    pub passed: bool,
+    pub issues: Vec<CheckDbIssue>,
+    pub summary: String,
+}
+
+/// Evaluates structured `DBCC CHECKDB ... WITH TABLERESULTS` rows.
+/// Any row with `level >= 11` or `error > 0` (excluding informational level 0/10 messages when `error == 0`)
+/// is treated as database corruption and marks `passed = false`.
+#[must_use]
+pub fn evaluate_checkdb_rows(database_name: &str, rows: Vec<CheckDbIssue>) -> CheckDbReport {
+    let errors: Vec<CheckDbIssue> = rows
+        .into_iter()
+        .filter(|r| r.level >= 11 || (r.error > 0 && r.level > 0))
+        .collect();
+    if errors.is_empty() {
+        CheckDbReport {
+            database_name: database_name.to_string(),
+            passed: true,
+            issues: Vec::new(),
+            summary: format!(
+                "DBCC CHECKDB ({database_name}) passed with 0 physical/logical corruption errors"
+            ),
+        }
+    } else {
+        let preview = errors
+            .iter()
+            .take(3)
+            .map(|e| match e.repair_level.as_deref() {
+                Some(rep) if !rep.is_empty() => {
+                    format!("Err {} (L{}): {} [{}]", e.error, e.level, e.message, rep)
+                }
+                _ => format!("Err {} (L{}): {}", e.error, e.level, e.message),
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        CheckDbReport {
+            database_name: database_name.to_string(),
+            passed: false,
+            summary: format!(
+                "DBCC CHECKDB ({database_name}) detected {} corruption error(s): {preview}",
+                errors.len()
+            ),
+            issues: errors,
+        }
+    }
+}
+
+/// Builds a single safe T-SQL `RESTORE DATABASE` / `RESTORE LOG` statement for live execution
+/// against SQL Server 2019 / 2022 / 2025 with `CHECKSUM`, optional `WITH MOVE` relocation, and
+/// exact `NORECOVERY` / `STANDBY` / `RECOVERY` clause.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mssql_restore_step_sql(
+    target_db: &str,
+    backup_kind: BackupKind,
+    disk_path: &str,
+    recovery: &MsSqlStepRecovery,
+    allow_replace: bool,
+    logical_files: &[MsSqlLogicalFile],
+    relocate_data_dir: Option<&str>,
+    relocate_log_dir: Option<&str>,
+) -> Result<String, MsSqlError> {
+    let q_db = quote_ident(target_db)?;
+    let q_disk = quote_literal(disk_path)?;
+    let rec_clause = match recovery {
+        MsSqlStepRecovery::NoRecovery => "NORECOVERY".to_string(),
+        MsSqlStepRecovery::Recovery => "RECOVERY".to_string(),
+        MsSqlStepRecovery::Standby { undo_file_path } => {
+            format!("STANDBY = {}", quote_literal(undo_file_path)?)
+        }
+    };
+
+    let mut clauses = vec![rec_clause, "CHECKSUM".to_string()];
+    if backup_kind == BackupKind::Full {
+        if allow_replace {
+            clauses.push("REPLACE".to_string());
+        }
+        if let Some(data_dir) = relocate_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            let log_dir = relocate_log_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(data_dir);
+            let safe_db = sanitize_identifier(target_db);
+            for (idx, lf) in logical_files.iter().enumerate() {
+                let is_log = lf.file_type.eq_ignore_ascii_case("L");
+                let dir = if is_log { log_dir } else { data_dir };
+                let sep = if dir.starts_with('/') { '/' } else { '\\' };
+                let clean_dir = dir.trim_end_matches(['\\', '/']);
+                let ext = if is_log {
+                    "ldf"
+                } else if idx == 0 {
+                    "mdf"
+                } else {
+                    "ndf"
+                };
+                let dest = format!("{clean_dir}{sep}{safe_db}_{idx}.{ext}");
+                clauses.push(format!(
+                    "MOVE {} TO {}",
+                    quote_literal(&lf.logical_name)?,
+                    quote_literal(&dest)?
+                ));
+            }
+        }
+    }
+
+    let verb = match backup_kind {
+        BackupKind::Full | BackupKind::Diff => "RESTORE DATABASE",
+        BackupKind::Log => "RESTORE LOG",
+    };
+    Ok(format!(
+        "{verb} {q_db} FROM DISK = {q_disk} WITH {};",
+        clauses.join(", ")
+    ))
+}
+
+/// Builds `DBCC CHECKDB ([db]) WITH NO_INFOMSGS, ALL_ERRORMSGS, DATA_PURITY, TABLERESULTS;`.
+pub fn build_mssql_checkdb_sql(database_name: &str) -> Result<String, MsSqlError> {
+    let q_db = quote_ident(database_name)?;
+    Ok(format!(
+        "DBCC CHECKDB ({q_db}) WITH NO_INFOMSGS, ALL_ERRORMSGS, DATA_PURITY, TABLERESULTS;"
+    ))
+}
+
+/// Builds a safe idempotent drop statement for isolated verification databases (`*_DB2WORM_Check`).
+/// Guards `SET SINGLE_USER` behind `Status = 'ONLINE'` so databases stuck in `RESTORING` after an
+/// aborted mid-chain restore are still dropped cleanly without raising SQL Server Msg 927.
+pub fn build_mssql_drop_db_sql(database_name: &str) -> Result<String, MsSqlError> {
+    let q_db = quote_ident(database_name)?;
+    let q_lit = quote_literal(database_name)?;
+    Ok(format!(
+        "IF DB_ID({q_lit}) IS NOT NULL BEGIN \
+         IF DATABASEPROPERTYEX({q_lit}, 'Status') = 'ONLINE' \
+         ALTER DATABASE {q_db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+         DROP DATABASE {q_db}; END;"
+    ))
+}
+
+/// Disconnects active read-only sessions on a `STANDBY` / `ONLINE` target DB before a restore.
+pub fn build_mssql_kick_sessions_sql(database_name: &str) -> Result<String, MsSqlError> {
+    let q_db = quote_ident(database_name)?;
+    let q_lit = quote_literal(database_name)?;
+    Ok(format!(
+        "IF DB_ID({q_lit}) IS NOT NULL \
+         AND DATABASEPROPERTYEX({q_lit}, 'Status') = 'ONLINE' \
+         BEGIN ALTER DATABASE {q_db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; END;"
+    ))
+}
+
+/// Promotes a warm-standby (`RESTORING` or `STANDBY`) database to `ONLINE` (`WITH RECOVERY`).
+pub fn build_mssql_promote_sql(database_name: &str) -> Result<String, MsSqlError> {
+    let q_db = quote_ident(database_name)?;
+    Ok(format!("RESTORE DATABASE {q_db} WITH RECOVERY;"))
 }

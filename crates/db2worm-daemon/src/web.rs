@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 use crate::JobCoordinator;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel};
 use crate::executor::{
-    execute_named_backup_job, execute_scheduled_action_with_options, save_observed_worm_level,
+    execute_named_backup_job, execute_scheduled_action_with_options, promote_standby_mirror_task,
+    save_observed_worm_level,
 };
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -52,8 +53,9 @@ use crate::secrets::{
 };
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 use crate::standby::{
-    HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan, build_standby_restore_plan,
-    collect_host_health_snapshot, configured_scripts_dir, validate_script_path_in_root,
+    HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan, StandbyStateStore,
+    build_standby_restore_plan, collect_host_health_snapshot, configured_scripts_dir,
+    validate_script_path_in_root,
 };
 use crate::updater::{apply_verified_update, check_for_updates, detect_platform_install_mode};
 
@@ -971,6 +973,13 @@ struct RestoreTaskView {
     restore_mode: String,
     run_after_backup: bool,
     poll_interval_minutes: u32,
+    checkdb_hour_label: String,
+    last_sync_label: String,
+    covered_until_label: String,
+    last_checkdb_badge_class: String,
+    last_checkdb_label: String,
+    last_error: String,
+    can_promote: bool,
 }
 
 struct UiChrome {
@@ -1330,6 +1339,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/restore", get(restore_handler))
         .route("/restore/tasks/save", post(save_restore_task_handler))
         .route("/restore/tasks/delete", post(delete_restore_task_handler))
+        .route("/restore/tasks/run", post(run_restore_task_handler))
+        .route("/restore/tasks/verify", post(verify_restore_task_handler))
+        .route("/restore/tasks/promote", post(promote_restore_task_handler))
         .route(
             "/api/restore/tasks/preview",
             post(preview_restore_task_handler),
@@ -2014,7 +2026,7 @@ fn render_restore_page(
         latest_utc,
         is_postgres,
         has_backups,
-        restore_tasks: build_restore_task_views(cfg),
+        restore_tasks: build_restore_task_views(cfg, locale),
         connections: build_connection_views(cfg),
         jobs: cfg
             .jobs
@@ -5695,22 +5707,84 @@ fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
     }
 }
 
-fn build_restore_task_views(cfg: &DaemonConfig) -> Vec<RestoreTaskView> {
+fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTaskView> {
+    let sb_state = StandbyStateStore::load(&cfg.data_dir);
     cfg.restore_tasks
         .iter()
         .map(|t| {
-            let conn_name = cfg
+            let conn = cfg
                 .connections
                 .iter()
-                .find(|c| c.id.eq_ignore_ascii_case(&t.target_connection_id))
+                .find(|c| c.id.eq_ignore_ascii_case(&t.target_connection_id));
+            let conn_name = conn
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| t.target_connection_id.clone());
+            let is_mssql = conn.is_some_and(|c| c.engine == DatabaseEngine::MsSql);
             let mode = match t.restore_mode {
                 RestoreMirrorMode::Recovery => "recovery",
                 RestoreMirrorMode::NoRecovery => "no_recovery",
                 RestoreMirrorMode::Standby => "standby",
             }
             .to_string();
+            let can_promote = is_mssql
+                && matches!(
+                    t.restore_mode,
+                    RestoreMirrorMode::NoRecovery | RestoreMirrorMode::Standby
+                );
+            let checkdb_hour_label = if !t.verify_checkdb {
+                match locale {
+                    Locale::De => "Aus".to_string(),
+                    Locale::En => "Off".to_string(),
+                }
+            } else if let Some(h) = t.checkdb_hour_utc {
+                format!("{h:02}:00 UTC")
+            } else {
+                match locale {
+                    Locale::De => "Nach jedem FULL".to_string(),
+                    Locale::En => "After every FULL".to_string(),
+                }
+            };
+            let entries = sb_state.entries_for_task(&t.id);
+            let last_sync_label =
+                fmt_opt_time(entries.iter().filter_map(|e| e.last_sync_utc).max());
+            let covered_until_label =
+                fmt_opt_time(entries.iter().filter_map(|e| e.covered_until_utc).min());
+            let any_checkdb_failed = entries.iter().any(|e| e.last_checkdb_passed == Some(false));
+            let any_checkdb_passed = entries.iter().any(|e| e.last_checkdb_passed == Some(true));
+            let last_checkdb_time = entries.iter().filter_map(|e| e.last_checkdb_utc).max();
+            let (last_checkdb_badge_class, last_checkdb_label) = if any_checkdb_failed {
+                (
+                    "badge-err".to_string(),
+                    match locale {
+                        Locale::De => {
+                            format!("CHECKDB FEHLER ({})", fmt_opt_time(last_checkdb_time))
+                        }
+                        Locale::En => {
+                            format!("CHECKDB FAILED ({})", fmt_opt_time(last_checkdb_time))
+                        }
+                    },
+                )
+            } else if any_checkdb_passed {
+                (
+                    "badge-ok".to_string(),
+                    format!("CHECKDB OK ({})", fmt_opt_time(last_checkdb_time)),
+                )
+            } else {
+                (
+                    "badge-info".to_string(),
+                    match locale {
+                        Locale::De => "Noch nicht geprüft".to_string(),
+                        Locale::En => "Not verified yet".to_string(),
+                    },
+                )
+            };
+            let last_error = entries
+                .iter()
+                .filter_map(|e| e.last_error.as_deref())
+                .next()
+                .unwrap_or_default()
+                .to_string();
+
             RestoreTaskView {
                 id: t.id.clone(),
                 name: t.name.clone(),
@@ -5723,6 +5797,13 @@ fn build_restore_task_views(cfg: &DaemonConfig) -> Vec<RestoreTaskView> {
                 restore_mode: mode,
                 run_after_backup: t.run_after_backup,
                 poll_interval_minutes: t.poll_interval_minutes,
+                checkdb_hour_label,
+                last_sync_label,
+                covered_until_label,
+                last_checkdb_badge_class,
+                last_checkdb_label,
+                last_error,
+                can_promote,
             }
         })
         .collect()
@@ -6605,6 +6686,26 @@ async fn save_restore_task_handler(
         )
         .into_response();
     }
+    let checkdb_hour_utc = match get_s("checkdb_hour_utc") {
+        None => None,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(h) => Some(h),
+            Err(_) => {
+                return render_restore_page(
+                    &state,
+                    &current,
+                    &UiParams::default(),
+                    ui_locale,
+                    ui_theme,
+                    format!(
+                        "Rejected restore task: checkdb_hour_utc must be an integer 0..23 or blank (op={op_id})."
+                    ),
+                    true,
+                )
+                .into_response();
+            }
+        },
+    };
     let task = RestoreMirrorTaskConfig {
         id: id.clone(),
         name: name.clone(),
@@ -6626,6 +6727,8 @@ async fn save_restore_task_handler(
         poll_interval_minutes: get_s("poll_interval_minutes")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0),
+        verify_checkdb: get_b("verify_checkdb"),
+        checkdb_hour_utc,
     };
     let mut candidate = current.clone();
     candidate
@@ -6707,6 +6810,162 @@ async fn delete_restore_task_handler(
         )
         .into_response(),
     }
+}
+
+async fn run_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    dispatch_restore_task_action(state, headers, body, false).await
+}
+
+async fn verify_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    dispatch_restore_task_action(state, headers, body, true).await
+}
+
+async fn dispatch_restore_task_action(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: String,
+    force_verify: bool,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let cfg = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let Some(task) = cfg
+        .restore_tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
+        .cloned()
+    else {
+        return render_restore_page(
+            &state,
+            &cfg,
+            &UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Standby restore task '{id}' not found."),
+            true,
+        )
+        .into_response();
+    };
+    let op_id =
+        state
+            .coordinator
+            .spawn_standby_task(Arc::clone(&state), task.id.clone(), force_verify);
+    let msg = match (ui_locale, force_verify) {
+        (Locale::De, false) => format!(
+            "Warm-Standby-Sync für '{}' im Hintergrund gestartet (op={op_id}). Status unter /jobs/{op_id} oder Verlauf.",
+            task.name
+        ),
+        (Locale::En, false) => format!(
+            "Warm-Standby sync for '{}' started in background (op={op_id}). Track progress under /jobs/{op_id} or History.",
+            task.name
+        ),
+        (Locale::De, true) => format!(
+            "Isolierter Restore- & DBCC-CHECKDB-Lauf für '{}' im Hintergrund gestartet (op={op_id}). Prüfe das Ergebnis im Verlauf oder auf dem Dashboard.",
+            task.name
+        ),
+        (Locale::En, true) => format!(
+            "Isolated Restore + DBCC CHECKDB run for '{}' started in background (op={op_id}). Check results in History or Dashboard.",
+            task.name
+        ),
+    };
+    render_restore_page(
+        &state,
+        &cfg,
+        &UiParams::default(),
+        ui_locale,
+        ui_theme,
+        msg,
+        false,
+    )
+    .into_response()
+}
+
+async fn promote_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let confirm = extract_urlencoded_field(&body, "confirm_promote")
+        .as_deref()
+        .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    let target_db = extract_urlencoded_field(&body, "target_db")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cfg = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+
+    if !confirm {
+        let msg = match ui_locale {
+            Locale::De => format!(
+                "Notfall-Failover abgebrochen: Bitte bestätige die Sicherheits-Checkbox, bevor die Warm-Standby-Datenbank ONLINE geschaltet wird (op={op_id})."
+            ),
+            Locale::En => format!(
+                "Emergency Failover cancelled: check the confirmation box before promoting the warm-standby database ONLINE (op={op_id})."
+            ),
+        };
+        return render_restore_page(
+            &state,
+            &cfg,
+            &UiParams::default(),
+            ui_locale,
+            ui_theme,
+            msg,
+            true,
+        )
+        .into_response();
+    }
+
+    let summary =
+        promote_standby_mirror_task(&cfg, &state.catalog, &id, target_db.as_deref(), op_id).await;
+    let is_err = !summary.failed_dbs.is_empty();
+    let msg = if is_err {
+        let errs = summary
+            .failed_dbs
+            .iter()
+            .map(|(db, e)| format!("[{db}] {e}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("Failover promote failed (op={op_id}): {errs}")
+    } else {
+        match ui_locale {
+            Locale::De => format!(
+                "Notfall-Failover abgeschlossen — folgende Datenbank(en) sind jetzt ONLINE (WITH RECOVERY): {} (op={op_id}).",
+                summary.promoted_dbs.join(", ")
+            ),
+            Locale::En => format!(
+                "Emergency Failover completed — database(s) promoted ONLINE (WITH RECOVERY): {} (op={op_id}).",
+                summary.promoted_dbs.join(", ")
+            ),
+        }
+    };
+    render_restore_page(
+        &state,
+        &cfg,
+        &UiParams::default(),
+        ui_locale,
+        ui_theme,
+        msg,
+        is_err,
+    )
+    .into_response()
 }
 
 async fn preview_restore_task_handler(

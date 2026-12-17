@@ -2,19 +2,25 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use db2worm_core::{
-    BackupKind, DatabaseEngine, PgGlobalsStatus, SecretString, sanitize_identifier,
+    BackupKind, DatabaseEngine, MsSqlLogicalFile, PgGlobalsStatus, SecretString,
+    sanitize_identifier,
 };
 use db2worm_db_mssql::{
-    MsSqlBackupOptions, MsSqlClient, MsSqlConfig, SqlCompressionArg, evaluate_database_readiness,
+    CheckDbReport, MsSqlBackupOptions, MsSqlClient, MsSqlConfig, MsSqlStepRecovery,
+    SqlCompressionArg, TargetDbState, build_mssql_restore_step_sql, evaluate_database_readiness,
 };
 use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, dump_database_and_verify, dump_globals_with_fallback,
+    restore_database_and_verify,
 };
 use tracing::{info, warn};
 
 use crate::config::DatabaseTargetConfig;
-use crate::jobs::{BrokenChainBehavior, SqlServerCompressionMode};
-use crate::pipeline::{BackupProducer, PipelineError, ProducedBackup};
+use crate::jobs::{
+    BrokenChainBehavior, DbmsConnectionConfig, JobOptionsConfig, SqlServerCompressionMode,
+};
+use crate::pipeline::{BackupProducer, LiveRestoreVerifier, PipelineError, ProducedBackup};
+use crate::standby::StandbyTargetExecutor;
 
 /// Runtime per-job execution overrides passed to database backup producers (#89).
 #[derive(Debug, Clone)]
@@ -539,5 +545,318 @@ pub fn build_producer_with_options(
             target.clone(),
             options,
         )),
+    }
+}
+
+/// Live MS SQL / PostgreSQL executor powering automated Warm-Standby mirroring,
+/// isolated `DBCC CHECKDB` verification, and Emergency Failover (`WITH RECOVERY`).
+pub struct LiveStandbyExecutor {
+    conn: DbmsConnectionConfig,
+    data_dir: PathBuf,
+}
+
+impl LiveStandbyExecutor {
+    #[must_use]
+    pub fn new(conn: DbmsConnectionConfig, data_dir: PathBuf) -> Self {
+        Self { conn, data_dir }
+    }
+
+    fn build_mssql_config(&self) -> Result<MsSqlConfig, String> {
+        let dummy = self
+            .conn
+            .to_database_target("master", &JobOptionsConfig::default());
+        let opts = ProducerExecutionOptions {
+            encrypt_connection: self.conn.encrypt_connection,
+            secrets_data_dir: Some(self.data_dir.clone()),
+            ..ProducerExecutionOptions::from_legacy_target(&dummy)
+        };
+        MsSqlBackupProducer::with_options(dummy, opts)
+            .build_client_config()
+            .map_err(|e| e.to_string())
+    }
+
+    fn build_pg_config(&self) -> Result<PgConfig, String> {
+        let dummy = self
+            .conn
+            .to_database_target("postgres", &JobOptionsConfig::default());
+        let opts = ProducerExecutionOptions {
+            encrypt_connection: self.conn.encrypt_connection,
+            secrets_data_dir: Some(self.data_dir.clone()),
+            ..ProducerExecutionOptions::from_legacy_target(&dummy)
+        };
+        PostgresBackupProducer::with_options(dummy, opts)
+            .build_pg_config()
+            .map_err(|e| e.to_string())
+    }
+
+    async fn connect_mssql(&self) -> Result<MsSqlClient, String> {
+        let cfg = self.build_mssql_config()?;
+        MsSqlClient::connect(&cfg)
+            .await
+            .map_err(|e| format!("MS SQL standby connect to '{}' failed: {e}", self.conn.name))
+    }
+}
+
+#[async_trait]
+impl StandbyTargetExecutor for LiveStandbyExecutor {
+    async fn query_mssql_db_state(&self, db_name: &str) -> Result<TargetDbState, String> {
+        let mut client = self.connect_mssql().await?;
+        client
+            .query_database_state(db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
+        let mut client = self.connect_mssql().await?;
+        client
+            .query_default_data_paths()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn read_mssql_filelist(
+        &self,
+        server_backup_path: &str,
+    ) -> Result<Vec<MsSqlLogicalFile>, String> {
+        let mut client = self.connect_mssql().await?;
+        client
+            .read_backup_filelist(server_backup_path)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
+        let mut client = self.connect_mssql().await?;
+        client
+            .disconnect_database_sessions(db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
+        let mut client = self.connect_mssql().await?;
+        client
+            .execute_sql_batch(sql)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
+        let mut client = self.connect_mssql().await?;
+        client.run_checkdb(db_name).await.map_err(|e| e.to_string())
+    }
+
+    async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String> {
+        let mut client = self.connect_mssql().await?;
+        client
+            .drop_database_if_exists(db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn promote_mssql_database(&self, db_name: &str) -> Result<(), String> {
+        let mut client = self.connect_mssql().await?;
+        client
+            .promote_standby_database(db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn translate_mssql_backup_path(&self, daemon_local_path: &Path, work_dir: &Path) -> String {
+        let abs_local = if daemon_local_path.is_absolute() {
+            daemon_local_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|c| c.join(daemon_local_path))
+                .unwrap_or_else(|_| daemon_local_path.to_path_buf())
+        };
+        let Some(ref server_root) = self.conn.sql_server_staging_dir else {
+            return abs_local.to_string_lossy().into_owned();
+        };
+        let abs_work = if work_dir.is_absolute() {
+            work_dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|c| c.join(work_dir))
+                .unwrap_or_else(|_| work_dir.to_path_buf())
+        };
+        let op_leaf = abs_work
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("standby");
+        let rel = abs_local
+            .strip_prefix(&abs_work)
+            .unwrap_or(&abs_local)
+            .to_string_lossy();
+        let root_str = server_root.to_string_lossy();
+        if root_str.starts_with('/') {
+            let clean_rel = rel.replace('\\', "/");
+            format!(
+                "{}/{op_leaf}/{}",
+                root_str.trim_end_matches('/'),
+                clean_rel.trim_start_matches('/')
+            )
+        } else {
+            let clean_rel = rel.replace('/', "\\");
+            format!(
+                "{}\\{op_leaf}\\{}",
+                root_str.trim_end_matches(['\\', '/']),
+                clean_rel.trim_start_matches(['\\', '/'])
+            )
+        }
+    }
+
+    async fn restore_and_verify_postgres(
+        &self,
+        target_db: &str,
+        dump_path: &Path,
+        overwrite_existing: bool,
+        drop_after: bool,
+    ) -> Result<String, String> {
+        let pg_cfg = self.build_pg_config()?;
+        restore_database_and_verify(
+            &pg_cfg,
+            target_db,
+            dump_path,
+            overwrite_existing,
+            drop_after,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Live `LiveRestoreVerifier` executing real isolated `RESTORE` + `DBCC CHECKDB` (MS SQL)
+/// or `pg_restore` (PostgreSQL) with guaranteed cleanup for automated restore tests.
+pub struct LiveDbRestoreVerifier {
+    executor: LiveStandbyExecutor,
+    relocate_data_dir: Option<PathBuf>,
+}
+
+impl LiveDbRestoreVerifier {
+    #[must_use]
+    pub fn new(
+        conn: DbmsConnectionConfig,
+        data_dir: PathBuf,
+        relocate_data_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            executor: LiveStandbyExecutor::new(conn, data_dir),
+            relocate_data_dir,
+        }
+    }
+}
+
+#[async_trait]
+impl LiveRestoreVerifier for LiveDbRestoreVerifier {
+    async fn verify_mssql_restore(
+        &self,
+        target_db: &str,
+        steps: &[(BackupKind, String)],
+        _script_sql: &str,
+    ) -> Result<String, PipelineError> {
+        if steps.is_empty() {
+            return Err(PipelineError::Producer(
+                "No backup files provided for live MS SQL restore verification".to_string(),
+            ));
+        }
+        let work_root = Path::new(&steps[0].1)
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        let (data_dir, log_dir) = if let Some(ref reloc) = self.relocate_data_dir {
+            let s = reloc.to_string_lossy().trim().to_string();
+            (s.clone(), s)
+        } else {
+            self.executor
+                .query_mssql_default_dirs()
+                .await
+                .unwrap_or_else(|_| (r"C:\SQLRestore".to_string(), r"C:\SQLRestore".to_string()))
+        };
+        let first_server = self
+            .executor
+            .translate_mssql_backup_path(Path::new(&steps[0].1), work_root);
+        let logical_files = self
+            .executor
+            .read_mssql_filelist(&first_server)
+            .await
+            .map_err(PipelineError::Producer)?;
+
+        if self
+            .executor
+            .query_mssql_db_state(target_db)
+            .await
+            .unwrap_or(TargetDbState::NotFound)
+            != TargetDbState::NotFound
+        {
+            let _ = self.executor.drop_mssql_database(target_db).await;
+        }
+
+        let inner = async {
+            for (idx, (kind, local_path)) in steps.iter().enumerate() {
+                let is_first = idx == 0;
+                let is_last = idx + 1 == steps.len();
+                let recovery = if is_last {
+                    MsSqlStepRecovery::Recovery
+                } else {
+                    MsSqlStepRecovery::NoRecovery
+                };
+                let server_path = self
+                    .executor
+                    .translate_mssql_backup_path(Path::new(local_path), work_root);
+                let sql = build_mssql_restore_step_sql(
+                    target_db,
+                    *kind,
+                    &server_path,
+                    &recovery,
+                    is_first,
+                    if is_first {
+                        logical_files.as_slice()
+                    } else {
+                        &[]
+                    },
+                    Some(&data_dir),
+                    Some(&log_dir),
+                )
+                .map_err(|e| PipelineError::Producer(e.to_string()))?;
+                self.executor
+                    .execute_mssql_sql(&sql)
+                    .await
+                    .map_err(PipelineError::Producer)?;
+            }
+            self.executor
+                .run_mssql_checkdb(target_db)
+                .await
+                .map_err(PipelineError::Producer)
+        }
+        .await;
+
+        // Always drop temporary restore-test DB even if restore or CHECKDB failed.
+        if let Err(err) = self.executor.drop_mssql_database(target_db).await {
+            warn!(target_db, error = %err, "Failed dropping temporary restore-test database");
+        }
+
+        let report = inner?;
+        if !report.passed {
+            return Err(PipelineError::Producer(format!(
+                "DBCC CHECKDB corruption detected on '{target_db}' ({} issue(s)): {}",
+                report.issues.len(),
+                report.summary
+            )));
+        }
+        Ok(report.summary)
+    }
+
+    async fn verify_postgres_restore(
+        &self,
+        target_db: &str,
+        dump_path: &str,
+        _globals_path: Option<&str>,
+    ) -> Result<String, PipelineError> {
+        self.executor
+            .restore_and_verify_postgres(target_db, Path::new(dump_path), true, true)
+            .await
+            .map_err(PipelineError::Producer)
     }
 }

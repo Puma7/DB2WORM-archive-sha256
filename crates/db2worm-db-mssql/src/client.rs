@@ -12,9 +12,11 @@ use crate::chain::BackupHeaderInfo;
 use crate::config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 use crate::error::MsSqlError;
 use crate::sql::{
-    DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions, SqlCompressionArg, SqlServiceInfo,
-    build_sql_like_prefix_pattern, decode_backup_type_code, naive_server_local_to_utc, quote_ident,
-    quote_literal,
+    CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
+    SqlCompressionArg, SqlServiceInfo, TargetDbState, build_mssql_checkdb_sql,
+    build_mssql_drop_db_sql, build_mssql_kick_sessions_sql, build_mssql_promote_sql,
+    build_sql_like_prefix_pattern, decode_backup_type_code, evaluate_checkdb_rows,
+    naive_server_local_to_utc, quote_ident, quote_literal,
 };
 
 pub struct MsSqlClient {
@@ -471,6 +473,150 @@ impl MsSqlClient {
             timeout_secs,
         })??;
         Ok(())
+    }
+
+    /// Queries the live state (`NotFound`, `Online`, `Restoring`, `Standby`) of `database_name`.
+    pub async fn query_database_state(
+        &mut self,
+        database_name: &str,
+    ) -> Result<TargetDbState, MsSqlError> {
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let row = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .query(
+                    "SELECT state_desc, is_in_standby FROM sys.databases WHERE name = @P1;",
+                    &[&database_name],
+                )
+                .await?
+                .into_row()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: format!("query_database_state({database_name})"),
+            timeout_secs,
+        })??;
+        let Some(r) = row else {
+            return Ok(TargetDbState::NotFound);
+        };
+        let state_desc = r.try_get::<&str, _>("state_desc")?.unwrap_or("UNKNOWN");
+        let is_standby = r.try_get::<bool, _>("is_in_standby")?.unwrap_or(false);
+        Ok(TargetDbState::from_sys_databases(state_desc, is_standby))
+    }
+
+    /// Reads the SQL Server instance's default data and log directories for automatic `WITH MOVE`
+    /// relocation (SQL Server 2019 / 2022 / 2025 on Windows and Linux).
+    pub async fn query_default_data_paths(&mut self) -> Result<(String, String), MsSqlError> {
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let row = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(
+                    "SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(4000)) AS data_dir, \
+                     CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(4000)) AS log_dir;",
+                )
+                .await?
+                .into_row()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "query_default_data_paths".to_string(),
+            timeout_secs,
+        })??
+        .ok_or_else(|| MsSqlError::MissingBackupHeader("InstanceDefaultDataPath".to_string()))?;
+        let data_dir = row
+            .try_get::<&str, _>("data_dir")?
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let log_dir = row
+            .try_get::<&str, _>("log_dir")?
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let effective_log = if log_dir.is_empty() {
+            data_dir.clone()
+        } else {
+            log_dir
+        };
+        Ok((data_dir, effective_log))
+    }
+
+    /// Disconnects active read-only sessions on `database_name` (needed before restoring onto an
+    /// `ONLINE` or `STANDBY` database).
+    pub async fn disconnect_database_sessions(
+        &mut self,
+        database_name: &str,
+    ) -> Result<(), MsSqlError> {
+        let sql = build_mssql_kick_sessions_sql(database_name)?;
+        self.execute_sql_batch(&sql).await
+    }
+
+    /// Executes `DBCC CHECKDB ([database_name]) WITH NO_INFOMSGS, ALL_ERRORMSGS, DATA_PURITY, TABLERESULTS`
+    /// and returns a structured corruption report.
+    pub async fn run_checkdb(&mut self, database_name: &str) -> Result<CheckDbReport, MsSqlError> {
+        let sql = build_mssql_checkdb_sql(database_name)?;
+        let timeout_secs = self.backup_timeout.as_secs();
+        info!(
+            db = database_name,
+            "Running live DBCC CHECKDB WITH DATA_PURITY"
+        );
+        let results = tokio::time::timeout(self.backup_timeout, async {
+            self.inner.simple_query(&sql).await?.into_results().await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: format!("DBCC CHECKDB({database_name})"),
+            timeout_secs,
+        })??;
+
+        let mut issues = Vec::new();
+        for set in results {
+            for row in set {
+                let error = row.try_get::<i32, _>("Error").ok().flatten().unwrap_or(0);
+                let level = row.try_get::<i32, _>("Level").ok().flatten().unwrap_or(0);
+                let state = row.try_get::<i32, _>("State").ok().flatten().unwrap_or(0);
+                let message = row
+                    .try_get::<&str, _>("MessageText")
+                    .ok()
+                    .flatten()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let repair_level = row
+                    .try_get::<&str, _>("RepairLevel")
+                    .ok()
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if error != 0 || level >= 11 || !message.is_empty() {
+                    issues.push(CheckDbIssue {
+                        error,
+                        level,
+                        state,
+                        message,
+                        repair_level,
+                    });
+                }
+            }
+        }
+        Ok(evaluate_checkdb_rows(database_name, issues))
+    }
+
+    /// Drops a temporary verification database cleanly if it exists.
+    pub async fn drop_database_if_exists(&mut self, database_name: &str) -> Result<(), MsSqlError> {
+        let sql = build_mssql_drop_db_sql(database_name)?;
+        self.execute_sql_batch(&sql).await
+    }
+
+    /// Promotes a warm-standby database (`RESTORING` or `STANDBY`) online via `WITH RECOVERY`.
+    pub async fn promote_standby_database(
+        &mut self,
+        database_name: &str,
+    ) -> Result<(), MsSqlError> {
+        let sql = build_mssql_promote_sql(database_name)?;
+        self.execute_sql_batch(&sql).await
     }
 
     /// Reads `RESTORE HEADERONLY` strictly by column name (version-independent across SQL 2019/2022/2025)
