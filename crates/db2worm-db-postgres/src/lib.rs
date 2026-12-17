@@ -8,10 +8,12 @@ pub use chain::{
     resolve_pg_pitr_chain,
 };
 pub use client::{
-    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PgConfig, build_pg_basebackup_args,
-    build_pg_dump_args, build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
-    build_pg_restore_verify_args, check_pg_tool_version, dump_database_and_verify, dump_globals,
-    dump_globals_with_fallback, run_basebackup_and_verify, validate_pg_database_name,
+    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PgConfig, PgDatabaseInfo,
+    build_pg_basebackup_args, build_pg_dump_args, build_pg_dumpall_globals_args,
+    build_pg_dumpall_globals_no_passwords_args, build_pg_restore_verify_args,
+    build_psql_discover_args, check_pg_tool_version, discover_postgres_databases,
+    dump_database_and_verify, dump_globals, dump_globals_with_fallback, parse_psql_discover_output,
+    run_basebackup_and_verify, validate_pg_database_name,
 };
 pub use error::PgError;
 
@@ -296,5 +298,15 @@ mod tests {
             bad_user.validate(),
             Err(PgError::InvalidConfig(_))
         ));
+
+        let psql_args = build_psql_discover_args(&cfg);
+        assert!(psql_args.contains(&"--tuples-only".to_string()));
+        assert!(!psql_args.iter().any(|a| a.contains("super-secret-pg")));
+        let parsed = parse_psql_discover_output("\npostgres|8540219\nshop_prod|104857600\n|0\n");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "postgres");
+        assert_eq!(parsed[0].size_bytes, 8_540_219);
+        assert_eq!(parsed[1].name, "shop_prod");
+        assert_eq!(parsed[1].size_bytes, 104_857_600);
     }
 }
