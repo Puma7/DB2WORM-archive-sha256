@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use chrono::Utc;
 use clap::Parser;
-use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
-use db2worm_notify::{NotificationMessage, Notifier, NotifyConfig};
-use db2worm_watch::{WatchConfig, run_nas_audit};
-use tracing::error;
+use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, SecretString, translate};
+use db2worm_notify::{NotificationMessage, Notifier, NotifyConfig, SmtpConfig};
+use db2worm_watch::{WatchAuditReport, WatchConfig, run_nas_audit};
+use tracing::{error, info};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,46 +36,75 @@ struct Cli {
     webhook_url: Option<String>,
     #[arg(long, env = "DB2WORM_PING_URL")]
     ping_url: Option<String>,
+    #[arg(long, env = "DB2WORM_SMTP_HOST")]
+    smtp_host: Option<String>,
+    #[arg(long, env = "DB2WORM_SMTP_PORT", default_value_t = 587)]
+    smtp_port: u16,
+    #[arg(long, env = "DB2WORM_SMTP_USER")]
+    smtp_user: Option<String>,
+    #[arg(
+        long,
+        env = "DB2WORM_SMTP_PASSWORD_ENV",
+        default_value = "DB2WORM_SMTP_PASSWORD"
+    )]
+    smtp_password_env: String,
+    #[arg(long, env = "DB2WORM_SMTP_FROM")]
+    smtp_from: Option<String>,
+    #[arg(long, env = "DB2WORM_SMTP_TO", value_delimiter = ',')]
+    smtp_to: Vec<String>,
+    /// Run continuously every N seconds (e.g., 300 in Synology Container Manager). 0 = single run.
+    #[arg(long, env = "DB2WORM_WATCH_INTERVAL_SECS", default_value_t = 0)]
+    interval_secs: u64,
     #[arg(long, default_value = "en")]
     lang: String,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+fn build_smtp_config(cli: &Cli) -> Option<SmtpConfig> {
+    let host = cli.smtp_host.as_deref()?.trim();
+    let from = cli.smtp_from.as_deref()?.trim();
+    if host.is_empty() || from.is_empty() || cli.smtp_to.is_empty() {
+        return None;
+    }
+    let password = std::env::var(&cli.smtp_password_env)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(SecretString::new);
+    Some(SmtpConfig {
+        host: host.to_string(),
+        port: cli.smtp_port,
+        username: cli.smtp_user.clone().unwrap_or_default(),
+        password,
+        from: from.to_string(),
+        to: cli.smtp_to.clone(),
+    })
+}
 
-    let cli = Cli::parse();
-    let locale = Locale::parse_or_default(&cli.lang);
-    let cfg = WatchConfig {
-        backup_root: cli.backup_root,
-        state_dir: cli.state_dir,
-        required_databases: cli.required_dbs,
-        max_full_age_hours: cli.max_full_age_hours,
-        max_log_age_minutes: cli.max_log_age_minutes,
-        check_logs: cli.check_logs,
-        quota_bytes: cli.quota_gb.saturating_mul(db2worm_core::GIB),
-        max_usage_percent: cli.max_usage_percent,
-        ..Default::default()
+fn write_status_snapshot(state_dir: &std::path::Path, report: &WatchAuditReport) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string_pretty(report) else {
+        return;
     };
+    let tmp = state_dir.join("watcher_status.json.tmp");
+    let final_path = state_dir.join("watcher_status.json");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &final_path);
+    }
+}
 
-    let notify_cfg = NotifyConfig {
-        smtp: None,
-        webhook_urls: cli.webhook_url.into_iter().collect(),
-        dead_man_switch_url: cli.ping_url,
-        reminder_hours: cfg.reminder_hours,
-    };
-
-    match run_nas_audit(&cfg, Utc::now()) {
+async fn execute_audit_cycle(
+    cfg: &WatchConfig,
+    notify_cfg: &NotifyConfig,
+    locale: Locale,
+) -> ExitCode {
+    match run_nas_audit(cfg, Utc::now()) {
         Ok(report) => {
+            write_status_snapshot(&cfg.state_dir, &report);
             if let Ok(json) = serde_json::to_string_pretty(&report) {
                 println!("{json}");
             }
-            if let Ok(notifier) = Notifier::new(notify_cfg) {
+            if let Ok(notifier) = Notifier::new(notify_cfg.clone()) {
                 if report.healthy {
                     let _ = notifier.ping_dead_man_switch(report.operation_id).await;
                     if report.alert_decision == "send_recovery" {
@@ -121,6 +151,56 @@ async fn main() -> ExitCode {
             error!("{actionable}");
             eprintln!("{actionable}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let locale = Locale::parse_or_default(&cli.lang);
+    let interval_secs = cli.interval_secs;
+    let smtp = build_smtp_config(&cli);
+
+    let cfg = WatchConfig {
+        backup_root: cli.backup_root,
+        state_dir: cli.state_dir,
+        required_databases: cli.required_dbs,
+        max_full_age_hours: cli.max_full_age_hours,
+        max_log_age_minutes: cli.max_log_age_minutes,
+        check_logs: cli.check_logs,
+        quota_bytes: cli.quota_gb.saturating_mul(db2worm_core::GIB),
+        max_usage_percent: cli.max_usage_percent,
+        ..Default::default()
+    };
+
+    let notify_cfg = NotifyConfig {
+        smtp,
+        webhook_urls: cli.webhook_url.into_iter().collect(),
+        dead_man_switch_url: cli.ping_url,
+        reminder_hours: cfg.reminder_hours,
+    };
+
+    if interval_secs == 0 {
+        return execute_audit_cycle(&cfg, &notify_cfg, locale).await;
+    }
+
+    info!(interval_secs, "Starting DB2WORM independent watcher loop");
+    loop {
+        let _ = execute_audit_cycle(&cfg, &notify_cfg, locale).await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("Shutdown signal received, stopping db2worm-watch");
+                return ExitCode::SUCCESS;
+            }
+            () = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
         }
     }
 }
@@ -353,5 +433,34 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("Backup server free space"))
         );
+
+        // Status snapshot persistence & SMTP CLI builder
+        write_status_snapshot(&strict_cfg.state_dir, &r5);
+        let snap =
+            std::fs::read_to_string(strict_cfg.state_dir.join("watcher_status.json")).unwrap();
+        assert!(snap.contains("Backup server free space"));
+
+        let cli_no_smtp = Cli::try_parse_from(["db2worm-watch"]).unwrap();
+        assert!(build_smtp_config(&cli_no_smtp).is_none());
+        let cli_smtp = Cli::try_parse_from([
+            "db2worm-watch",
+            "--smtp-host",
+            "mail.example.com",
+            "--smtp-port",
+            "587",
+            "--smtp-user",
+            "alerts@example.com",
+            "--smtp-from",
+            "alerts@example.com",
+            "--smtp-to",
+            "admin@example.com,ops@example.com",
+            "--interval-secs",
+            "300",
+        ])
+        .unwrap();
+        assert_eq!(cli_smtp.interval_secs, 300);
+        let smtp_cfg = build_smtp_config(&cli_smtp).unwrap();
+        assert_eq!(smtp_cfg.host, "mail.example.com");
+        assert_eq!(smtp_cfg.to.len(), 2);
     }
 }
