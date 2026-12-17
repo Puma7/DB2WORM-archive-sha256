@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use db2worm_core::SecretString;
 
 pub const DEFAULT_MSSQL_PORT: u16 = 1433;
@@ -24,8 +26,12 @@ pub struct MsSqlConfig {
     /// Optional SQL Server named instance (e.g. `WAWI` for `MSSQL$WAWI`).
     pub instance_name: Option<String>,
     pub auth: MsSqlAuth,
-    /// Trust self-signed SQL Server TLS certificates (common on local LAN / JTL-Wawi servers).
+    /// Trust self-signed SQL Server TLS certificates. Defaults to `false` (verify cert/CA, #48).
     pub trust_server_certificate: bool,
+    /// Optional path to a custom CA certificate (PEM/DER) for SQL Server TLS verification (#48).
+    pub ca_cert_path: Option<PathBuf>,
+    /// Optional expected server hostname in the SQL Server TLS certificate (#48).
+    pub hostname_in_certificate: Option<String>,
 }
 
 impl MsSqlConfig {
@@ -45,7 +51,9 @@ impl MsSqlConfig {
                 username: username.into(),
                 password,
             },
-            trust_server_certificate: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            hostname_in_certificate: None,
         }
     }
 
@@ -60,7 +68,21 @@ impl MsSqlConfig {
             port,
             instance_name,
             auth: MsSqlAuth::WindowsIntegrated,
-            trust_server_certificate: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            hostname_in_certificate: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_trust_server_certificate(mut self, trust: bool) -> Self {
+        self.trust_server_certificate = trust;
+        self
+    }
+
+    #[must_use]
+    pub fn with_ca_cert_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_cert_path = Some(path.into());
+        self
     }
 }

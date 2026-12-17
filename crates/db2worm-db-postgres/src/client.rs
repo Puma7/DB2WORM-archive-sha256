@@ -1,13 +1,22 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use db2worm_core::SecretString;
+use db2worm_core::{PgGlobalsStatus, SecretString};
 use tokio::process::Command;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error::PgError;
 
 pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
+
+const ALLOWED_SSL_MODES: &[&str] = &[
+    "disable",
+    "allow",
+    "prefer",
+    "require",
+    "verify-ca",
+    "verify-full",
+];
 
 #[derive(Debug, Clone)]
 pub struct PgConfig {
@@ -15,6 +24,7 @@ pub struct PgConfig {
     pub port: u16,
     pub username: String,
     pub password: Option<SecretString>,
+    /// Defaults to `"require"` (blocks silent TLS downgrade, #48).
     pub ssl_mode: String,
     pub pg_bin_dir: Option<PathBuf>,
 }
@@ -32,16 +42,42 @@ impl PgConfig {
             port,
             username: username.into(),
             password,
-            ssl_mode: "prefer".to_string(),
+            ssl_mode: "require".to_string(),
             pg_bin_dir: None,
         }
     }
 
     pub fn validate(&self) -> Result<(), PgError> {
-        if self.host.trim().is_empty() || self.username.trim().is_empty() {
-            return Err(PgError::InvalidConfig(
-                "host and username must not be empty".to_string(),
-            ));
+        if self.host.trim().is_empty()
+            || self.host.starts_with('-')
+            || self
+                .host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(PgError::InvalidConfig(format!(
+                "invalid PostgreSQL host '{}'",
+                self.host
+            )));
+        }
+        if self.username.trim().is_empty()
+            || self.username.starts_with('-')
+            || self
+                .username
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(PgError::InvalidConfig(format!(
+                "invalid PostgreSQL username '{}'",
+                self.username
+            )));
+        }
+        if !ALLOWED_SSL_MODES.contains(&self.ssl_mode.as_str()) {
+            return Err(PgError::InvalidConfig(format!(
+                "unsupported PGSSLMODE '{}' (allowed: {})",
+                self.ssl_mode,
+                ALLOWED_SSL_MODES.join(", ")
+            )));
         }
         Ok(())
     }
@@ -60,7 +96,25 @@ impl PgConfig {
     }
 }
 
-/// Builds `pg_dump` arguments using Custom format (`-Fc`) with `-Z 0` (uncompressed, letting 7-Zip handle single-pass compression + AES-256).
+/// Validates a PostgreSQL database name against libpq conninfo/URI hijacking (`=`, `://`),
+/// option injection (leading `-`), whitespace, and control characters (#48).
+pub fn validate_pg_database_name(database: &str) -> Result<(), PgError> {
+    if database.is_empty()
+        || database.starts_with('-')
+        || database.contains('=')
+        || database.contains("://")
+        || database
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(PgError::InvalidConfig(format!(
+            "unsafe PostgreSQL database name '{database}' (must not start with '-', contain '=', '://', whitespace, or control chars)"
+        )));
+    }
+    Ok(())
+}
+
+/// Builds `pg_dump` arguments using Custom format (`-Fc`) with `-Z 0` and `--` terminator (#48).
 #[must_use]
 pub fn build_pg_dump_args(cfg: &PgConfig, database: &str, output_file: &Path) -> Vec<String> {
     vec![
@@ -75,6 +129,7 @@ pub fn build_pg_dump_args(cfg: &PgConfig, database: &str, output_file: &Path) ->
         "--compress=0".to_string(),
         "--file".to_string(),
         output_file.to_string_lossy().into_owned(),
+        "--".to_string(),
         database.to_string(),
     ]
 }
@@ -96,16 +151,32 @@ pub fn build_pg_dumpall_globals_args(cfg: &PgConfig, output_file: &Path) -> Vec<
     ]
 }
 
-/// Builds `pg_restore --list` verification arguments to confirm a Custom-format dump is readable.
+/// Fallback `pg_dumpall --globals-only --no-role-passwords` arguments for restricted non-superuser roles (#72).
+#[must_use]
+pub fn build_pg_dumpall_globals_no_passwords_args(
+    cfg: &PgConfig,
+    output_file: &Path,
+) -> Vec<String> {
+    let mut args = build_pg_dumpall_globals_args(cfg, output_file);
+    args.push("--no-role-passwords".to_string());
+    args
+}
+
+/// Builds `pg_restore --file <null-device> -- <dump>` verification arguments so EVERY `TABLE DATA`
+/// block is decoded and verified instead of only reading the TOC header (#48, #54).
 #[must_use]
 pub fn build_pg_restore_verify_args(dump_file: &Path) -> Vec<String> {
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     vec![
-        "--list".to_string(),
+        "--file".to_string(),
+        null_dev.to_string(),
+        "--".to_string(),
         dump_file.to_string_lossy().into_owned(),
     ]
 }
 
-/// Builds `pg_basebackup` arguments with SHA-256 manifest enabled (`--manifest-checksums=SHA256`).
+/// Builds `pg_basebackup` arguments using `--format=tar` (avoiding same-host custom tablespace collisions, #54)
+/// with SHA-256 manifest enabled (`--manifest-checksums=SHA256`).
 #[must_use]
 pub fn build_pg_basebackup_args(cfg: &PgConfig, output_dir: &Path) -> Vec<String> {
     vec![
@@ -118,27 +189,29 @@ pub fn build_pg_basebackup_args(cfg: &PgConfig, output_dir: &Path) -> Vec<String
         "--no-password".to_string(),
         "--pgdata".to_string(),
         output_dir.to_string_lossy().into_owned(),
-        "--format=plain".to_string(),
+        "--format=tar".to_string(),
         "--wal-method=stream".to_string(),
         "--checkpoint=fast".to_string(),
         "--manifest-checksums=SHA256".to_string(),
     ]
 }
 
-/// Runs `pg_dump -Fc -Z 0` and immediately verifies the archive via `pg_restore --list`.
+/// Runs `pg_dump -Fc -Z 0` and immediately verifies all data blocks via `pg_restore --file <NUL|/dev/null>` (#54).
 pub async fn dump_database_and_verify(
     cfg: &PgConfig,
     database: &str,
     output_file: &Path,
 ) -> Result<(), PgError> {
     cfg.validate()?;
+    validate_pg_database_name(database)?;
     let dump_args = build_pg_dump_args(cfg, database, output_file);
-    run_pg_command(cfg, "pg_dump", &dump_args).await?;
+    run_pg_command(cfg, "pg_dump", &dump_args, true).await?;
 
     let verify_args = build_pg_restore_verify_args(output_file);
-    run_pg_command(cfg, "pg_restore", &verify_args).await?;
+    // Offline dump verification never needs `PGPASSWORD` (#54).
+    run_pg_command(cfg, "pg_restore", &verify_args, false).await?;
 
-    info!(database, output = %output_file.display(), "PostgreSQL dump created and verified");
+    info!(database, output = %output_file.display(), "PostgreSQL dump created and data-block verified");
     Ok(())
 }
 
@@ -146,37 +219,77 @@ pub async fn dump_database_and_verify(
 pub async fn dump_globals(cfg: &PgConfig, output_file: &Path) -> Result<(), PgError> {
     cfg.validate()?;
     let args = build_pg_dumpall_globals_args(cfg, output_file);
-    run_pg_command(cfg, "pg_dumpall", &args).await?;
+    run_pg_command(cfg, "pg_dumpall", &args, true).await?;
     info!(output = %output_file.display(), "PostgreSQL cluster globals exported");
     Ok(())
 }
 
-/// Runs `pg_basebackup` with SHA-256 manifest and immediately verifies via `pg_verifybackup`.
+/// Exports cluster globals, falling back to `--no-role-passwords` for restricted backup roles
+/// and returning an explicit `PgGlobalsStatus` for manifest & UI visibility (#72).
+pub async fn dump_globals_with_fallback(
+    cfg: &PgConfig,
+    output_file: &Path,
+) -> Result<PgGlobalsStatus, PgError> {
+    cfg.validate()?;
+    let full_args = build_pg_dumpall_globals_args(cfg, output_file);
+    match run_pg_command(cfg, "pg_dumpall", &full_args, true).await {
+        Ok(()) => {
+            info!(output = %output_file.display(), "PostgreSQL cluster globals exported (full)");
+            Ok(PgGlobalsStatus::Included)
+        }
+        Err(first_err) => {
+            warn!(error = %first_err, "Full pg_dumpall --globals-only failed; retrying with --no-role-passwords");
+            let fallback_args = build_pg_dumpall_globals_no_passwords_args(cfg, output_file);
+            match run_pg_command(cfg, "pg_dumpall", &fallback_args, true).await {
+                Ok(()) => {
+                    info!(output = %output_file.display(), "PostgreSQL cluster globals exported (--no-role-passwords)");
+                    Ok(PgGlobalsStatus::IncludedNoRolePasswords)
+                }
+                Err(second_err) => {
+                    let _ = tokio::fs::remove_file(output_file).await;
+                    Ok(PgGlobalsStatus::Missing {
+                        reason: format!("{first_err}; fallback failed: {second_err}"),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Runs `pg_basebackup` with SHA-256 manifest and immediately verifies via offline `pg_verifybackup`.
 pub async fn run_basebackup_and_verify(cfg: &PgConfig, output_dir: &Path) -> Result<(), PgError> {
     cfg.validate()?;
     let args = build_pg_basebackup_args(cfg, output_dir);
-    run_pg_command(cfg, "pg_basebackup", &args).await?;
+    run_pg_command(cfg, "pg_basebackup", &args, true).await?;
     run_pg_command(
         cfg,
         "pg_verifybackup",
-        &[output_dir.to_string_lossy().into_owned()],
+        &["--".to_string(), output_dir.to_string_lossy().into_owned()],
+        false,
     )
     .await?;
     info!(output = %output_dir.display(), "PostgreSQL base backup created and verified");
     Ok(())
 }
 
-async fn run_pg_command(cfg: &PgConfig, tool: &str, args: &[String]) -> Result<(), PgError> {
+async fn run_pg_command(
+    cfg: &PgConfig,
+    tool: &str,
+    args: &[String],
+    include_password: bool,
+) -> Result<(), PgError> {
     let bin = cfg.resolve_tool(tool);
     let mut cmd = Command::new(&bin);
     cmd.args(args)
         .env("PGSSLMODE", &cfg.ssl_mode)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    // Pass password ONLY via process environment (never on CLI arguments).
-    if let Some(secret) = &cfg.password
+    // Pass password ONLY via process environment for network commands (never on CLI arguments or offline verify, #54).
+    if include_password
+        && let Some(secret) = &cfg.password
         && !secret.is_empty()
     {
         cmd.env("PGPASSWORD", secret.expose());

@@ -140,6 +140,11 @@ pub async fn execute_scheduled_action(
     };
 
     let disk_guard = DiskGuardConfig::default();
+    let mut msdb_cleaned_instances: std::collections::HashSet<(
+        String,
+        Option<u16>,
+        Option<String>,
+    )> = std::collections::HashSet::new();
 
     for db in &enabled_dbs {
         match action {
@@ -216,23 +221,34 @@ pub async fn execute_scheduled_action(
                             archive = %outcome.remote_archive_path,
                             "Scheduled backup succeeded"
                         );
+                        // Instance-wide msdb cleanup is decoupled from NAS retention and requires explicit opt-in (#36).
                         if matches!(action, ScheduledAction::FullRegular)
                             && db.engine == DatabaseEngine::MsSql
+                            && let Some(msdb_days) = db.msdb_cleanup_retention_days
+                            && msdb_days > 0
                         {
-                            match cleanup_mssql_msdb_history(db, cfg.storage.retention_days).await {
-                                Ok(slices) if slices > 0 => info!(
-                                    operation_id = %op_id,
-                                    db = %db.name,
-                                    slices,
-                                    "Completed weekly-slice msdb history cleanup"
-                                ),
-                                Ok(_) => {}
-                                Err(err) => warn!(
-                                    operation_id = %op_id,
-                                    db = %db.name,
-                                    error = %err,
-                                    "Best-effort msdb history cleanup skipped"
-                                ),
+                            let instance_key = (
+                                db.host.to_ascii_lowercase(),
+                                db.port,
+                                db.instance_name.as_deref().map(str::to_ascii_lowercase),
+                            );
+                            if msdb_cleaned_instances.insert(instance_key) {
+                                match cleanup_mssql_msdb_history(db, msdb_days).await {
+                                    Ok(slices) if slices > 0 => info!(
+                                        operation_id = %op_id,
+                                        db = %db.name,
+                                        msdb_days,
+                                        slices,
+                                        "Completed explicit weekly-slice msdb history cleanup"
+                                    ),
+                                    Ok(_) => {}
+                                    Err(err) => warn!(
+                                        operation_id = %op_id,
+                                        db = %db.name,
+                                        error = %err,
+                                        "Best-effort msdb history cleanup skipped"
+                                    ),
+                                }
                             }
                         }
                         succeeded_dbs.push(db.name.clone());

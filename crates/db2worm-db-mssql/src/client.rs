@@ -1,7 +1,7 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
-use db2worm_core::BackupKind;
+use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
+use db2worm_core::{BackupKind, MsSqlLogicalFile};
 use serde::{Deserialize, Serialize};
-use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Row};
+use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Row, SqlBrowser};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tracing::info;
@@ -17,7 +17,7 @@ pub struct DatabaseInfo {
     pub recovery_model: String,
     pub state: String,
     pub data_size_bytes: u64,
-    /// True if DB is in `FULL` recovery model but still has no non-copy-only FULL base (`last_log_backup_lsn IS NULL`).
+    /// True if DB is in `FULL` or `BULK_LOGGED` recovery model without a regular FULL base (`last_log_backup_lsn IS NULL`).
     pub is_pseudo_simple: bool,
 }
 
@@ -57,6 +57,8 @@ impl MsSqlClient {
         tcfg.encryption(EncryptionLevel::Required);
         if cfg.trust_server_certificate {
             tcfg.trust_cert();
+        } else if let Some(ca_path) = &cfg.ca_cert_path {
+            tcfg.trust_cert_ca(ca_path.to_string_lossy().as_ref());
         }
         tcfg.application_name("DB2Worm");
 
@@ -112,16 +114,32 @@ impl MsSqlClient {
             .await?
             .ok_or_else(|| MsSqlError::MissingBackupHeader("server_banner".to_string()))?;
 
-        let ver = row.get::<&str, _>("ver").unwrap_or("unknown").to_string();
-        let login = row
-            .get::<&str, _>("login_name")
+        let ver = row
+            .try_get::<&str, _>("ver")?
             .unwrap_or("unknown")
             .to_string();
-        let is_sysadmin = row.get::<i32, _>("is_sysadmin").unwrap_or(0) == 1;
+        let login = row
+            .try_get::<&str, _>("login_name")?
+            .unwrap_or("unknown")
+            .to_string();
+        let is_sysadmin = row.try_get::<i32, _>("is_sysadmin")?.unwrap_or(0) == 1;
         Ok((ver, login, is_sysadmin))
     }
 
-    /// Lists online databases with their recovery model, data size, and pseudo-simple detection.
+    /// Queries the SQL Server instance's current local UTC offset in minutes (`DATEDIFF(MINUTE, GETUTCDATE(), GETDATE())`, #22/#41).
+    pub async fn server_utc_offset_minutes(&mut self) -> Result<i32, MsSqlError> {
+        let row = self
+            .inner
+            .simple_query("SELECT CAST(DATEDIFF(MINUTE, GETUTCDATE(), GETDATE()) AS int) AS off;")
+            .await?
+            .into_row()
+            .await?
+            .ok_or_else(|| MsSqlError::MissingBackupHeader("server_utc_offset".to_string()))?;
+        Ok(row.try_get::<i32, _>("off")?.unwrap_or(0))
+    }
+
+    /// Lists online databases with their recovery model, data size, and pseudo-simple detection
+    /// across both `FULL` (1) and `BULK_LOGGED` (2), avoiding non-sysadmin NULL false positives (#40).
     pub async fn discover_databases(&mut self) -> Result<Vec<DatabaseInfo>, MsSqlError> {
         let rows = self
             .inner
@@ -130,7 +148,9 @@ impl MsSqlClient {
                  ISNULL((SELECT SUM(CAST(mf.size AS bigint)) * 8192 \
                          FROM sys.master_files AS mf \
                          WHERE mf.database_id = d.database_id AND mf.type = 0), 0) AS data_bytes, \
-                 CASE WHEN d.recovery_model = 1 AND r.last_log_backup_lsn IS NULL THEN 1 ELSE 0 END AS pseudo_simple \
+                 CASE WHEN d.recovery_model IN (1, 2) \
+                           AND r.database_id IS NOT NULL \
+                           AND r.last_log_backup_lsn IS NULL THEN 1 ELSE 0 END AS pseudo_simple \
                  FROM sys.databases AS d \
                  LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id \
                  WHERE d.name <> N'tempdb' AND d.source_database_id IS NULL \
@@ -143,21 +163,24 @@ impl MsSqlClient {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(DatabaseInfo {
-                name: row.get::<&str, _>("name").unwrap_or_default().to_string(),
+                name: row
+                    .try_get::<&str, _>("name")?
+                    .unwrap_or_default()
+                    .to_string(),
                 recovery_model: row
-                    .get::<&str, _>("recovery_model_desc")
+                    .try_get::<&str, _>("recovery_model_desc")?
                     .unwrap_or_default()
                     .to_string(),
                 state: row
-                    .get::<&str, _>("state_desc")
+                    .try_get::<&str, _>("state_desc")?
                     .unwrap_or_default()
                     .to_string(),
                 data_size_bytes: row
-                    .get::<i64, _>("data_bytes")
+                    .try_get::<i64, _>("data_bytes")?
                     .unwrap_or(0)
                     .max(0)
                     .cast_unsigned(),
-                is_pseudo_simple: row.get::<i32, _>("pseudo_simple").unwrap_or(0) == 1,
+                is_pseudo_simple: row.try_get::<i32, _>("pseudo_simple")?.unwrap_or(0) == 1,
             });
         }
         Ok(out)
@@ -179,19 +202,19 @@ impl MsSqlClient {
         for row in rows {
             out.push(SqlServiceInfo {
                 service_name: row
-                    .get::<&str, _>("servicename")
+                    .try_get::<&str, _>("servicename")?
                     .unwrap_or_default()
                     .to_string(),
                 service_account: row
-                    .get::<&str, _>("service_account")
+                    .try_get::<&str, _>("service_account")?
                     .unwrap_or_default()
                     .to_string(),
                 status: row
-                    .get::<&str, _>("status_desc")
+                    .try_get::<&str, _>("status_desc")?
                     .unwrap_or_default()
                     .to_string(),
                 startup_type: row
-                    .get::<&str, _>("startup_type_desc")
+                    .try_get::<&str, _>("startup_type_desc")?
                     .unwrap_or_default()
                     .to_string(),
             });
@@ -199,13 +222,16 @@ impl MsSqlClient {
         Ok(out)
     }
 
-    /// Detects foreign backup tools (e.g. SqlBak) writing outside `own_directory_prefix` within the last `lookback_hours`.
+    /// Detects competing non-copy-only foreign backups (e.g. SqlBak) for `database_name` (or all DBs when `None`)
+    /// writing outside the stable `own_staging_root` within the last `lookback_hours` (#35).
     pub async fn check_foreign_backups(
         &mut self,
-        own_directory_prefix: &str,
+        database_name: Option<&str>,
+        own_staging_root: &str,
         lookback_hours: i32,
     ) -> Result<Vec<ForeignBackupRecord>, MsSqlError> {
-        let like_pattern = format!("{}%", own_directory_prefix.trim_end_matches('\\'));
+        let like_pattern = build_sql_like_prefix_pattern(own_staging_root);
+        let db_filter = database_name.unwrap_or("");
         let rows = self
             .inner
             .query(
@@ -215,9 +241,11 @@ impl MsSqlClient {
                  FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
                  JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
                  WHERE b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()) \
-                   AND m.physical_device_name NOT LIKE @P2 \
+                   AND b.is_copy_only = 0 \
+                   AND (@P3 = N'' OR b.database_name = @P3) \
+                   AND m.physical_device_name NOT LIKE @P2 ESCAPE N'!' \
                  ORDER BY b.backup_finish_date DESC;",
-                &[&lookback_hours, &like_pattern.as_str()],
+                &[&lookback_hours, &like_pattern.as_str(), &db_filter],
             )
             .await?
             .into_first_result()
@@ -227,26 +255,30 @@ impl MsSqlClient {
         for row in rows {
             out.push(ForeignBackupRecord {
                 database_name: row
-                    .get::<&str, _>("database_name")
+                    .try_get::<&str, _>("database_name")?
                     .unwrap_or_default()
                     .to_string(),
-                backup_type: row.get::<&str, _>("type").unwrap_or_default().to_string(),
+                backup_type: row
+                    .try_get::<&str, _>("type")?
+                    .unwrap_or_default()
+                    .to_string(),
                 device_path: row
-                    .get::<&str, _>("physical_device_name")
+                    .try_get::<&str, _>("physical_device_name")?
                     .unwrap_or_default()
                     .to_string(),
                 finish_date: row
-                    .get::<&str, _>("finish_iso")
+                    .try_get::<&str, _>("finish_iso")?
                     .unwrap_or_default()
                     .to_string(),
-                is_copy_only: row.get::<bool, _>("is_copy_only").unwrap_or(false),
+                is_copy_only: row.try_get::<bool, _>("is_copy_only")?.unwrap_or(false),
             });
         }
         Ok(out)
     }
 
-    /// Executes native SQL Server `BACKUP`, immediately verifies via `RESTORE VERIFYONLY WITH CHECKSUM`,
-    /// and reads back LSN metadata via column-name-based `RESTORE HEADERONLY`.
+    /// Executes native SQL Server `BACKUP` (`FORMAT, INIT` so staging files always hold exactly 1 backup set, #40),
+    /// immediately verifies via `RESTORE VERIFYONLY WITH CHECKSUM`, reads `RESTORE HEADERONLY` (asserting 1 row),
+    /// and captures `RESTORE FILELISTONLY` + server UTC offset for safe `WITH MOVE` / local-TZ `STOPAT` (#22, #41).
     pub async fn backup_and_verify(
         &mut self,
         database_name: &str,
@@ -258,7 +290,7 @@ impl MsSqlClient {
         let quoted_db = quote_ident(database_name)?;
         let quoted_path = quote_literal(target_file_path)?;
 
-        let mut options = vec!["CHECKSUM", "NOFORMAT", "NOINIT", "STATS = 10"];
+        let mut options = vec!["CHECKSUM", "FORMAT", "INIT", "STATS = 10"];
         if kind == BackupKind::Diff {
             options.push("DIFFERENTIAL");
         }
@@ -302,28 +334,89 @@ impl MsSqlClient {
             .into_results()
             .await?;
 
-        self.read_backup_header(target_file_path).await
+        let offset_mins = self.server_utc_offset_minutes().await.unwrap_or(0);
+        let mut header = self
+            .read_backup_header_with_offset(target_file_path, offset_mins)
+            .await?;
+        if kind == BackupKind::Full {
+            header.logical_files = self.read_backup_filelist(target_file_path).await?;
+        }
+        Ok(header)
     }
 
-    /// Reads `RESTORE HEADERONLY` strictly by column name (version-independent across SQL 2019/2022/2025).
+    /// Reads `RESTORE HEADERONLY` strictly by column name (version-independent across SQL 2019/2022/2025)
+    /// and asserts that the media file contains exactly 1 backup set (#40).
     pub async fn read_backup_header(
         &mut self,
         file_path: &str,
     ) -> Result<BackupHeaderInfo, MsSqlError> {
+        let offset_mins = self.server_utc_offset_minutes().await.unwrap_or(0);
+        self.read_backup_header_with_offset(file_path, offset_mins)
+            .await
+    }
+
+    async fn read_backup_header_with_offset(
+        &mut self,
+        file_path: &str,
+        server_utc_offset_minutes: i32,
+    ) -> Result<BackupHeaderInfo, MsSqlError> {
         let quoted_path = quote_literal(file_path)?;
         let sql = format!("RESTORE HEADERONLY FROM DISK = {quoted_path};");
-        let row = self
+        let rows = self
             .inner
             .simple_query(&sql)
             .await?
-            .into_row()
-            .await?
-            .ok_or_else(|| MsSqlError::MissingBackupHeader(file_path.to_string()))?;
+            .into_first_result()
+            .await?;
 
-        parse_header_row(file_path, &row)
+        if rows.len() != 1 {
+            return Err(MsSqlError::MissingBackupHeader(format!(
+                "{file_path}: expected exactly 1 backup set in staging file, found {}",
+                rows.len()
+            )));
+        }
+
+        parse_header_row(file_path, &rows[0], server_utc_offset_minutes)
     }
 
-    /// Prunes old `msdb` backup history in bounded 7-day slices via `sp_delete_backuphistory`.
+    /// Reads `RESTORE FILELISTONLY` to capture logical names and file types for safe `WITH MOVE` (#41).
+    pub async fn read_backup_filelist(
+        &mut self,
+        file_path: &str,
+    ) -> Result<Vec<MsSqlLogicalFile>, MsSqlError> {
+        let quoted_path = quote_literal(file_path)?;
+        let sql = format!("RESTORE FILELISTONLY FROM DISK = {quoted_path};");
+        let rows = self
+            .inner
+            .simple_query(&sql)
+            .await?
+            .into_first_result()
+            .await?;
+
+        let mut files = Vec::with_capacity(rows.len());
+        for row in rows {
+            let logical_name = row
+                .try_get::<&str, _>("LogicalName")?
+                .unwrap_or_default()
+                .to_string();
+            let physical_name = row
+                .try_get::<&str, _>("PhysicalName")?
+                .unwrap_or_default()
+                .to_string();
+            let file_type = row.try_get::<&str, _>("Type")?.unwrap_or("D").to_string();
+            if !logical_name.is_empty() {
+                files.push(MsSqlLogicalFile {
+                    logical_name,
+                    physical_name,
+                    file_type,
+                });
+            }
+        }
+        Ok(files)
+    }
+
+    /// Prunes old `msdb` backup history in bounded 7-day slices via parameterized `sp_delete_backuphistory`
+    /// anchored to SQL Server's own local clock (`GETDATE()`, #36).
     pub async fn cleanup_msdb_history_weekly(
         &mut self,
         keep_days: i64,
@@ -331,7 +424,8 @@ impl MsSqlClient {
         let oldest_row = self
             .inner
             .simple_query(
-                "SELECT MIN(backup_finish_date) AS oldest_dt FROM msdb.dbo.backupset WITH (NOLOCK);",
+                "SELECT MIN(backup_finish_date) AS oldest_dt, GETDATE() AS server_now \
+                 FROM msdb.dbo.backupset WITH (NOLOCK);",
             )
             .await?
             .into_row()
@@ -340,75 +434,146 @@ impl MsSqlClient {
         let Some(row) = oldest_row else {
             return Ok(0);
         };
-        let Ok(Some(naive)) = row.try_get::<NaiveDateTime, _>("oldest_dt") else {
+        let Ok(Some(oldest_naive)) = row.try_get::<NaiveDateTime, _>("oldest_dt") else {
             return Ok(0);
         };
+        let server_now = row
+            .try_get::<NaiveDateTime, _>("server_now")?
+            .map(|dt| dt.and_utc())
+            .unwrap_or_else(Utc::now);
 
-        let slices =
-            crate::maintenance::plan_msdb_weekly_slices(naive.and_utc(), keep_days, Utc::now());
-        for slice_utc in &slices {
-            let iso = slice_utc.format("%Y-%m-%dT%H:%M:%S").to_string();
-            let sql = format!("EXEC msdb.dbo.sp_delete_backuphistory @oldest_date = N'{iso}';");
-            self.inner.simple_query(&sql).await?.into_results().await?;
+        let slices = crate::maintenance::plan_msdb_weekly_slices(
+            oldest_naive.and_utc(),
+            keep_days,
+            server_now,
+        );
+        for slice_dt in &slices {
+            let naive_param = slice_dt.naive_utc();
+            self.inner
+                .query(
+                    "EXEC msdb.dbo.sp_delete_backuphistory @oldest_date = @P1;",
+                    &[&naive_param],
+                )
+                .await?
+                .into_results()
+                .await?;
         }
         Ok(slices.len())
     }
 }
 
 async fn connect_tcp(config: &Config, has_instance: bool) -> Result<TcpStream, MsSqlError> {
-    #[cfg(windows)]
+    // Cross-platform UDP SQL Server Browser resolution (works on both Windows & Linux, #40).
     if has_instance {
-        use tiberius::SqlBrowser;
         return Ok(TcpStream::connect_named(config).await?);
     }
-    let _ = has_instance;
     Ok(TcpStream::connect(config.get_addr()).await?)
 }
 
-fn parse_header_row(file_path: &str, row: &Row) -> Result<BackupHeaderInfo, MsSqlError> {
-    let raw_type = row.get::<u8, _>("BackupType").unwrap_or(0);
-    let backup_kind = match raw_type {
-        1 => BackupKind::Full,
-        2 => BackupKind::Log,
-        5 => BackupKind::Diff,
-        other => {
-            return Err(MsSqlError::MissingBackupHeader(format!(
-                "{file_path}: unsupported BackupType={other}"
-            )));
+/// Decodes Microsoft's documented `RESTORE HEADERONLY` `BackupType` (`smallint` / `i16`) safely (#5).
+pub fn decode_backup_type_code(raw: i16, file_path: &str) -> Result<BackupKind, MsSqlError> {
+    match raw {
+        1 => Ok(BackupKind::Full),
+        2 => Ok(BackupKind::Log),
+        5 => Ok(BackupKind::Diff),
+        other => Err(MsSqlError::MissingBackupHeader(format!(
+            "{file_path}: unsupported BackupType={other}"
+        ))),
+    }
+}
+
+/// Converts a SQL Server naive local `DATETIME` into UTC using the server's UTC offset in minutes (#22).
+#[must_use]
+pub fn naive_server_local_to_utc(naive: NaiveDateTime, utc_offset_minutes: i32) -> DateTime<Utc> {
+    let offset_secs = utc_offset_minutes.saturating_mul(60);
+    if let Some(fixed) = FixedOffset::east_opt(offset_secs)
+        && let Some(local_dt) = fixed.from_local_datetime(&naive).single()
+    {
+        return local_dt.with_timezone(&Utc);
+    }
+    naive.and_utc()
+}
+
+/// Escapes `%`, `_`, `[`, and `!` so a staging root prefix is matched literally in SQL `LIKE ... ESCAPE '!'` (#35).
+#[must_use]
+pub fn build_sql_like_prefix_pattern(own_staging_root: &str) -> String {
+    let trimmed = own_staging_root.trim_end_matches(['\\', '/']);
+    let mut escaped = String::with_capacity(trimmed.len() + 4);
+    for ch in trimmed.chars() {
+        if matches!(ch, '!' | '%' | '_' | '[') {
+            escaped.push('!');
         }
+        escaped.push(ch);
+    }
+    escaped.push('%');
+    escaped
+}
+
+fn parse_header_row(
+    file_path: &str,
+    row: &Row,
+    server_utc_offset_minutes: i32,
+) -> Result<BackupHeaderInfo, MsSqlError> {
+    // `BackupType` is documented as `smallint` (`i16`); decode fallibly without ever panicking (#5).
+    let raw_type = if let Ok(Some(v)) = row.try_get::<i16, _>("BackupType") {
+        v
+    } else if let Ok(Some(v)) = row.try_get::<u8, _>("BackupType") {
+        i16::from(v)
+    } else if let Ok(Some(v)) = row.try_get::<i32, _>("BackupType") {
+        i16::try_from(v).unwrap_or(0)
+    } else {
+        return Err(MsSqlError::MissingBackupHeader(format!(
+            "{file_path}: BackupType column missing or unreadable"
+        )));
     };
+    let backup_kind = decode_backup_type_code(raw_type, file_path)?;
 
     let database_name = row
-        .get::<&str, _>("DatabaseName")
+        .try_get::<&str, _>("DatabaseName")?
         .unwrap_or_default()
         .to_string();
+    if database_name.trim().is_empty() {
+        return Err(MsSqlError::MissingBackupHeader(format!(
+            "{file_path}: DatabaseName is empty"
+        )));
+    }
 
-    let first_lsn = extract_lsn(row, "FirstLSN");
-    let last_lsn = extract_lsn(row, "LastLSN");
-    let checkpoint_lsn = extract_lsn(row, "CheckpointLSN");
-    let database_backup_lsn = extract_lsn(row, "DatabaseBackupLSN");
+    let first_lsn = extract_lsn(row, "FirstLSN", file_path)?;
+    let last_lsn = extract_lsn(row, "LastLSN", file_path)?;
+    let checkpoint_lsn = extract_lsn(row, "CheckpointLSN", file_path)?;
+    let database_backup_lsn = extract_lsn(row, "DatabaseBackupLSN", file_path)?;
 
     let backup_set_guid = row
-        .get::<Uuid, _>("BackupSetGUID")
+        .try_get::<Uuid, _>("BackupSetGUID")?
         .map(|u| u.to_string())
-        .unwrap_or_default();
+        .ok_or_else(|| {
+            MsSqlError::MissingBackupHeader(format!("{file_path}: BackupSetGUID missing"))
+        })?;
     let differential_base_guid = row
-        .get::<Uuid, _>("DifferentialBaseGUID")
+        .try_get::<Uuid, _>("DifferentialBaseGUID")?
         .map(|u| u.to_string());
     let recovery_fork_id = row
-        .get::<Uuid, _>("RecoveryForkID")
+        .try_get::<Uuid, _>("RecoveryForkID")?
         .map(|u| u.to_string())
-        .unwrap_or_default();
+        .ok_or_else(|| {
+            MsSqlError::MissingBackupHeader(format!("{file_path}: RecoveryForkID missing"))
+        })?;
 
-    let backup_start_utc = extract_datetime_utc(row, "BackupStartDate");
-    let backup_finish_utc = extract_datetime_utc(row, "BackupFinishDate");
+    let backup_start_utc =
+        extract_datetime_utc(row, "BackupStartDate", server_utc_offset_minutes, file_path)?;
+    let backup_finish_utc = extract_datetime_utc(
+        row,
+        "BackupFinishDate",
+        server_utc_offset_minutes,
+        file_path,
+    )?;
 
     Ok(BackupHeaderInfo {
         file_path: file_path.to_string(),
         database_name,
         backup_kind,
-        is_copy_only: row.get::<bool, _>("IsCopyOnly").unwrap_or(false),
-        is_damaged: row.get::<bool, _>("IsDamaged").unwrap_or(false),
+        is_copy_only: row.try_get::<bool, _>("IsCopyOnly")?.unwrap_or(false),
+        is_damaged: row.try_get::<bool, _>("IsDamaged")?.unwrap_or(false),
         first_lsn,
         last_lsn,
         checkpoint_lsn,
@@ -418,37 +583,57 @@ fn parse_header_row(file_path: &str, row: &Row) -> Result<BackupHeaderInfo, MsSq
         recovery_fork_id,
         backup_start_utc,
         backup_finish_utc,
+        server_utc_offset_minutes: Some(server_utc_offset_minutes),
+        logical_files: Vec::new(),
     })
 }
 
-fn extract_lsn(row: &Row, col: &str) -> u128 {
+fn extract_lsn(row: &Row, col: &str, file_path: &str) -> Result<u128, MsSqlError> {
     if let Ok(Some(num)) = row.try_get::<tiberius::numeric::Numeric, _>(col) {
-        return num.int_part().max(0).cast_unsigned();
+        if num.int_part() < 0 {
+            return Err(MsSqlError::MissingBackupHeader(format!(
+                "{file_path}: negative LSN in {col}"
+            )));
+        }
+        return Ok(num.int_part().cast_unsigned());
     }
     if let Ok(Some(s)) = row.try_get::<&str, _>(col) {
-        return s.trim().parse::<u128>().unwrap_or(0);
+        return s.trim().parse::<u128>().map_err(|_| {
+            MsSqlError::MissingBackupHeader(format!("{file_path}: non-numeric LSN '{s}' in {col}"))
+        });
     }
-    0
+    Err(MsSqlError::MissingBackupHeader(format!(
+        "{file_path}: required LSN column '{col}' missing or NULL"
+    )))
 }
 
-fn extract_datetime_utc(row: &Row, col: &str) -> DateTime<Utc> {
+fn extract_datetime_utc(
+    row: &Row,
+    col: &str,
+    server_utc_offset_minutes: i32,
+    file_path: &str,
+) -> Result<DateTime<Utc>, MsSqlError> {
     if let Ok(Some(dt)) = row.try_get::<NaiveDateTime, _>(col) {
-        return dt.and_utc();
+        return Ok(naive_server_local_to_utc(dt, server_utc_offset_minutes));
     }
-    Utc::now()
+    Err(MsSqlError::MissingBackupHeader(format!(
+        "{file_path}: required timestamp column '{col}' missing or NULL"
+    )))
 }
 
 /// Quotes a SQL Server identifier safely with brackets (`[foo]]bar]`).
+/// Rejects empty strings and all ASCII control characters (`\r`, `\n`, `\0`, ...) to prevent `sqlcmd` `!!` injection (#48).
 pub fn quote_ident(name: &str) -> Result<String, MsSqlError> {
-    if name.trim().is_empty() || name.contains('\0') {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
         return Err(MsSqlError::InvalidInput(name.to_string()));
     }
     Ok(format!("[{}]", name.replace(']', "]]")))
 }
 
 /// Quotes a Unicode SQL Server string literal safely (`N'...'`).
+/// Rejects empty strings and all ASCII control characters (`\r`, `\n`, `\0`, ...) to prevent `sqlcmd` `!!` injection (#48).
 pub fn quote_literal(value: &str) -> Result<String, MsSqlError> {
-    if value.trim().is_empty() || value.contains('\0') {
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
         return Err(MsSqlError::InvalidInput(value.to_string()));
     }
     Ok(format!("N'{}'", value.replace('\'', "''")))

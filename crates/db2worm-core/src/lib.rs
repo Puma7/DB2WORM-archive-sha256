@@ -20,8 +20,9 @@ pub use error::CoreError;
 pub use hash::{HASH_BUFFER_SIZE_BYTES, sha256_file, verify_file_sha256};
 pub use i18n::{Locale, MessageKey, translate};
 pub use manifest::{
-    BackupManifest, MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION, MsSqlLsnMetadata,
-    PART_FILE_SUFFIX, sanitize_identifier, validate_single_filename,
+    BackupManifest, INTERNAL_STORAGE_DIRS, MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION,
+    MsSqlLogicalFile, MsSqlLsnMetadata, PART_FILE_SUFFIX, PgGlobalsStatus, is_internal_storage_dir,
+    sanitize_identifier, validate_single_filename,
 };
 pub use observability::{ActionableError, AuditEvent, AuditOutcome, OperationId};
 pub use types::{
@@ -68,8 +69,11 @@ mod tests {
                 differential_base_guid: None,
                 recovery_fork_id: "00000000-0000-0000-0000-000000000002".to_string(),
                 is_damaged: false,
+                ..Default::default()
             }),
             tool_version: "0.1.0-poc".to_string(),
+            source_id: None,
+            pg_globals_status: None,
         }
     }
 
@@ -174,9 +178,35 @@ mod tests {
         }
 
         // Damaged MS SQL header rejected
-        let mut bad = manifest;
+        let mut bad = manifest.clone();
         bad.mssql_lsn.as_mut().unwrap().is_damaged = true;
         assert!(matches!(bad.validate(), Err(CoreError::InvalidManifest(_))));
+
+        // Malformed / non-numeric / overflowing LSNs & empty GUIDs rejected (#12)
+        for mutate in [
+            (|l: &mut MsSqlLsnMetadata| l.first_lsn = "bad".to_string())
+                as fn(&mut MsSqlLsnMetadata),
+            |l| l.last_lsn = "999999999999999999999999999999999999999999".to_string(),
+            |l| l.checkpoint_lsn = "-1".to_string(),
+            |l| l.database_backup_lsn = String::new(),
+            |l| l.backup_set_guid = "   ".to_string(),
+            |l| l.recovery_fork_id = String::new(),
+        ] {
+            let mut m = manifest.clone();
+            mutate(m.mssql_lsn.as_mut().unwrap());
+            assert!(matches!(m.validate(), Err(CoreError::InvalidManifest(_))));
+        }
+
+        // Legitimate equal FirstLSN == LastLSN quiet-night log stays valid (#12)
+        let mut quiet = manifest.clone();
+        quiet.mssql_lsn.as_mut().unwrap().last_lsn = "100".to_string();
+        assert!(quiet.validate().is_ok());
+
+        // Reserved internal storage dirs vs user underscore-prefixed DB dirs (#11)
+        assert!(is_internal_storage_dir("_worm_probes"));
+        assert!(is_internal_storage_dir("_PROBE"));
+        assert!(!is_internal_storage_dir("_ERP"));
+        assert!(!is_internal_storage_dir("_l"));
 
         // Identifier sanitization & deterministic base filename builder
         assert_eq!(

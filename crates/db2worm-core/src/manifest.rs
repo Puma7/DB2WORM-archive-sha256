@@ -8,9 +8,40 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const PART_FILE_SUFFIX: &str = ".part";
 pub const MANIFEST_FILE_SUFFIX: &str = ".manifest.json";
 
-/// SQL Server LSN & recovery-fork metadata embedded in the manifest so a restore
-/// chain can be rebuilt from the NAS even after total server loss (without SQLite).
+/// Reserved internal directory names under the storage subdir that never contain user DB backups (#11).
+/// User databases beginning with `_` (e.g. `_ERP` or sanitized `Öl`) are NOT skipped!
+pub const INTERNAL_STORAGE_DIRS: &[&str] =
+    &["_worm_probes", "_probe", "_staging", "_restore_tests"];
+
+#[must_use]
+pub fn is_internal_storage_dir(name: &str) -> bool {
+    INTERNAL_STORAGE_DIRS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
+/// Logical/physical file entry returned by SQL Server `RESTORE FILELISTONLY` for `WITH MOVE` (#41).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsSqlLogicalFile {
+    pub logical_name: String,
+    pub physical_name: String,
+    /// `"D"` for data files (`.mdf`/`.ndf`), `"L"` for transaction log files (`.ldf`), etc.
+    pub file_type: String,
+}
+
+/// Export status for PostgreSQL cluster globals (`pg_dumpall --globals-only`, #72).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PgGlobalsStatus {
+    Included,
+    IncludedNoRolePasswords,
+    Missing { reason: String },
+    Skipped,
+}
+
+/// SQL Server LSN, recovery-fork, native boundary, timezone offset & filelist metadata embedded
+/// in the manifest so a restore chain can be rebuilt from the NAS even after total server loss.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MsSqlLsnMetadata {
     pub first_lsn: String,
     pub last_lsn: String,
@@ -20,6 +51,18 @@ pub struct MsSqlLsnMetadata {
     pub differential_base_guid: Option<String>,
     pub recovery_fork_id: String,
     pub is_damaged: bool,
+    /// Native SQL Server `BackupStartDate` converted to UTC using server offset (#22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_start_utc: Option<DateTime<Utc>>,
+    /// Native SQL Server `BackupFinishDate` converted to UTC using server offset (#22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_finish_utc: Option<DateTime<Utc>>,
+    /// Source SQL Server local timezone offset in minutes from UTC (`DATEDIFF(MINUTE, GETUTCDATE(), GETDATE())`, #41).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_utc_offset_minutes: Option<i32>,
+    /// Logical database files captured via `RESTORE FILELISTONLY` for safe `WITH MOVE` generation (#41).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logical_files: Vec<MsSqlLogicalFile>,
 }
 
 /// Self-describing backup manifest stored next to every uploaded `.7z` archive on the NAS.
@@ -46,6 +89,12 @@ pub struct BackupManifest {
     pub worm_level_at_upload: WormProtectionLevel,
     pub mssql_lsn: Option<MsSqlLsnMetadata>,
     pub tool_version: String,
+    /// Optional stable source identity (`engine:host:port:instance:db`) to disambiguate colliding DB names (#14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    /// Export outcome of PostgreSQL `pg_dumpall --globals-only` (#72).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pg_globals_status: Option<PgGlobalsStatus>,
 }
 
 impl BackupManifest {
@@ -101,12 +150,29 @@ impl BackupManifest {
                 "archive_sha256 must be a 64-character hex string".to_string(),
             ));
         }
-        if let Some(lsn) = &self.mssql_lsn
-            && lsn.is_damaged
-        {
-            return Err(CoreError::InvalidManifest(
-                "MSSQL backup header reports is_damaged = true".to_string(),
-            ));
+        if let Some(lsn) = &self.mssql_lsn {
+            if lsn.is_damaged {
+                return Err(CoreError::InvalidManifest(
+                    "MSSQL backup header reports is_damaged = true".to_string(),
+                ));
+            }
+            for (field, raw) in [
+                ("first_lsn", lsn.first_lsn.as_str()),
+                ("last_lsn", lsn.last_lsn.as_str()),
+                ("checkpoint_lsn", lsn.checkpoint_lsn.as_str()),
+                ("database_backup_lsn", lsn.database_backup_lsn.as_str()),
+            ] {
+                if raw.parse::<u128>().is_err() {
+                    return Err(CoreError::InvalidManifest(format!(
+                        "mssql_lsn.{field} must be a valid unsigned integer (got '{raw}')"
+                    )));
+                }
+            }
+            if lsn.backup_set_guid.trim().is_empty() || lsn.recovery_fork_id.trim().is_empty() {
+                return Err(CoreError::InvalidManifest(
+                    "mssql_lsn.backup_set_guid and recovery_fork_id must not be empty".to_string(),
+                ));
+            }
         }
         Ok(())
     }

@@ -65,12 +65,9 @@ enum Commands {
     Test7z {
         #[arg(long)]
         input: PathBuf,
-        #[arg(
-            long,
-            env = "DB2WORM_7Z_PASSWORD",
-            default_value = "Db2Worm-PoC-Test!2026"
-        )]
-        password: String,
+        /// Optional file containing passphrase (or set `DB2WORM_7Z_PASSWORD`; hardcoded/CLI password removed, #48).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
         #[arg(long, default_value_t = DEFAULT_COMPRESSION_LEVEL)]
         level: u8,
         #[arg(long)]
@@ -83,11 +80,12 @@ enum Commands {
         unc: String,
         #[arg(long)]
         username: String,
-        #[arg(long, env = "DB2WORM_SMB_PASSWORD")]
-        password: String,
+        /// Optional file containing SMB password (or set `DB2WORM_SMB_PASSWORD`, #48).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
         #[arg(long, default_value = "db2worm-poc")]
         subdir: String,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = true)]
         require_encryption: bool,
         /// Optional wait time in seconds before running the active WORM overwrite/delete probe (omit to skip probe).
         #[arg(long)]
@@ -106,8 +104,11 @@ enum Commands {
         windows_auth: bool,
         #[arg(long)]
         username: Option<String>,
-        #[arg(long, env = "DB2WORM_MSSQL_PASSWORD")]
-        password: Option<String>,
+        /// Optional file containing SQL password (or set `DB2WORM_MSSQL_PASSWORD`, #48).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        trust_server_certificate: bool,
         #[arg(long, default_value = r"C:\SQLBackup\DB2WORM")]
         own_backup_prefix: String,
         /// Optional database name to run a live `BACKUP DATABASE` + `RESTORE VERIFYONLY` + `HEADERONLY`.
@@ -164,6 +165,26 @@ const fn next_step_for_command(cmd: &Commands) -> MessageKey {
     }
 }
 
+fn load_secret(
+    file_path: Option<&PathBuf>,
+    env_name: &str,
+) -> Result<Option<SecretString>, Box<dyn std::error::Error>> {
+    if let Some(path) = file_path {
+        let raw = std::fs::read_to_string(path)?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            return Err(format!("Secret file '{}' is empty", path.display()).into());
+        }
+        return Ok(Some(SecretString::new(trimmed.to_string())));
+    }
+    if let Ok(raw) = std::env::var(env_name)
+        && !raw.trim().is_empty()
+    {
+        return Ok(Some(SecretString::new(raw)));
+    }
+    Ok(None)
+}
+
 async fn dispatch(
     command: Commands,
     locale: Locale,
@@ -184,33 +205,30 @@ async fn dispatch(
         }
         Commands::Test7z {
             input,
-            password,
+            password_file,
             level,
             expected_bin_sha256,
         } => {
-            run_test_7z(
-                op_id,
-                input,
-                SecretString::new(password),
-                level,
-                expected_bin_sha256,
-            )
-            .await
+            let password = load_secret(password_file.as_ref(), "DB2WORM_7Z_PASSWORD")?
+                .ok_or("set DB2WORM_7Z_PASSWORD env var or pass --password-file")?;
+            run_test_7z(op_id, input, password, level, expected_bin_sha256).await
         }
         Commands::TestSmb {
             unc,
             username,
-            password,
+            password_file,
             subdir,
             require_encryption,
             worm_probe_wait_secs,
         } => {
+            let password = load_secret(password_file.as_ref(), "DB2WORM_SMB_PASSWORD")?
+                .ok_or("set DB2WORM_SMB_PASSWORD env var or pass --password-file")?;
             run_test_smb(
                 op_id,
                 locale,
                 unc,
                 username,
-                SecretString::new(password),
+                password,
                 subdir,
                 require_encryption,
                 worm_probe_wait_secs,
@@ -223,12 +241,14 @@ async fn dispatch(
             instance,
             windows_auth,
             username,
-            password,
+            password_file,
+            trust_server_certificate,
             own_backup_prefix,
             backup_db,
             staging_dir,
             copy_only,
         } => {
+            let password = load_secret(password_file.as_ref(), "DB2WORM_MSSQL_PASSWORD")?;
             run_test_mssql(
                 op_id,
                 host,
@@ -236,7 +256,8 @@ async fn dispatch(
                 instance,
                 windows_auth,
                 username,
-                password.map(SecretString::new),
+                password,
+                trust_server_certificate,
                 own_backup_prefix,
                 backup_db,
                 staging_dir,
@@ -352,6 +373,8 @@ async fn run_test_smb(
         worm_level_at_upload: WormProtectionLevel::Standard,
         mssql_lsn: None,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: None,
+        pg_globals_status: None,
     };
 
     let outcome = upload_backup_atomic(&backend, &subdir, &local_file, &manifest).await?;
@@ -388,6 +411,7 @@ async fn run_test_mssql(
     windows_auth: bool,
     username: Option<String>,
     password: Option<SecretString>,
+    trust_server_certificate: bool,
     own_backup_prefix: String,
     backup_db: Option<String>,
     staging_dir: Option<PathBuf>,
@@ -396,10 +420,12 @@ async fn run_test_mssql(
     let cfg = if windows_auth {
         MsSqlConfig::with_windows_integrated(host, port, instance)
     } else {
-        let user = username.ok_or("specify --windows-auth or --username + --password")?;
-        let pass = password.ok_or("specify --password or DB2WORM_MSSQL_PASSWORD")?;
+        let user =
+            username.ok_or("specify --windows-auth or --username + DB2WORM_MSSQL_PASSWORD")?;
+        let pass = password.ok_or("set DB2WORM_MSSQL_PASSWORD or --password-file")?;
         MsSqlConfig::with_sql_login(host, port, instance, user, pass)
-    };
+    }
+    .with_trust_server_certificate(trust_server_certificate);
 
     let mut client = MsSqlClient::connect(&cfg).await?;
     let (banner, login, is_sysadmin) = client.server_banner().await?;
@@ -436,7 +462,9 @@ async fn run_test_mssql(
         );
     }
 
-    let foreign = client.check_foreign_backups(&own_backup_prefix, 48).await?;
+    let foreign = client
+        .check_foreign_backups(backup_db.as_deref(), &own_backup_prefix, 48)
+        .await?;
     println!(
         "\nForeign backups outside '{}' (last 48h): {}",
         own_backup_prefix,
@@ -551,6 +579,8 @@ async fn run_self_test(
         worm_level_at_upload: probe.detected_level,
         mssql_lsn: None,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: None,
+        pg_globals_status: None,
     };
 
     let outcome = upload_backup_atomic(&backend, "DB2WORM", &archive_path, &manifest).await?;
