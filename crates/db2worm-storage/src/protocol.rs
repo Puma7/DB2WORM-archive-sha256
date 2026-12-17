@@ -293,6 +293,16 @@ async fn verify_published_backup(
     Ok(())
 }
 
+fn is_part_fresh(
+    modified_at_utc: Option<DateTime<Utc>>,
+    stale_age: Duration,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    modified_at_utc
+        .and_then(|mtime| (now_utc - mtime).to_std().ok())
+        .is_some_and(|elapsed| elapsed < stale_age)
+}
+
 async fn cleanup_leftover_parts(
     backend: &dyn StorageBackend,
     target_dir: &str,
@@ -310,14 +320,7 @@ async fn cleanup_leftover_parts(
         }
         let rel = join_rel(target_dir, &entry.name);
         // Never touch in-flight uploads owned by a concurrent task or newer than `stale_age` (#16).
-        if is_active_part(&rel) {
-            continue;
-        }
-        if !stale_age.is_zero()
-            && let Some(mtime) = entry.modified_at_utc
-            && let Ok(elapsed) = (now_utc - mtime).to_std()
-            && elapsed < stale_age
-        {
+        if is_active_part(&rel) || is_part_fresh(entry.modified_at_utc, stale_age, now_utc) {
             continue;
         }
 
@@ -423,4 +426,77 @@ pub async fn reconstruct_manifests_in_dir(
 
     manifests.sort_by_key(|m| m.created_at_utc);
     Ok(manifests)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod protocol_tests {
+    use chrono::TimeZone;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::local::LocalStorageBackend;
+
+    #[tokio::test]
+    async fn part_freshness_boundary_constants_and_missing_local_file_cleanup() {
+        // Kills arithmetic mutants on DEFAULT_MAX_STUCK_PART_BYTES (`10 * GIB`).
+        assert_eq!(DEFAULT_MAX_STUCK_PART_BYTES, 10 * 1024 * 1024 * 1024);
+
+        let mtime = Utc.with_ymd_and_hms(2026, 12, 17, 10, 0, 0).unwrap();
+        let grace = Duration::from_secs(60);
+        // 59s < 60s -> fresh; exact boundary 60s == 60s -> stale (kills `<` -> `<=` mutant!).
+        assert!(is_part_fresh(
+            Some(mtime),
+            grace,
+            mtime + chrono::Duration::seconds(59)
+        ));
+        assert!(!is_part_fresh(
+            Some(mtime),
+            grace,
+            mtime + chrono::Duration::seconds(60)
+        ));
+        assert!(!is_part_fresh(
+            Some(mtime),
+            Duration::ZERO,
+            mtime + chrono::Duration::seconds(1)
+        ));
+        assert!(!is_part_fresh(None, grace, mtime));
+        assert!(!is_part_fresh(
+            Some(mtime + chrono::Duration::seconds(10)),
+            grace,
+            mtime
+        ));
+
+        // Cover upload error cleanup when local source file is missing
+        let nas = tempdir().unwrap();
+        let local = LocalStorageBackend::new(nas.path()).unwrap();
+        let fake_src = nas.path().join("does-not-exist.7z");
+        let m = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            database_name: "db".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: mtime,
+            created_at_epoch: mtime.timestamp(),
+            archive_file_name: "db.7z".to_string(),
+            archive_size_bytes: 16,
+            archive_sha256: "a".repeat(64),
+            original_file_name: "db.bak".to_string(),
+            original_size_bytes: 32,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.1".to_string(),
+        };
+        assert!(
+            upload_backup_atomic(&local, "DB2WORM", &fake_src, &m)
+                .await
+                .is_err()
+        );
+    }
 }

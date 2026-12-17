@@ -334,8 +334,12 @@ mod tests {
                 to_rel: &str,
             ) -> Result<(), StorageError> {
                 if from_rel.ends_with(&self.target_part_name) {
-                    self.entered_rename.wait().await;
-                    self.allow_rename.wait().await;
+                    tokio::time::timeout(Duration::from_secs(3), self.entered_rename.wait())
+                        .await
+                        .expect("entered_rename barrier timed out");
+                    tokio::time::timeout(Duration::from_secs(3), self.allow_rename.wait())
+                        .await
+                        .expect("allow_rename barrier timed out");
                 }
                 self.inner.rename_no_replace(from_rel, to_rel).await
             }
@@ -379,7 +383,9 @@ mod tests {
             );
 
         // Wait until A has written `sales_a.7z.part` and is paused right before rename.
-        entered_rename.wait().await;
+        tokio::time::timeout(Duration::from_secs(3), entered_rename.wait())
+            .await
+            .expect("uploader A never reached rename barrier");
 
         // Also test an unregistered fresh external `.part` file (< stale age) is untouched under default options!
         backend
@@ -422,7 +428,9 @@ mod tests {
         );
 
         // Resume A and assert A, B, C all completed with intact archive+manifest pairs!
-        allow_rename.wait().await;
+        tokio::time::timeout(Duration::from_secs(3), allow_rename.wait())
+            .await
+            .expect("allow_rename barrier timed out");
         let out_a = task_a.await.unwrap().unwrap();
         assert_eq!(
             backend.file_size(&out_a.archive_rel_path).await.unwrap(),
@@ -1340,98 +1348,80 @@ mod tests {
                         "POST" if query_param("uploadId").is_some() => {
                             let uid = query_param("uploadId").unwrap();
                             let mut guard = st.lock().unwrap();
-                            if let Some(mp) = guard.multiparts.remove(&uid) {
-                                if if_none_match.as_deref() == Some("*")
-                                    && guard.versions.get(&mp.key).is_some_and(|v| !v.is_empty())
-                                {
-                                    b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                        .to_vec()
-                                } else {
-                                    let mut combined = Vec::new();
-                                    for part_bytes in mp.parts.values() {
-                                        combined.extend_from_slice(part_bytes);
-                                    }
-                                    guard.next_id += 1;
-                                    let vid = format!("v-{}", guard.next_id);
-                                    guard.versions.entry(mp.key).or_default().push(MockVersion {
-                                        version_id: vid.clone(),
-                                        data: combined,
-                                        lock_mode: mp.lock_mode,
-                                        retain_until: mp.retain_until,
-                                    });
-                                    let xml = "<CompleteMultipartUploadResult><ETag>\"mp\"</ETag></CompleteMultipartUploadResult>";
-                                    format!(
-                                        "HTTP/1.1 200 OK\r\nx-amz-version-id: {vid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
-                                        xml.len()
-                                    )
-                                    .into_bytes()
-                                }
-                            } else {
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                    .to_vec()
+                            let mp = guard.multiparts.remove(&uid).unwrap();
+                            let mut combined = Vec::new();
+                            for part_bytes in mp.parts.values() {
+                                combined.extend_from_slice(part_bytes);
                             }
+                            guard.next_id += 1;
+                            let vid = format!("v-{}", guard.next_id);
+                            guard.versions.entry(mp.key).or_default().push(MockVersion {
+                                version_id: vid.clone(),
+                                data: combined,
+                                lock_mode: mp.lock_mode,
+                                retain_until: mp.retain_until,
+                            });
+                            let xml = "<CompleteMultipartUploadResult><ETag>\"mp\"</ETag></CompleteMultipartUploadResult>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nx-amz-version-id: {vid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                                xml.len()
+                            )
+                            .into_bytes()
                         }
                         "PUT" if query_param("uploadId").is_some() => {
                             let uid = query_param("uploadId").unwrap();
-                            let pnum: usize = query_param("partNumber")
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
-                            // Require valid `x-amz-checksum-sha256` on every part (#26)
+                            let pnum: usize = query_param("partNumber").unwrap().parse().unwrap();
+                            // Strictly assert valid `x-amz-checksum-sha256` on every part (#26)
                             let (_, expected_b64) = sha256_hex_and_base64(&body);
+                            assert_eq!(checksum_sha256.as_deref(), Some(expected_b64.as_str()));
                             let mut guard = st.lock().unwrap();
-                            if checksum_sha256.as_deref() != Some(expected_b64.as_str()) {
-                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                    .to_vec()
-                            } else if guard.fail_part_number == Some(pnum) {
+                            if guard.fail_part_number == Some(pnum) {
                                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     .to_vec()
-                            } else if let Some(mp) = guard.multiparts.get_mut(&uid) {
-                                mp.parts.insert(pnum, body);
+                            } else {
+                                guard
+                                    .multiparts
+                                    .get_mut(&uid)
+                                    .unwrap()
+                                    .parts
+                                    .insert(pnum, body);
                                 format!(
                                     "HTTP/1.1 200 OK\r\nETag: \"p{pnum}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 )
                                 .into_bytes()
-                            } else {
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                    .to_vec()
                             }
                         }
                         "PUT" => {
-                            // Strictly enforce AWS Object Lock checksum requirement on locked PUTs (#26)!
-                            let (_, expected_b64) = sha256_hex_and_base64(&body);
-                            if lock_mode.is_some()
-                                && checksum_sha256.as_deref() != Some(expected_b64.as_str())
+                            // Strictly assert AWS Object Lock checksum header on locked PUTs (#26)!
+                            if lock_mode.is_some() {
+                                let (_, expected_b64) = sha256_hex_and_base64(&body);
+                                assert_eq!(checksum_sha256.as_deref(), Some(expected_b64.as_str()));
+                            }
+                            let mut guard = st.lock().unwrap();
+                            if if_none_match.as_deref() == Some("*")
+                                && guard.versions.get(&key).is_some_and(|v| !v.is_empty())
                             {
-                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     .to_vec()
                             } else {
-                                let mut guard = st.lock().unwrap();
-                                if if_none_match.as_deref() == Some("*")
-                                    && guard.versions.get(&key).is_some_and(|v| !v.is_empty())
-                                {
-                                    b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                        .to_vec()
-                                } else {
-                                    guard.next_id += 1;
-                                    let vid = format!("v-{}", guard.next_id);
-                                    guard.versions.entry(key).or_default().push(MockVersion {
-                                        version_id: vid.clone(),
-                                        data: body,
-                                        lock_mode,
-                                        retain_until,
-                                    });
-                                    format!(
-                                        "HTTP/1.1 200 OK\r\nx-amz-version-id: {vid}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                    )
-                                    .into_bytes()
-                                }
+                                guard.next_id += 1;
+                                let vid = format!("v-{}", guard.next_id);
+                                guard.versions.entry(key).or_default().push(MockVersion {
+                                    version_id: vid.clone(),
+                                    data: body,
+                                    lock_mode,
+                                    retain_until,
+                                });
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nx-amz-version-id: {vid}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                )
+                                .into_bytes()
                             }
                         }
                         "HEAD" => {
                             let guard = st.lock().unwrap();
                             if let Some(obj) = guard.versions.get(&key).and_then(|v| v.last()) {
-                                let mut extra =
-                                    format!("x-amz-version-id: {}\r\n", obj.version_id);
+                                let mut extra = format!("x-amz-version-id: {}\r\n", obj.version_id);
                                 if let Some(m) = &obj.lock_mode {
                                     extra.push_str(&format!("x-amz-object-lock-mode: {m}\r\n"));
                                 }
@@ -1477,13 +1467,11 @@ mod tests {
                             let mut dirs = BTreeSet::new();
                             let mut files = Vec::new();
                             for (k, list) in &guard.versions {
-                                let Some(obj) = list.last() else {
-                                    continue;
-                                };
+                                let obj = list.last().unwrap();
                                 if let Some(rest) = k.strip_prefix(&prefix) {
                                     if let Some((dir, _)) = rest.split_once('/') {
                                         dirs.insert(format!("{prefix}{dir}/"));
-                                    } else if !rest.is_empty() {
+                                    } else {
                                         files.push((k.clone(), obj.data.len()));
                                     }
                                 }
@@ -1530,41 +1518,26 @@ mod tests {
                             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 .to_vec()
                         }
-                        "DELETE" => {
-                            let vid = query_param("versionId");
+                        _ => {
+                            let target_vid = query_param("versionId").unwrap();
                             let mut guard = st.lock().unwrap();
-                            if let Some(list) = guard.versions.get_mut(&key) {
-                                if let Some(target_vid) = vid {
-                                    if let Some(pos) =
-                                        list.iter().position(|v| v.version_id == target_vid)
-                                    {
-                                        if list[pos].lock_mode.is_some() {
-                                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                                .to_vec()
-                                        } else {
-                                            list.remove(pos);
-                                            if list.is_empty() {
-                                                guard.versions.remove(&key);
-                                            }
-                                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                                .to_vec()
-                                        }
-                                    } else {
-                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                            .to_vec()
-                                    }
-                                } else {
-                                    // Deleting without versionId on versioned bucket leaves old versions!
-                                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                        .to_vec()
-                                }
+                            let list = guard.versions.get_mut(&key).unwrap();
+                            let pos = list
+                                .iter()
+                                .position(|v| v.version_id == target_vid)
+                                .unwrap();
+                            if list[pos].lock_mode.is_some() {
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_vec()
                             } else {
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                list.remove(pos);
+                                if list.is_empty() {
+                                    guard.versions.remove(&key);
+                                }
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     .to_vec()
                             }
                         }
-                        _ => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_vec(),
                     };
                     let _ = sock.write_all(&resp).await;
                 });
