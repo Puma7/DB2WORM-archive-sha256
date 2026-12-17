@@ -57,7 +57,7 @@ Backup software only earns trust through relentless automated testing.
 
 ## 5. License, Contributions & GitHub Workflow
 
-* **License:** Existing **MIT License** (`LICENSE`, Copyright (c) 2026 Puma7).
+* **License:** **Source-Available** under **PolyForm Noncommercial License 1.0.0** (`LICENSE`, Copyright (c) 2026 Puma7) — free for private use & noncommercial testing; commercial/business use requires a paid commercial license (**€5/month per company**, `COMMERCIAL-LICENSE.md`). No GPL/AGPL code in core dependencies.
 * **External Contributions (Issues Only):** External contributions are accepted **exclusively via GitHub Issues**. Only the internal team and its agents open Pull Requests (linked to the originating Issue).
 * **Branching & Hygiene:** Dedicated branch per task (`feature/*`, `fix/*`, `chore/*`), never commit directly to `main`, regular Conventional Commits & pushes, zero secrets or private IPs, continuous cleanup of temporary artifacts/containers/builds.
 * **Changelog & Docs:** Update `CHANGELOG.md` and docs with every functional change; track open items in GitHub Issues.
