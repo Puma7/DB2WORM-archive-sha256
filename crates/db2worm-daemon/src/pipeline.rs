@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -170,7 +171,7 @@ pub async fn execute_backup_pipeline(
     producer: &dyn BackupProducer,
     archiver: &SevenZipArchiver,
     backend: &dyn StorageBackend,
-    catalog: &CatalogStore,
+    catalog: &Mutex<CatalogStore>,
     database_name: &str,
     backup_kind: BackupKind,
     copy_only: bool,
@@ -272,27 +273,33 @@ pub async fn execute_backup_pipeline(
     }
     let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
 
-    // 7. Record backup & audit event in reconstructible SQLite catalog
-    catalog.record_backup(
-        &cfg.storage.target_id,
-        &uploaded.archive_rel_path,
-        &manifest,
-    )?;
-    catalog.record_audit_event(&AuditEvent::success(
-        op_id,
-        "backup.complete",
-        format!(
-            "{} {} uploaded ({} B, worm={:?})",
-            manifest.database_name,
-            manifest.backup_kind.as_str(),
-            manifest.archive_size_bytes,
-            honest_worm
-        ),
-    ))?;
+    // 7. Record backup & audit event in reconstructible SQLite catalog (never hold Mutex across `.await`)
+    let (existing, all_manifests) = {
+        let cat = catalog
+            .lock()
+            .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
+        cat.record_backup(
+            &cfg.storage.target_id,
+            &uploaded.archive_rel_path,
+            &manifest,
+        )?;
+        cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "backup.complete",
+            format!(
+                "{} {} uploaded ({} B, worm={:?})",
+                manifest.database_name,
+                manifest.backup_kind.as_str(),
+                manifest.archive_size_bytes,
+                honest_worm
+            ),
+        ))?;
+        let rows = cat.list_backups(Some(&manifest.database_name), 10_000)?;
+        let manifests: Vec<BackupManifest> = rows.iter().map(|r| r.manifest.clone()).collect();
+        (rows, manifests)
+    };
 
     // 8. Dependency- & WORM-aware retention sweep
-    let existing = catalog.list_backups(Some(&manifest.database_name), 10_000)?;
-    let all_manifests: Vec<BackupManifest> = existing.iter().map(|r| r.manifest.clone()).collect();
     let policy = RetentionPolicy {
         retention_days: cfg.storage.retention_days,
         worm_lock_days: cfg.storage.worm_lock_days,
@@ -354,7 +361,7 @@ pub async fn execute_automated_restore_test(
     cfg: &DaemonConfig,
     backend: &dyn StorageBackend,
     archiver: &SevenZipArchiver,
-    catalog: &CatalogStore,
+    catalog: &Mutex<CatalogStore>,
     database_name: &str,
     archive_password: Option<&SecretString>,
 ) -> Result<RestoreTestRecord, PipelineError> {
@@ -406,12 +413,17 @@ pub async fn execute_automated_restore_test(
         ),
     };
 
-    catalog.record_restore_test(&rec)?;
-    catalog.record_audit_event(&AuditEvent::success(
-        op_id,
-        "restore_test.complete",
-        rec.summary.clone(),
-    ))?;
+    {
+        let cat = catalog
+            .lock()
+            .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
+        cat.record_restore_test(&rec)?;
+        cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "restore_test.complete",
+            rec.summary.clone(),
+        ))?;
+    }
 
     Ok(rec)
 }
@@ -487,7 +499,7 @@ mod tests {
         cfg.storage.smb_unc = None;
 
         let backend = LocalStorageBackend::new_simulated_worm(&nas_dir).unwrap();
-        let catalog = CatalogStore::open_in_memory().unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
         let producer = MockProducer {
             payload: b"PIPE-TEST-MSSQL-BACKUP".repeat(256),
         };
@@ -538,7 +550,7 @@ mod tests {
         assert!(rec.checkdb_passed);
         assert_eq!(rec.files_restored, 1);
 
-        let recorded = catalog.list_restore_tests(5).unwrap();
+        let recorded = catalog.lock().unwrap().list_restore_tests(5).unwrap();
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].passed);
     }
@@ -592,7 +604,7 @@ mod tests {
         };
         let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
         let backend = LocalStorageBackend::new(dir.path().join("nas")).unwrap();
-        let catalog = CatalogStore::open_in_memory().unwrap();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
         assert!(matches!(
             execute_automated_restore_test(&cfg, &backend, &archiver, &catalog, "UnknownDB", None)
                 .await,

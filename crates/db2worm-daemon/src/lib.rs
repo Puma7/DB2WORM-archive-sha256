@@ -1,5 +1,7 @@
 pub mod config;
+pub mod executor;
 pub mod pipeline;
+pub mod producers;
 pub mod scheduler;
 pub mod service;
 pub mod web;
@@ -16,12 +18,15 @@ use tokio::sync::watch;
 use tracing::info;
 
 pub use config::{
-    ConfigError, DaemonConfig, OperatingMode, ScheduleConfig, StorageTargetConfig, Theme,
+    ConfigError, DaemonConfig, DatabaseTargetConfig, OperatingMode, ScheduleConfig,
+    StorageTargetConfig, Theme,
 };
+pub use executor::{ActionRunSummary, execute_scheduled_action};
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, PipelineError, ProducedBackup, check_network_gate,
     execute_automated_restore_test, execute_backup_pipeline, open_configured_storage,
 };
+pub use producers::{MsSqlBackupProducer, PostgresBackupProducer, build_producer};
 pub use scheduler::{
     CutoverError, CutoverPhase, CutoverPreconditions, CutoverStateMachine,
     MIN_FOREIGN_QUIET_MINUTES, ScheduledAction, due_actions_at,
@@ -81,21 +86,24 @@ pub async fn run_daemon_server(
                         continue;
                     }
                     last_tick_key = Some(key);
-                    let actions = sched_state
+                    let cfg_snap = sched_state
                         .config
                         .lock()
-                        .map(|c| due_actions_at(&c.schedule, c.mode, now))
+                        .map(|c| c.clone())
                         .unwrap_or_default();
-                    if !actions.is_empty() {
-                        let tick_op = OperationId::new();
-                        info!(operation_id = %tick_op, ?actions, "Scheduled backup actions due");
-                        if let Ok(cat) = sched_state.catalog.lock() {
-                            let _ = cat.record_audit_event(&AuditEvent::success(
-                                tick_op,
-                                "scheduler.due",
-                                format!("Due actions: {actions:?}"),
-                            ));
-                        }
+                    let actions = due_actions_at(&cfg_snap.schedule, cfg_snap.mode, now);
+                    for action in actions {
+                        info!(?action, "Dispatching scheduled backup action");
+                        let summary =
+                            execute_scheduled_action(&cfg_snap, &sched_state.catalog, action).await;
+                        info!(
+                            operation_id = %summary.operation_id,
+                            ?action,
+                            succeeded = summary.succeeded_dbs.len(),
+                            failed = summary.failed_dbs.len(),
+                            alert = %summary.alert_decision,
+                            "Scheduled action finished"
+                        );
                     }
                 }
                 _ = sched_shutdown.changed() => {

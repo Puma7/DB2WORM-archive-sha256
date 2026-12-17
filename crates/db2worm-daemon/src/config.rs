@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use db2worm_core::{Locale, NetworkProfile};
+use db2worm_core::{DatabaseEngine, Locale, NetworkProfile};
 use db2worm_notify::NotifyConfig;
 use db2worm_storage::NasVendorProfile;
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,31 @@ impl Default for StorageTargetConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseTargetConfig {
+    pub name: String,
+    pub engine: DatabaseEngine,
+    pub host: String,
+    pub port: Option<u16>,
+    /// Optional MS SQL named instance (e.g., `WAWI` for `MSSQL$WAWI`).
+    pub instance_name: Option<String>,
+    pub username: Option<String>,
+    /// Environment variable name holding the database password (never store plaintext passwords in TOML).
+    pub password_env: Option<String>,
+    /// Use Windows Integrated Authentication (SSPI) for MS SQL Server.
+    #[serde(default)]
+    pub windows_auth: bool,
+    /// Enable SQL Server native backup compression (default `false` so 7-Zip performs single-pass compression).
+    #[serde(default)]
+    pub sql_compress: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub bind_addr: String,
@@ -136,6 +161,8 @@ pub struct DaemonConfig {
     pub network_profile: NetworkProfile,
     pub tailscale_target_ip: Option<String>,
     pub storage: StorageTargetConfig,
+    #[serde(default)]
+    pub databases: Vec<DatabaseTargetConfig>,
     pub schedule: ScheduleConfig,
     pub notify: NotifyConfig,
 }
@@ -153,6 +180,7 @@ impl Default for DaemonConfig {
             network_profile: NetworkProfile::TailscaleStrict,
             tailscale_target_ip: Some("100.64.0.10".to_string()),
             storage: StorageTargetConfig::default(),
+            databases: Vec::new(),
             schedule: ScheduleConfig::default(),
             notify: NotifyConfig {
                 reminder_hours: db2worm_notify::DEFAULT_REMINDER_HOURS,
@@ -212,6 +240,21 @@ impl DaemonConfig {
             return Err(ConfigError::Validation(
                 "restore_test_weekday must be 1 (Mon) .. 7 (Sun)".to_string(),
             ));
+        }
+        for db in &self.databases {
+            if db.name.trim().is_empty() || db.host.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "database name and host must not be empty".to_string(),
+                ));
+            }
+            if db.engine == DatabaseEngine::PostgreSql
+                && db.username.as_deref().is_none_or(|u| u.trim().is_empty())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "PostgreSQL database '{}' requires a non-empty username",
+                    db.name
+                )));
+            }
         }
         Ok(())
     }
