@@ -374,6 +374,29 @@ mod tests {
             vec!["full.bak", "log_quiet_1.trn", "log_quiet_2.trn"]
         );
         assert_eq!(plan.covered_until_utc, utc(1, 25));
+
+        // Stale quiet log at exact FULL finish timestamp (`120..120`, `utc(1, 5)`) MUST be skipped
+        // without falsely triggering `LogGapDetected` when `target_utc = None`!
+        let mut with_stale = headers;
+        with_stale.push(hdr(
+            "stale_quiet.trn",
+            BackupKind::Log,
+            120,
+            120,
+            utc(1, 5),
+            "g-stale",
+            None,
+        ));
+        let full_quiet_plan = resolve_restore_chain(&with_stale, None).unwrap();
+        let full_names: Vec<&str> = full_quiet_plan
+            .steps
+            .iter()
+            .map(|s| s.file_path.as_str())
+            .collect();
+        assert_eq!(
+            full_names,
+            vec!["full.bak", "log_quiet_1.trn", "log_quiet_2.trn"]
+        );
     }
 
     #[test]
