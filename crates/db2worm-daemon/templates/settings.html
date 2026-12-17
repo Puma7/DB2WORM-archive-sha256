@@ -76,6 +76,76 @@
 </div>
 
 <div class="card">
+  <h3>{{ heading_databases }}</h3>
+  {% if configured_databases.is_empty() %}
+    <p class="muted">No database targets configured yet. Add an MS SQL or PostgreSQL database below.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Engine</th>
+        <th>Host / Instance</th>
+        <th>Auth</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for db in configured_databases %}
+      <tr>
+        <td><strong>{{ db.name }}</strong></td>
+        <td>{{ db.engine }}</td>
+        <td>{{ db.endpoint }}</td>
+        <td>{{ db.auth }}</td>
+        <td>
+          <form method="post" action="/settings/databases/remove" style="margin:0;">
+            <input type="hidden" name="name" value="{{ db.name }}">
+            <button type="submit">{{ btn_remove }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <form method="post" action="/settings/databases/add" style="margin-top:1rem;">
+    <div class="grid">
+      <div>
+        <label>Database Name<br><input type="text" name="name" placeholder="eazybusiness" required></label>
+      </div>
+      <div>
+        <label>Engine<br>
+          <select name="engine">
+            <option value="mssql">Microsoft SQL Server</option>
+            <option value="postgresql">PostgreSQL</option>
+          </select>
+        </label>
+      </div>
+      <div>
+        <label>Host<br><input type="text" name="host" value="127.0.0.1" required></label>
+      </div>
+      <div>
+        <label>Port (optional)<br><input type="number" name="port" min="1" max="65535" placeholder="1433 / 5432"></label>
+      </div>
+      <div>
+        <label>MS SQL Instance (optional)<br><input type="text" name="instance_name" placeholder="WAWI"></label>
+      </div>
+      <div>
+        <label>Username (SQL / Postgres)<br><input type="text" name="username" placeholder="postgres"></label>
+      </div>
+      <div>
+        <label>Password Env Var (never plaintext)<br><input type="text" name="password_env" placeholder="DB2WORM_DB_PASSWORD"></label>
+      </div>
+    </div>
+    <p style="margin-top:0.5rem;">
+      <label><input type="checkbox" name="windows_auth" value="true" checked> Use Windows Integrated Auth (MS SQL SSPI)</label>
+    </p>
+    <button type="submit">{{ btn_add_db }}</button>
+  </form>
+</div>
+
+<div class="card">
   <h3>{{ heading_actions }}</h3>
   <div style="display:flex; gap:0.75rem; flex-wrap:wrap;">
     <form method="post" action="/actions/backup-now">

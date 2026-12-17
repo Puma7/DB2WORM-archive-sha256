@@ -4,8 +4,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
-    DaemonConfig, OperatingMode, ScheduledAction, execute_scheduled_action, render_systemd_unit,
-    render_windows_service_commands, run_daemon_server, service::start_windows_service,
+    CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, execute_scheduled_action,
+    render_systemd_unit, render_windows_service_commands, run_daemon_server, run_doctor,
+    service::start_windows_service,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -45,6 +46,15 @@ enum Commands {
         /// Action to execute: `full`, `diff`, `log`, or `restore-test`.
         #[arg(long, default_value = "full")]
         action: String,
+    },
+    /// Runs a non-destructive pre-flight audit of all 6 DB2WORM security & reliability barriers.
+    Doctor {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Prints a hardened Linux systemd unit file for `db2wormd`.
     PrintSystemd {
@@ -150,6 +160,36 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                     "{} database action(s) failed (operation_id={})",
                     summary.failed_dbs.len(),
                     summary.operation_id
+                )
+                .into());
+            }
+            Ok(())
+        }
+        Commands::Doctor {
+            config: cfg_path,
+            lang,
+            json,
+        } => {
+            let cfg = DaemonConfig::load(&cfg_path)?;
+            let locale = Locale::parse_or_default(&lang);
+            let report = run_doctor(&cfg, locale).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("DB2WORM Doctor (operation_id={})", report.operation_id);
+                for check in &report.checks {
+                    let badge = match check.status {
+                        CheckStatus::Ok => "[OK]  ",
+                        CheckStatus::Warn => "[WARN]",
+                        CheckStatus::Fail => "[FAIL]",
+                    };
+                    println!("  {badge} {:<14} {}", check.name, check.detail);
+                }
+            }
+            if !report.passed {
+                return Err(format!(
+                    "One or more doctor checks failed (operation_id={})",
+                    report.operation_id
                 )
                 .into());
             }
@@ -792,6 +832,53 @@ mod tests {
             .await
             .unwrap();
         assert!(cutover_ok.contains("Production mode activated cleanly"));
+
+        // POST /settings/databases/add & /remove persist database targets cleanly!
+        let add_bad_pg = client
+            .post(format!("{base}/settings/databases/add"))
+            .form(&[
+                ("name", "shop_pg"),
+                ("engine", "postgresql"),
+                ("host", "127.0.0.1"),
+                ("username", ""),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(add_bad_pg.contains("Rejected database target"));
+
+        let add_ok = client
+            .post(format!("{base}/settings/databases/add"))
+            .form(&[
+                ("name", "eazybusiness"),
+                ("engine", "mssql"),
+                ("host", "127.0.0.1"),
+                ("instance_name", "WAWI"),
+                ("windows_auth", "true"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(add_ok.contains("Saved database target"));
+        assert!(add_ok.contains("eazybusiness"));
+        assert!(add_ok.contains(r"127.0.0.1\WAWI"));
+
+        let removed = client
+            .post(format!("{base}/settings/databases/remove"))
+            .form(&[("name", "eazybusiness")])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(removed.contains("Removed database target"));
 
         let unit = render_systemd_unit(
             std::path::Path::new("/usr/local/bin/db2wormd"),

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [1.0.0-rc.1] - 2026-12-16
 
 ### Added
+- **Hardening, Web UI DB Management & Doctor CLI (`db2worm-db-mssql`, `db2worm-daemon`):**
+  - Added MS SQL readiness guard (`evaluate_database_readiness`: catches offline DBs, `SIMPLE` recovery model on `LOG` backups, and pseudo-simple databases before `DIFF`/`LOG`) and bounded weekly-slice `msdb` history cleanup (`plan_msdb_weekly_slices` + `MsSqlClient::cleanup_msdb_history_weekly`).
+  - Added automatic `pg_dumpall --globals-only` cluster roles/tablespaces export inside `PostgresBackupProducer`.
+  - Added browser-based database target management (`POST /settings/databases/add` & `/remove`) in the embedded Web UI plus the non-destructive `db2wormd doctor` 6-barrier pre-flight diagnostic CLI (strictly redacting secret values).
 - **Live Multi-DB Execution, Producers & Guided Cutover (`db2worm-daemon`):**
   - Added backward-compatible `[[databases]]` target configuration (`DatabaseTargetConfig`) supporting live **Microsoft SQL Server** (`MsSqlBackupProducer` with Windows Integrated Auth / SQL Login + foreign-backup warning + `BACKUP`/`VERIFYONLY`/`HEADERONLY`) and **PostgreSQL** (`PostgresBackupProducer` via `pg_dump -Fc -Z 0` + `pg_restore --list`, env-only `PGPASSWORD`).
   - Wired the daemon background scheduler, `db2wormd run-once --action full|diff|log|restore-test` CLI, and interactive Web UI actions (`POST /actions/backup-now`, `POST /actions/restore-test`, and guided `POST /actions/cutover` enforcing `CutoverStateMachine`) directly to `execute_scheduled_action` with `db2worm-notify` deduplicated alerting, automatic `ALL CLEAR` recovery, and Dead-Man's-Switch pings.

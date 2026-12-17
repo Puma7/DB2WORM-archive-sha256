@@ -50,6 +50,9 @@ cargo run -p db2worm-cli -- self-test
 cargo run -p db2worm-daemon -- init-config --output .\db2worm.toml
 cargo run -p db2worm-daemon -- serve --config .\db2worm.toml
 
+# Run non-destructive 6-barrier pre-flight diagnostic (no secrets ever printed)
+cargo run -p db2worm-daemon -- doctor --config .\db2worm.toml
+
 # Trigger a single immediate backup or automated restore test from CLI (prints JSON report)
 cargo run -p db2worm-daemon -- run-once --config .\db2worm.toml --action full
 cargo run -p db2worm-daemon -- run-once --config .\db2worm.toml --action restore-test

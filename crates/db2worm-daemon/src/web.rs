@@ -11,15 +11,15 @@ use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogStore, compute_storage_forecast};
 use db2worm_core::{
-    AuditEvent, BackupKind, GIB, Locale, OperationId, SecretString, WormProtectionLevel,
-    sanitize_identifier,
+    AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, OperationId, SecretString,
+    WormProtectionLevel, sanitize_identifier,
 };
 use db2worm_db_mssql::{BackupHeaderInfo, quote_ident, quote_literal, resolve_restore_chain};
 use db2worm_restore::reconstruct_all_timelines;
 use db2worm_storage::{join_rel, normalize_rel_path, run_worm_probe};
 use serde::Deserialize;
 
-use crate::config::{DaemonConfig, OperatingMode, Theme};
+use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme};
 use crate::executor::execute_scheduled_action;
 use crate::pipeline::open_configured_storage;
 use crate::scheduler::{CutoverPreconditions, CutoverStateMachine, ScheduledAction};
@@ -58,6 +58,30 @@ pub struct SettingsForm {
     pub full_minute_utc: u32,
     pub log_interval_minutes: u32,
     pub recovery_key_confirmed: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddDatabaseForm {
+    pub name: String,
+    pub engine: String,
+    pub host: String,
+    pub port: Option<String>,
+    pub instance_name: Option<String>,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    pub windows_auth: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemoveDatabaseForm {
+    pub name: String,
+}
+
+struct ConfiguredDbView {
+    name: String,
+    engine: String,
+    endpoint: String,
+    auth: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,14 +265,18 @@ struct SettingsTemplate {
     current_path: String,
     page_title: String,
     heading_settings: String,
+    heading_databases: String,
     heading_actions: String,
     heading_cutover: String,
     btn_save: String,
+    btn_add_db: String,
+    btn_remove: String,
     btn_backup_now: String,
     btn_restore_test: String,
     btn_reconstruct: String,
     btn_worm_probe: String,
     btn_cutover: String,
+    configured_databases: Vec<ConfiguredDbView>,
     status_message: String,
     status_is_error: bool,
     cfg_locale: String,
@@ -273,6 +301,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/history", get(history_handler))
         .route("/settings", get(settings_handler))
         .route("/settings/save", post(save_settings_handler))
+        .route("/settings/databases/add", post(add_database_handler))
+        .route("/settings/databases/remove", post(remove_database_handler))
         .route("/actions/backup-now", post(backup_now_action_handler))
         .route("/actions/restore-test", post(restore_test_action_handler))
         .route("/actions/reconstruct", post(reconstruct_action_handler))
@@ -733,6 +763,137 @@ async fn save_settings_handler(
     }
 }
 
+async fn add_database_handler(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<AddDatabaseForm>,
+) -> impl IntoResponse {
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let engine = if form.engine.eq_ignore_ascii_case("postgresql")
+        || form.engine.eq_ignore_ascii_case("postgres")
+    {
+        DatabaseEngine::PostgreSql
+    } else {
+        DatabaseEngine::MsSql
+    };
+    let port = form
+        .port
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u16>().ok());
+    let clean_opt =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let target = DatabaseTargetConfig {
+        name: form.name.trim().to_string(),
+        engine,
+        host: form.host.trim().to_string(),
+        port,
+        instance_name: clean_opt(form.instance_name),
+        username: clean_opt(form.username),
+        password_env: clean_opt(form.password_env),
+        windows_auth: engine == DatabaseEngine::MsSql
+            && form
+                .windows_auth
+                .as_deref()
+                .is_some_and(|v| v == "true" || v == "on" || v == "1"),
+        sql_compress: false,
+        enabled: true,
+    };
+
+    let mut candidate = current.clone();
+    candidate
+        .databases
+        .retain(|d| !d.name.eq_ignore_ascii_case(&target.name));
+    candidate.databases.push(target.clone());
+
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            if let Ok(mut guard) = state.config.lock() {
+                *guard = candidate.clone();
+            }
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "databases.add",
+                    format!("Configured {:?} database '{}'", target.engine, target.name),
+                ));
+            }
+            render_settings_page(
+                &candidate,
+                &state.config_path,
+                candidate.locale,
+                candidate.theme,
+                format!("Saved database target '{}' (op={op_id}).", target.name),
+                false,
+            )
+        }
+        Err(err) => {
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "databases.add",
+                    "E_DB_CONFIG",
+                    err.to_string(),
+                ));
+            }
+            render_settings_page(
+                &current,
+                &state.config_path,
+                current.locale,
+                current.theme,
+                format!("Rejected database target: {err} (op={op_id})"),
+                true,
+            )
+        }
+    }
+}
+
+async fn remove_database_handler(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<RemoveDatabaseForm>,
+) -> impl IntoResponse {
+    let op_id = OperationId::new();
+    let mut candidate = state.config_snapshot();
+    let name = form.name.trim().to_string();
+    let before = candidate.databases.len();
+    candidate
+        .databases
+        .retain(|d| !d.name.eq_ignore_ascii_case(&name));
+    let removed = before.saturating_sub(candidate.databases.len());
+
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            if let Ok(mut guard) = state.config.lock() {
+                *guard = candidate.clone();
+            }
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "databases.remove",
+                    format!("Removed {removed} database target(s) matching '{name}'"),
+                ));
+            }
+            render_settings_page(
+                &candidate,
+                &state.config_path,
+                candidate.locale,
+                candidate.theme,
+                format!("Removed database target '{name}' (op={op_id})."),
+                false,
+            )
+        }
+        Err(err) => render_settings_page(
+            &candidate,
+            &state.config_path,
+            candidate.locale,
+            candidate.theme,
+            format!("Failed to update config: {err} (op={op_id})"),
+            true,
+        ),
+    }
+}
+
 async fn backup_now_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = state.config_snapshot();
     let action = match cfg.mode {
@@ -1022,9 +1183,12 @@ fn render_settings_page(
 
     let (
         heading_settings,
+        heading_databases,
         heading_actions,
         heading_cutover,
         btn_save,
+        btn_add_db,
+        btn_remove,
         btn_backup_now,
         btn_restore_test,
         btn_reconstruct,
@@ -1033,9 +1197,12 @@ fn render_settings_page(
     ) = match locale {
         Locale::En => (
             "Settings & Service Setup",
+            "Configured Database Targets",
             "Maintenance & Manual Actions",
             "Guided Test -> Production Cutover",
             "Save Settings",
+            "Add / Update Database",
+            "Remove",
             "Run Backup Now",
             "Run Restore Test",
             "Reconstruct Catalog from NAS",
@@ -1044,9 +1211,12 @@ fn render_settings_page(
         ),
         Locale::De => (
             "Einstellungen & Dienst-Einrichtung",
+            "Konfigurierte Datenbankziele",
             "Wartung & Manuelle Aktionen",
             "Geführte Test -> Produktion-Umstellung",
             "Einstellungen speichern",
+            "Datenbank hinzufügen / aktualisieren",
+            "Entfernen",
             "Backup jetzt starten",
             "Restore-Test starten",
             "Katalog vom NAS rekonstruieren",
@@ -1054,6 +1224,33 @@ fn render_settings_page(
             "Produktionsbetrieb aktivieren",
         ),
     };
+
+    let configured_databases: Vec<ConfiguredDbView> = cfg
+        .databases
+        .iter()
+        .map(|d| {
+            let endpoint = match (&d.instance_name, d.port) {
+                (Some(inst), _) => format!("{}\\{inst}", d.host),
+                (None, Some(p)) => format!("{}:{p}", d.host),
+                (None, None) => d.host.clone(),
+            };
+            let auth = if d.windows_auth {
+                "Windows Integrated (SSPI)".to_string()
+            } else {
+                format!(
+                    "User: {} (env: {})",
+                    d.username.as_deref().unwrap_or("—"),
+                    d.password_env.as_deref().unwrap_or("DB2WORM_DB_PASSWORD")
+                )
+            };
+            ConfiguredDbView {
+                name: d.name.clone(),
+                engine: format!("{:?}", d.engine),
+                endpoint,
+                auth,
+            }
+        })
+        .collect();
 
     let cfg_mode = match cfg.mode {
         OperatingMode::Test => "test",
@@ -1073,14 +1270,18 @@ fn render_settings_page(
         current_path: "/settings".to_string(),
         page_title: "Settings".to_string(),
         heading_settings: heading_settings.to_string(),
+        heading_databases: heading_databases.to_string(),
         heading_actions: heading_actions.to_string(),
         heading_cutover: heading_cutover.to_string(),
         btn_save: btn_save.to_string(),
+        btn_add_db: btn_add_db.to_string(),
+        btn_remove: btn_remove.to_string(),
         btn_backup_now: btn_backup_now.to_string(),
         btn_restore_test: btn_restore_test.to_string(),
         btn_reconstruct: btn_reconstruct.to_string(),
         btn_worm_probe: btn_worm_probe.to_string(),
         btn_cutover: btn_cutover.to_string(),
+        configured_databases,
         status_message,
         status_is_error,
         cfg_locale: cfg.locale.code().to_string(),

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod doctor;
 pub mod executor;
 pub mod pipeline;
 pub mod producers;
@@ -21,6 +22,7 @@ pub use config::{
     ConfigError, DaemonConfig, DatabaseTargetConfig, OperatingMode, ScheduleConfig,
     StorageTargetConfig, Theme,
 };
+pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{ActionRunSummary, execute_scheduled_action};
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, PipelineError, ProducedBackup, check_network_gate,
