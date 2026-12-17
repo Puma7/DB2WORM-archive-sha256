@@ -336,6 +336,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/actions/cutover", post(cutover_action_handler))
         .route("/export/backups.csv", get(export_backups_csv))
         .route("/export/config.toml", get(export_config_toml))
+        .route("/export/restore-tests.json", get(export_restore_tests_json))
         .route("/health", get(health_handler))
         .with_state(state)
 }
@@ -1470,6 +1471,25 @@ async fn export_config_toml(State(state): State<Arc<AppState>>) -> impl IntoResp
             (
                 header::CONTENT_DISPOSITION,
                 "attachment; filename=\"db2worm.toml\"",
+            ),
+        ],
+        body,
+    )
+}
+
+async fn export_restore_tests_json(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let tests = state
+        .catalog
+        .lock()
+        .map(|c| c.list_restore_tests(1_000).unwrap_or_default())
+        .unwrap_or_default();
+    let body = serde_json::to_string_pretty(&tests).unwrap_or_else(|_| "[]".to_string());
+    (
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"db2worm-restore-tests.json\"",
             ),
         ],
         body,

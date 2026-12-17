@@ -768,6 +768,16 @@ mod tests {
             .unwrap();
         assert!(toml_exp.contains("bind_addr"));
 
+        let restore_json = client
+            .get(format!("{base}/export/restore-tests.json"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(restore_json.trim().starts_with('['));
+
         let health = client
             .get(format!("{base}/health"))
             .send()
