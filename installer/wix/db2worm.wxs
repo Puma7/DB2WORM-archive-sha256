@@ -2,7 +2,7 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package
       Name="DB2WORM Immutable Database Backup"
-      Manufacturer="Puma7 (DB2WORM Open Source)"
+      Manufacturer="Puma7 (DB2WORM)"
       Version="$(var.ProductVersion)"
       UpgradeCode="9F38A6C2-7D1E-4C4B-9D8A-1C42F6E71204"
       Scope="perMachine">

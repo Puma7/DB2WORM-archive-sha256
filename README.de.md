@@ -7,7 +7,7 @@
     <img src="https://github.com/Puma7/DB2WORM/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/license-MIT-10b981.svg" alt="MIT Lizenz" />
+    <img src="https://img.shields.io/badge/lizenz-PolyForm%20Noncommercial%201.0.0-f59e0b.svg" alt="PolyForm Noncommercial 1.0.0 (Source Available)" />
   </a>
   <img src="https://img.shields.io/badge/rust-100%25%20safe%20(%23!%5Bforbid(unsafe__code)%5D)-ea580c.svg" alt="100% Safe Rust" />
   <img src="https://img.shields.io/badge/coverage-%E2%89%A595%25%20Kernlogik-059669.svg" alt="Testabdeckung >= 95%" />
@@ -30,9 +30,9 @@
 > ### Kernversprechen
 > **Jederzeit — mit automatisiertem Nachweis — genau wissen, bis zu welchem Zeitpunkt sich die eigenen Datenbanken tatsächlich wiederherstellen lassen, unveränderlich gespeichert auf eigener Hardware ohne Cloud-Abo.**
 
-**DB2WORM** ist ein kompakter, gehärteter Open-Source-Backup-Client in **100 % sicherem Rust** für **Microsoft SQL Server** und **PostgreSQL**, entwickelt für **WORM-fähige NAS- und S3-Speicher** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi ENAS, TrueNAS, generisches SMB3 oder lokale/USB-Laufwerke) über **Tailscale** oder ein abgeschottetes **Offline-LAN**.
+**DB2WORM** ist ein kompakter, gehärteter **Source-Available**-Backup-Client in **100 % sicherem Rust** für **Microsoft SQL Server** und **PostgreSQL**, entwickelt für **WORM-fähige NAS- und S3-Speicher** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi ENAS, TrueNAS, generisches SMB3 oder lokale/USB-Laufwerke) über **Tailscale** oder ein abgeschottetes **Offline-LAN**.
 
-Kein Cloud-Abo. Keine permanent gemounteten Netzlaufwerke. Kein proprietäres Containerformat. Einfach ein kleiner, robuster Hintergrunddienst, den man einmal einrichtet und dem man im Notfall vertrauen kann.
+Kein Cloud-Zwang. Keine permanent gemounteten Netzlaufwerke. Kein proprietäres Containerformat. Einfach ein kleiner, robuster Hintergrunddienst, den man einmal einrichtet und dem man im Notfall vertrauen kann.
 
 ---
 
@@ -171,6 +171,7 @@ Alle 7 Phasen aus [docs/MASTERPLAN.md](docs/MASTERPLAN.md) sind vollständig umg
 
 ## Lizenz & Beiträge
 
-- **Lizenz:** [MIT-Lizenz](LICENSE) (`Copyright (c) 2026 Puma7`).
+- **Source-Available-Lizenz (kostenlos privat & zum Testen):** [PolyForm Noncommercial License 1.0.0](LICENSE) (`Copyright (c) 2026 Puma7`) — kostenlos für private Nutzung, nicht-kommerzielle Tests, Forschung, Bildung und gemeinnützige Organisationen.
+- **Kommerzielle Lizenz (5 €/Monat pro Firma):** Für gewerbliche / geschäftliche Nutzung in Unternehmen ist eine kommerzielle Lizenz erforderlich — siehe [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
 - **Beiträge:** Externe Beiträge werden **ausschließlich als GitHub Issues** angenommen (Fehlerberichte, Funktionswünsche und Architekturvorschläge) — siehe [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Sicherheit:** Sicherheitslücken bitte vertraulich über GitHub Security Advisories melden — siehe [SECURITY.md](SECURITY.md).

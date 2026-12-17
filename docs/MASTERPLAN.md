@@ -1,8 +1,8 @@
-# Masterplan: `DB2WORM` — Open-Source Rust Backup Client for MS SQL & PostgreSQL on WORM Storage
+# Masterplan: `DB2WORM` — Source-Available Rust Backup Client for MS SQL & PostgreSQL on WORM Storage
 
 > **Project:** `DB2WORM` (`db2wormd`, `db2worm-watch`, `db2worm-restore`)
 > **Repository:** <https://github.com/Puma7/DB2WORM>
-> **License:** **MIT** (100% Open Source; external contributions via GitHub Issues only — see [CONTRIBUTING.md](../CONTRIBUTING.md))
+> **License:** **Source Available** — [PolyForm Noncommercial License 1.0.0](../LICENSE) (free for private use & testing) + Commercial License (**€5/month per company**, see [COMMERCIAL-LICENSE.md](../COMMERCIAL-LICENSE.md)); external contributions via GitHub Issues only — see [CONTRIBUTING.md](../CONTRIBUTING.md)
 > **Language:** English (`en`) primary, German (`de`) secondary/fallback
 > **Core Promise:** *"Always know — with automated proof — the exact point in time your databases can actually be restored to, stored immutably on your own hardware without cloud lock-in."*
 

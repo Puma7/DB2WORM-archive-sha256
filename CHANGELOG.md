@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Licensing
+- Switched DB2WORM to a **Source-Available** dual-licensing model: [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`, free for personal/private use, testing, research, education, and noncommercial organizations) paired with a commercial license draft (**€5/month per company / legal entity**, see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
+
 ### Security & Fixes (Block 5 — Daemon, Scheduler, Cutover, Web UI Security, Packaging & Native Integration)
 - **Web UI Security, CSRF, Auth & Atomic Config Writes (`#47`, `#32`, `#33`, `#61`):**
   - Enforced `Sec-Fetch-Site` / `Origin` checks and per-session `csrf_token` validation on all 8 mutating POST routes, plus constant-time `DB2WORM_ADMIN_TOKEN` bearer/header authentication (mandatory when binding any non-loopback address), and made `DaemonConfig::save` atomic (`temp` + `sync_all` + `rename`).
