@@ -53,7 +53,10 @@ pub use scheduler::{
     MIN_FOREIGN_QUIET_MINUTES, ScheduledAction, due_actions_at, due_actions_in_range,
     next_due_action_after, validate_action_for_mode,
 };
-pub use service::{WINDOWS_SERVICE_NAME, render_systemd_unit, render_windows_service_commands};
+pub use service::{
+    WINDOWS_SERVICE_NAME, append_service_log, classify_service_error_win32, render_systemd_unit,
+    render_windows_service_commands, service_log_path_for_config,
+};
 pub use standby::{
     HostHealthSnapshot, StandbyRestorePlan, build_standby_restore_plan,
     collect_host_health_snapshot, resolve_script_invocation, run_custom_os_script,
@@ -196,7 +199,18 @@ impl JobCoordinator {
 pub async fn run_daemon_server(
     cfg_path: PathBuf,
     op_id: OperationId,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_daemon_server_with_ready(cfg_path, op_id, shutdown_rx, None).await
+}
+
+/// Same as `run_daemon_server`, invoking `on_ready` only AFTER config validation, SQLite catalog
+/// open, and `TcpListener::bind` succeed (used by the Windows SCM `StartPending -> Running` transition).
+pub async fn run_daemon_server_with_ready(
+    cfg_path: PathBuf,
+    op_id: OperationId,
     mut shutdown_rx: watch::Receiver<bool>,
+    on_ready: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg_path.is_file() {
         return Err(format!(
@@ -206,7 +220,13 @@ pub async fn run_daemon_server(
         )
         .into());
     }
-    let cfg = DaemonConfig::load(&cfg_path)?;
+    let mut cfg = DaemonConfig::load(&cfg_path)?;
+    // Anchor relative data_dir against the config directory so Windows Services never write into System32.
+    if cfg.data_dir.is_relative()
+        && let Some(parent) = config::non_empty_parent(&cfg_path)
+    {
+        cfg.data_dir = parent.join(&cfg.data_dir);
+    }
 
     // Require an explicit admin token before exposing the Web UI on any non-loopback address (#47).
     let admin_token = std::env::var("DB2WORM_ADMIN_TOKEN")
@@ -272,7 +292,14 @@ pub async fn run_daemon_server(
     });
 
     let router = build_router(Arc::clone(&state));
-    let listener = TcpListener::bind(&bind_addr).await?;
+    let listener = TcpListener::bind(&bind_addr).await.map_err(|err| {
+        format!(
+            "Failed to bind Web UI on '{bind_addr}' (is another db2wormd instance already running on this port?): {err}"
+        )
+    })?;
+    if let Some(ready_cb) = on_ready {
+        ready_cb();
+    }
     info!(operation_id = %op_id, addr = %bind_addr, "DB2WORM local Web UI listening");
     println!("DB2WORM Web UI listening at http://{bind_addr}");
 

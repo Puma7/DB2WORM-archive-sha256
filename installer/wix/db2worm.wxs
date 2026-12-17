@@ -70,18 +70,16 @@
       </Component>
     </ComponentGroup>
 
-    <!-- Restrict C:\ProgramData\DB2WORM exclusively to Administrators and SYSTEM (no BUILTIN\Users write, #46) -->
+    <!-- Restrict C:\ProgramData\DB2WORM exclusively to SYSTEM (SY) and Built-in Administrators (BA) via language-independent SDDL (#46) -->
     <Component Id="DataDirComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01005">
       <CreateFolder>
-        <util:PermissionEx User="Administrators" GenericAll="yes" />
-        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+        <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
       </CreateFolder>
     </Component>
 
     <Component Id="StateDirComponent" Directory="STATEDIR" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01006">
       <CreateFolder>
-        <util:PermissionEx User="Administrators" GenericAll="yes" />
-        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+        <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
       </CreateFolder>
     </Component>
 
