@@ -176,7 +176,11 @@ pub(crate) fn normalize_mount_string(raw: &str) -> String {
 pub fn atomic_replace_file(tmp: &Path, dest: &Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
-        std::fs::rename(tmp, dest)
+        if let Err(err) = std::fs::rename(tmp, dest) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(err);
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {

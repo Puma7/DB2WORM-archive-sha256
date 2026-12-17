@@ -29,9 +29,9 @@ pub fn compute_storage_forecast_from_samples(
     now_utc: DateTime<Utc>,
 ) -> StorageForecast {
     let free_bytes = quota_bytes.saturating_sub(used_bytes);
-    let usage_percent = used_bytes
+    let usage_percent = u128::from(used_bytes)
         .saturating_mul(100)
-        .checked_div(quota_bytes)
+        .checked_div(u128::from(quota_bytes))
         .map_or(100, |pct| u8::try_from(pct.min(100)).unwrap_or(100));
 
     let now_epoch = now_utc.timestamp();

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -30,9 +30,9 @@ fn validate_manifest_byte_len(len: usize, path: &str) -> Result<(), StorageError
     Ok(())
 }
 
-fn active_part_registry() -> &'static Mutex<HashSet<String>> {
-    static REGISTRY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
+fn active_part_registry() -> &'static Mutex<HashMap<String, usize>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 struct ActivePartGuard {
@@ -42,7 +42,7 @@ struct ActivePartGuard {
 impl ActivePartGuard {
     fn register(rel_path: String) -> Self {
         if let Ok(mut guard) = active_part_registry().lock() {
-            guard.insert(rel_path.clone());
+            *guard.entry(rel_path.clone()).or_insert(0) += 1;
         }
         Self { rel_path }
     }
@@ -50,8 +50,14 @@ impl ActivePartGuard {
 
 impl Drop for ActivePartGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = active_part_registry().lock() {
-            guard.remove(&self.rel_path);
+        if let Ok(mut guard) = active_part_registry().lock()
+            && let Some(count) = guard.get_mut(&self.rel_path)
+        {
+            if *count <= 1 {
+                guard.remove(&self.rel_path);
+            } else {
+                *count -= 1;
+            }
         }
     }
 }
@@ -59,7 +65,7 @@ impl Drop for ActivePartGuard {
 fn is_active_part(rel_path: &str) -> bool {
     active_part_registry()
         .lock()
-        .is_ok_and(|guard| guard.contains(rel_path))
+        .is_ok_and(|guard| guard.get(rel_path).is_some_and(|&c| c > 0))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +150,13 @@ pub async fn upload_backup_atomic_with_options(
     backend.ensure_dir(&target_dir).await?;
 
     let (cleaned_part_files, stuck_part_files, stuck_part_bytes) =
-        cleanup_leftover_parts(backend, &target_dir, options.part_stale_age, Utc::now()).await?;
+        if backend.supports_atomic_direct_put() {
+            // Direct-put stores (e.g. S3 single PUT / Multipart Upload) never create `.part` files;
+            // skipping directory pagination avoids an unnecessary ListObjectsV2 round-trip per backup (#120).
+            (0, 0, 0)
+        } else {
+            cleanup_leftover_parts(backend, &target_dir, options.part_stale_age, Utc::now()).await?
+        };
 
     let mut stuck_part_warning = None;
     let count_exceeded = stuck_part_files >= options.max_stuck_part_count;
@@ -179,9 +191,14 @@ pub async fn upload_backup_atomic_with_options(
     let manifest_rel = join_rel(&target_dir, &manifest_name);
 
     if backend.supports_atomic_direct_put() {
-        // S3 single PUT / Multipart Upload is natively atomic: publish directly without creating `.part` garbage (#27/#28).
+        // S3 single PUT / Multipart Upload is natively atomic: publish directly without creating `.part` garbage (#27/#28),
+        // verifying the transmitted byte stream against `manifest.archive_sha256` before finalizing (#120).
         backend
-            .write_file_from_local(local_archive_path, &archive_rel)
+            .write_file_from_local_checked(
+                local_archive_path,
+                &archive_rel,
+                Some(&manifest.archive_sha256),
+            )
             .await?;
         let remote_size = backend.file_size(&archive_rel).await?.unwrap_or(0);
         if remote_size != manifest.archive_size_bytes {
@@ -203,7 +220,9 @@ pub async fn upload_backup_atomic_with_options(
             .write_file_from_local(local_archive_path, &part_rel)
             .await
         {
-            let _ = backend.delete_file(&part_rel).await;
+            if !matches!(err, StorageError::AlreadyExists(_)) {
+                let _ = backend.delete_file(&part_rel).await;
+            }
             return Err(err);
         }
 
@@ -231,7 +250,9 @@ pub async fn upload_backup_atomic_with_options(
             .write_bytes(&manifest_part_rel, manifest_json.as_bytes())
             .await
         {
-            let _ = backend.delete_file(&manifest_part_rel).await;
+            if !matches!(err, StorageError::AlreadyExists(_)) {
+                let _ = backend.delete_file(&manifest_part_rel).await;
+            }
             return Err(err);
         }
         if let Err(err) = backend
@@ -293,7 +314,9 @@ async fn verify_published_backup(
         }
     }
 
-    let raw_manifest = backend.read_bytes(manifest_rel).await?;
+    let raw_manifest = backend
+        .read_bytes_capped(manifest_rel, MAX_REMOTE_MANIFEST_BYTES)
+        .await?;
     validate_manifest_byte_len(raw_manifest.len(), manifest_rel)?;
     let text =
         String::from_utf8(raw_manifest).map_err(|e| StorageError::RemoteManifestInvalid {
@@ -324,9 +347,20 @@ fn is_part_fresh(
     stale_age: Duration,
     now_utc: DateTime<Utc>,
 ) -> bool {
-    modified_at_utc
-        .and_then(|mtime| (now_utc - mtime).to_std().ok())
-        .is_some_and(|elapsed| elapsed < stale_age)
+    if stale_age.is_zero() {
+        return false;
+    }
+    let Some(mtime) = modified_at_utc else {
+        return false;
+    };
+    // Treat slightly future NAS timestamps (forward clock skew) as fresh so in-flight `.part`
+    // uploads on another host are never deleted prematurely (#120).
+    if mtime >= now_utc {
+        return true;
+    }
+    (now_utc - mtime)
+        .to_std()
+        .is_ok_and(|elapsed| elapsed < stale_age)
 }
 
 async fn cleanup_leftover_parts(
@@ -432,6 +466,8 @@ pub async fn run_worm_probe(
 }
 
 /// Reconstructs all valid `BackupManifest` entries directly from a NAS directory without SQLite.
+/// Fault-tolerant (#120): skips oversized, non-UTF-8, malformed, or filename-mismatched manifests
+/// with a warning so a single corrupt WORM file cannot block disaster recovery of healthy backups.
 pub async fn reconstruct_manifests_in_dir(
     backend: &dyn StorageBackend,
     rel_dir: &str,
@@ -441,14 +477,55 @@ pub async fn reconstruct_manifests_in_dir(
     let entries = backend.list_dir(&clean).await?;
 
     for entry in entries {
-        if !entry.is_dir && entry.name.ends_with(MANIFEST_FILE_SUFFIX) {
-            let rel = join_rel(&clean, &entry.name);
-            let raw = backend.read_bytes(&rel).await?;
-            validate_manifest_byte_len(raw.len(), &rel)?;
-            let text = String::from_utf8_lossy(&raw);
-            let parsed = BackupManifest::from_json(&text)?;
-            manifests.push(parsed);
+        if entry.is_dir || !entry.name.ends_with(MANIFEST_FILE_SUFFIX) {
+            continue;
         }
+        let rel = join_rel(&clean, &entry.name);
+        if entry.size_bytes > MAX_REMOTE_MANIFEST_BYTES as u64 {
+            warn!(
+                path = %rel,
+                size = entry.size_bytes,
+                "Skipping oversized remote manifest during directory reconstruction"
+            );
+            continue;
+        }
+        let raw = match backend
+            .read_bytes_capped(&rel, MAX_REMOTE_MANIFEST_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                warn!(path = %rel, error = %err, "Skipping unreadable remote manifest during directory reconstruction");
+                continue;
+            }
+        };
+        if validate_manifest_byte_len(raw.len(), &rel).is_err() {
+            warn!(path = %rel, size = raw.len(), "Skipping oversized remote manifest payload");
+            continue;
+        }
+        let text = match String::from_utf8(raw) {
+            Ok(t) => t,
+            Err(err) => {
+                warn!(path = %rel, error = %err, "Skipping non-UTF-8 remote manifest during directory reconstruction");
+                continue;
+            }
+        };
+        let parsed = match BackupManifest::from_json(&text) {
+            Ok(m) => m,
+            Err(err) => {
+                warn!(path = %rel, error = %err, "Skipping malformed remote manifest during directory reconstruction");
+                continue;
+            }
+        };
+        if parsed.manifest_file_name() != entry.name {
+            warn!(
+                path = %rel,
+                expected = %parsed.manifest_file_name(),
+                "Skipping manifest whose filename does not match archive_file_name"
+            );
+            continue;
+        }
+        manifests.push(parsed);
     }
 
     manifests.sort_by_key(|m| m.created_at_utc);
@@ -494,11 +571,29 @@ mod protocol_tests {
             mtime + chrono::Duration::seconds(1)
         ));
         assert!(!is_part_fresh(None, grace, mtime));
-        assert!(!is_part_fresh(
+        // Forward NAS clock skew must be treated as fresh when grace > 0, and stale when grace == 0 (#120).
+        assert!(is_part_fresh(
             Some(mtime + chrono::Duration::seconds(10)),
             grace,
             mtime
         ));
+        assert!(is_part_fresh(Some(mtime), grace, mtime));
+        assert!(!is_part_fresh(
+            Some(mtime + chrono::Duration::seconds(10)),
+            Duration::ZERO,
+            mtime
+        ));
+
+        // Refcounted ActivePartGuard must stay active until ALL overlapping guards drop (#120).
+        let ref_key = "DB2WORM/refcount/FULL/overlap.7z.part".to_string();
+        assert!(!is_active_part(&ref_key));
+        let g1 = ActivePartGuard::register(ref_key.clone());
+        let g2 = ActivePartGuard::register(ref_key.clone());
+        assert!(is_active_part(&ref_key));
+        drop(g1);
+        assert!(is_active_part(&ref_key));
+        drop(g2);
+        assert!(!is_active_part(&ref_key));
 
         // Cover upload error cleanup when local source file is missing
         let nas = tempdir().unwrap();

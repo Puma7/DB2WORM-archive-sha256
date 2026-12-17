@@ -214,6 +214,17 @@ mod tests {
             "erp-db_01_with_bad_chars"
         );
         assert_eq!(sanitize_identifier(""), "unnamed");
+        // Windows reserved device names & internal storage dirs are prefixed cleanly (#120)
+        assert_eq!(sanitize_identifier("CON"), "db_CON");
+        assert_eq!(sanitize_identifier("aux"), "db_aux");
+        assert_eq!(sanitize_identifier("_staging"), "db__staging");
+        assert_eq!(sanitize_identifier(" probe"), "db__probe");
+        assert!(validate_single_filename("CON .7z", "archive_file_name").is_err());
+        assert!(validate_single_filename("bad*name.7z", "archive_file_name").is_err());
+        assert!(validate_single_filename("bad<name>.7z", "archive_file_name").is_err());
+        assert!(validate_single_filename("bad\"name.7z", "archive_file_name").is_err());
+        assert!(validate_single_filename("bad|name.7z", "archive_file_name").is_err());
+        assert!(validate_single_filename("bad?name.7z", "archive_file_name").is_err());
 
         let fixed_ts = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
             .unwrap()

@@ -18,9 +18,9 @@ pub use protocol::{
 pub use s3::{
     DEFAULT_S3_MULTIPART_PART_BYTES, ListObjectsPage, ObjectLockStatus, ObjectVersionEntry,
     ParsedEndpoint, S3Config, S3ObjectLockBackend, S3ObjectLockMode, build_sigv4_headers,
-    extract_host_from_endpoint, parse_list_object_versions_xml, parse_list_objects_v2_xml,
-    parse_s3_endpoint, rfc3986_percent_encode, rfc3986_percent_encode_path, sha256_hex,
-    sha256_hex_and_base64,
+    check_s3_xml_error, compute_effective_part_size, extract_host_from_endpoint,
+    parse_list_object_versions_xml, parse_list_objects_v2_xml, parse_s3_endpoint,
+    rfc3986_percent_encode, rfc3986_percent_encode_path, sha256_hex, sha256_hex_and_base64,
 };
 pub use smb3::{Smb3Config, Smb3StorageBackend, join_win_subpath, split_unc_share_and_subpath};
 
@@ -249,11 +249,38 @@ mod tests {
         assert_eq!(len, 11);
         assert_eq!(sha, sha256_hex(b"hello-world"));
 
+        // Default `read_bytes_capped` enforces cap BEFORE reading and returns bytes when <= cap (#120)
+        assert_eq!(
+            backend
+                .read_bytes_capped("sub/sample.bin", 11)
+                .await
+                .unwrap(),
+            b"hello-world"
+        );
+        assert!(matches!(
+            backend.read_bytes_capped("sub/sample.bin", 10).await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+        assert_eq!(
+            backend
+                .write_file_from_local_checked(&local_out, "sub/checked.bin", Some(&sha))
+                .await
+                .unwrap(),
+            11
+        );
+
         assert_eq!(
             backend.delete_all_versions("sub/sample.bin").await.unwrap(),
             1
         );
         assert_eq!(backend.file_size("sub/sample.bin").await.unwrap(), None);
+        assert_eq!(
+            backend
+                .delete_all_versions("sub/checked.bin")
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1118,16 +1145,57 @@ mod tests {
     fn s3_sigv4_endpoint_https_and_namespaced_xml_parser_work_deterministically() {
         use chrono::TimeZone;
 
-        // HTTPS enforcement & base-path preservation (#43)
+        // HTTPS enforcement & base-path preservation without double-encoding (#43, #120)
         let parsed = parse_s3_endpoint("https://nas.local:9000/s3-gw/", false).unwrap();
         assert_eq!(parsed.origin, "https://nas.local:9000");
         assert_eq!(parsed.host_header, "nas.local:9000");
         assert_eq!(parsed.base_path, "/s3-gw");
-
+        let parsed_enc = parse_s3_endpoint("https://nas.local:9000/my%20gw/", false).unwrap();
+        assert_eq!(parsed_enc.base_path, "/my%20gw");
+        assert!(parse_s3_endpoint("https://nas.local:9000/a/../b", false).is_ok()); // Url normalizes `..` before path()
         assert!(parse_s3_endpoint("http://nas.local:9000", false).is_err());
         assert!(parse_s3_endpoint("http://nas.local:9000", true).is_ok());
         assert!(parse_s3_endpoint("ftp://nas.local", true).is_err());
         assert!(parse_s3_endpoint("https://nas.local/?q=1", false).is_err());
+
+        // Dynamic S3 multipart sizing scales past 10,000 * 8 MiB and rejects > 5 TiB (#120)
+        assert_eq!(
+            compute_effective_part_size(50 * GIB, DEFAULT_S3_MULTIPART_PART_BYTES).unwrap(),
+            DEFAULT_S3_MULTIPART_PART_BYTES
+        );
+        assert!(
+            compute_effective_part_size(200 * GIB, DEFAULT_S3_MULTIPART_PART_BYTES).unwrap()
+                >= (200 * GIB).div_ceil(10_000) as usize
+        );
+        assert!(
+            compute_effective_part_size(6 * 1024 * GIB, DEFAULT_S3_MULTIPART_PART_BYTES).is_err()
+        );
+
+        // HTTP 200 XML `<Error>` detection (#120)
+        assert!(matches!(
+            check_s3_xml_error(
+                "S3 CopyObject",
+                "a.7z",
+                "<Error><Code>AccessDenied</Code><Message>WORM</Message></Error>"
+            ),
+            Err(StorageError::AccessDenied { .. })
+        ));
+        assert!(matches!(
+            check_s3_xml_error(
+                "S3 CopyObject",
+                "a.7z",
+                "<Error><Code>InternalError</Code><Message>retry</Message></Error>"
+            ),
+            Err(StorageError::Smb(_))
+        ));
+        assert!(
+            check_s3_xml_error(
+                "S3 CopyObject",
+                "a.7z",
+                "<CopyObjectResult><ETag>\"ok\"</ETag></CopyObjectResult>"
+            )
+            .is_ok()
+        );
 
         assert_eq!(
             extract_host_from_endpoint("https://s3.eu-central-1.amazonaws.com/").unwrap(),
@@ -1201,7 +1269,7 @@ mod tests {
   <s3:Contents><s3:Key>OTHER/outside.txt</s3:Key><s3:Size>10</s3:Size></s3:Contents>
   <s3:Contents><s3:Key>DB2WORM/eazybusiness/FULL/a.7z</s3:Key><s3:Size>999</s3:Size></s3:Contents>
 </s3:ListBucketResult>"#;
-        let page = parse_list_objects_v2_xml(xml, "DB2WORM/");
+        let page = parse_list_objects_v2_xml(xml, "DB2WORM/").unwrap();
         assert_eq!(
             page.next_continuation_token.as_deref(),
             Some("tok/2&lt;'next")
@@ -1214,13 +1282,23 @@ mod tests {
                 && page.entries[1].size_bytes == 42
                 && page.entries[1].modified_at_utc.is_some()
         );
+        // Truncated ListObjectsV2 without NextContinuationToken or malformed XML must error (#120)
+        assert!(
+            parse_list_objects_v2_xml(
+                "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+                ""
+            )
+            .is_err()
+        );
+        assert!(parse_list_objects_v2_xml("<ListBucketResult><Broken>", "").is_err());
 
         let versions_xml = r#"<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
             <Version><Key>backups/a.7z</Key><VersionId>v1</VersionId></Version>
+            <Version><Key>backups/a.7z</Key><VersionId>null</VersionId></Version>
             <DeleteMarker><Key>backups/a.7z</Key><VersionId>dm2</VersionId></DeleteMarker>
             <Version><Key>backups/other.7z</Key><VersionId>v9</VersionId></Version>
         </ListVersionsResult>"#;
-        let versions = parse_list_object_versions_xml(versions_xml, "backups/a.7z");
+        let versions = parse_list_object_versions_xml(versions_xml, "backups/a.7z").unwrap();
         assert_eq!(versions.len(), 2);
         assert!(!versions[0].is_delete_marker && versions[0].version_id == "v1");
         assert!(versions[1].is_delete_marker && versions[1].version_id == "dm2");
@@ -1666,8 +1744,15 @@ mod tests {
             multipart_part_size_bytes: 1024,
         })
         .unwrap();
+        // `overwrite_existing` on missing key must return NotFound (never create a locked object, #120)!
+        assert!(matches!(
+            unlocked_backend
+                .overwrite_existing("DB2WORM/reclaim.bin", b"v1")
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
         unlocked_backend
-            .overwrite_existing("DB2WORM/reclaim.bin", b"v1")
+            .write_bytes("DB2WORM/reclaim.bin", b"v1")
             .await
             .unwrap();
         unlocked_backend
@@ -1689,16 +1774,58 @@ mod tests {
                 .is_empty()
         );
 
+        // Multipart checksum mismatch MUST abort upload BEFORE CompleteMultipartUpload (#120)!
+        let bad_sha = "0".repeat(64);
+        assert!(matches!(
+            backend
+                .write_file_from_local_checked(
+                    &archive,
+                    "DB2WORM/eazybusiness/FULL/bad_sha.7z",
+                    Some(&bad_sha),
+                )
+                .await,
+            Err(StorageError::RemoteChecksumMismatch { .. })
+        ));
+        assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
+        assert_eq!(
+            backend
+                .file_size("DB2WORM/eazybusiness/FULL/bad_sha.7z")
+                .await
+                .unwrap(),
+            None
+        );
+
         // Interrupted multipart upload MUST call AbortMultipartUpload (#27)!
         state.lock().unwrap().fail_part_number = Some(2);
         let fail_err = backend
             .write_file_from_local(&archive, "DB2WORM/eazybusiness/FULL/aborted_mp.7z")
             .await;
         assert!(fail_err.is_err());
-        assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
+        assert_eq!(state.lock().unwrap().aborted_uploads.len(), 2);
         state.lock().unwrap().fail_part_number = None;
 
-        // ListObjectsV2 + zero-SQLite manifest reconstruction MUST find DB directory & manifest!
+        // `read_bytes_capped` enforces cap on S3 GET (#120)
+        assert!(matches!(
+            backend
+                .read_bytes_capped(&outcome.archive_rel_path, 16)
+                .await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+
+        // Corrupt/non-UTF-8/filename-mismatched manifests MUST NOT abort `reconstruct_manifests_in_dir` (#120)!
+        unlocked_backend
+            .write_bytes("DB2WORM/eazybusiness/FULL/corrupt.manifest.json", b"{bad")
+            .await
+            .unwrap();
+        unlocked_backend
+            .write_bytes(
+                "DB2WORM/eazybusiness/FULL/bad_utf8.manifest.json",
+                &[0xFF, 0xFE],
+            )
+            .await
+            .unwrap();
+
+        // ListObjectsV2 + zero-SQLite manifest reconstruction MUST find DB directory & healthy manifest!
         let dbs = backend.list_dir("DB2WORM").await.unwrap();
         assert!(dbs.iter().any(|d| d.is_dir && d.name == "eazybusiness"));
 

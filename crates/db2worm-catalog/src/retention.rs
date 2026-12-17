@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
-use db2worm_core::{BackupId, BackupKind, BackupManifest};
+use db2worm_core::{BackupId, BackupKind, BackupManifest, DatabaseEngine};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_FRESH_FULL_MAX_HOURS: i64 = 48;
@@ -67,13 +67,24 @@ pub fn plan_retention(
     policy: &RetentionPolicy,
     now_utc: DateTime<Utc>,
 ) -> RetentionPlan {
-    let mut by_db: HashMap<&str, Vec<&BackupManifest>> = HashMap::new();
+    // Group strictly by `(engine, normalized_identity)` matching `CatalogStore::database_summaries`
+    // so multi-engine DBs, blank `source_id`, and case-variant DB names never collide or split (#121).
+    let mut by_db: HashMap<(DatabaseEngine, String), Vec<&BackupManifest>> = HashMap::new();
     for m in manifests {
-        let key = m.source_id.as_deref().unwrap_or(m.database_name.as_str());
-        by_db.entry(key).or_default().push(m);
+        let identity = m
+            .source_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&m.database_name)
+            .to_ascii_lowercase();
+        by_db.entry((m.engine, identity)).or_default().push(m);
     }
 
-    let fresh_cutoff = now_utc - Duration::hours(policy.require_fresh_full_hours.max(0));
+    let fresh_hours = policy
+        .require_fresh_full_hours
+        .clamp(0, i64::from(MAX_POLICY_DAYS) * 24);
+    let fresh_cutoff = now_utc - Duration::hours(fresh_hours);
     let retention_cutoff =
         now_utc - Duration::days(i64::from(policy.retention_days.min(MAX_POLICY_DAYS)));
     let worm_cutoff =
