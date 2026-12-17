@@ -9,8 +9,9 @@ pub use chain::{
     resolve_restore_chain,
 };
 pub use client::{
-    DatabaseInfo, ForeignBackupRecord, MsSqlClient, SqlServiceInfo, build_sql_like_prefix_pattern,
-    decode_backup_type_code, naive_server_local_to_utc, quote_ident, quote_literal,
+    DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions, MsSqlClient, SqlCompressionArg,
+    SqlServiceInfo, build_sql_like_prefix_pattern, decode_backup_type_code,
+    naive_server_local_to_utc, quote_ident, quote_literal,
 };
 pub use config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 pub use error::MsSqlError;

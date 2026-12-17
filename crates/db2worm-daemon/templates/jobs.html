@@ -1,0 +1,599 @@
+{% extends "base.html" %}
+{% block content %}
+{% if !status_message.is_empty() %}
+<div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}">
+  <strong>{{ status_message }}</strong>
+</div>
+{% endif %}
+
+<!-- BACKUP JOBS LIST -->
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Backup-Jobs{% else %}Backup Jobs{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Konfiguriere beliebig viele Backup-Jobs mit eigenen DBMS-Verbindungen, Datenbank-Checklisten, Zeitplänen, Kompression, Skripten und Job-Optionen.{% else %}Configure multiple named backup jobs with dedicated DBMS connections, database checklists, schedules, compression, scripts, and job options.{% endif %}
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
+        {% if is_de %}DBMS-Verbindungen verwalten{% else %}Manage DBMS Connections{% endif %}
+      </a>
+      <a class="btn btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}#job-editor">
+        {% if is_de %}+ Neuer Backup-Job{% else %}+ New Backup Job{% endif %}
+      </a>
+    </div>
+  </div>
+
+  {% if jobs.is_empty() %}
+    <p class="muted">
+      {% if is_de %}Noch keine Backup-Jobs vorhanden. Erstelle unten deinen ersten Backup-Job.{% else %}No backup jobs configured yet. Create your first backup job below.{% endif %}
+    </p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Job &amp; DBMS</th>
+          <th>{% if is_de %}Datenbanken &amp; Ziele{% else %}Databases &amp; Destinations{% endif %}</th>
+          <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
+          <th>{% if is_de %}Kompression &amp; Optionen{% else %}Compression &amp; Options{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr>
+          <td class="cell-wrap">
+            <strong>{{ j.name }}</strong>
+            <div class="small muted">{{ j.connection_name }} · <span class="mono">{{ j.id }}</span></div>
+            <div style="margin-top:3px;"><span class="badge {% if j.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if j.enabled %}{% if is_de %}Aktiv{% else %}Enabled{% endif %}{% else %}{% if is_de %}Deaktiviert{% else %}Disabled{% endif %}{% endif %}</span></div>
+          </td>
+          <td class="cell-wrap">
+            <div>{{ j.databases_label }}</div>
+            <div class="small muted">→ {{ j.destination_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <div class="small">{{ j.schedule_label }}</div>
+            <div class="small muted">Next: {{ j.next_run_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <span class="badge badge-info">{{ j.compression_label }}</span>
+            <div class="small muted" style="margin-top:4px;">{{ j.options_label }}</div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <form method="post" action="/backup-jobs/run" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Job sofort im Hintergrund starten{% else %}Start this job immediately in background{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
+              </form>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
+              <form method="post" action="/backup-jobs/delete" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Löschen{% else %}Delete{% endif %}</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<!-- BACKUP JOB EDITOR -->
+{% if show_editor %}
+<div class="card" id="job-editor">
+  <div class="card-header">
+    <div>
+      <h2>
+        {% if editing.id.is_empty() %}
+          {% if is_de %}Neuen Backup-Job einrichten{% else %}Create New Backup Job{% endif %}
+        {% else %}
+          {% if is_de %}Backup-Job bearbeiten: {{ editing.name }}{% else %}Edit Backup Job: {{ editing.name }}{% endif %}
+        {% endif %}
+      </h2>
+      <div class="card-subtitle">
+        {% if is_de %}Wähle Server-Verbindung, Datenbanken, Ziele, Zeitplan, Kompression, optionale Skripte und Job-Optionen.{% else %}Choose DBMS connection, databases, destinations, schedule, compression, optional scripts, and job options.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Schließen{% else %}Close{% endif %}</a>
+  </div>
+
+  <form method="post" action="/backup-jobs/save">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="hidden" name="id" value="{{ editing.id }}" />
+
+    <!-- 1. BASICS & CONNECTION -->
+    <div class="sub-panel" style="margin-top:0;">
+      <div class="sub-panel-title"><span>1. {% if is_de %}Grunddaten &amp; Datenbank-Server-Verbindung{% else %}Job Basics &amp; DBMS Server Connection{% endif %}</span></div>
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="job_name">
+            {% if is_de %}Job-Name{% else %}Job Name{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aussagekräftiger Name für diesen Backup-Job (z. B. JTL-Wawi WORM Nachts).{% else %}Descriptive name for this backup job (e.g. ERP Nightly WORM).{% endif %}">?</span>
+          </label>
+          <input id="job_name" type="text" name="name" value="{{ editing.name }}" required placeholder="Primary WORM Backup" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="job_connection_id">
+            {% if is_de %}Datenbank-Server (DBMS-Verbindung){% else %}DBMS Server Connection{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle den SQL-Server oder PostgreSQL-Server, von dem dieser Job sichert. Neue Verbindungen kannst du unter Einstellungen anlegen.{% else %}Select which SQL Server or PostgreSQL connection this job backs up from. Add more connections under Settings.{% endif %}">?</span>
+          </label>
+          <select id="job_connection_id" name="connection_id">
+            <option value="">{% if is_de %}— Verbindung wählen —{% else %}— Select connection —{% endif %}</option>
+            {% for c in connections %}
+            <option value="{{ c.id }}"{% if c.id == editing.connection_id %} selected{% endif %}>{{ c.name }} ({{ c.engine }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field" style="justify-content:flex-end;">
+          <label class="check-row">
+            <input type="checkbox" name="enabled" value="true"{% if editing.enabled %} checked{% endif %} />
+            <span>{% if is_de %}Job aktiv (läuft nach Zeitplan){% else %}Job Enabled (runs on schedule){% endif %}</span>
+          </label>
+        </div>
+      </div>
+      {% if connections.is_empty() %}
+      <div class="alert alert-warn" style="margin-top:12px; margin-bottom:0;">
+        <div>{% if is_de %}Noch keine DBMS-Verbindung angelegt. Lege zuerst eine Verbindung unter Einstellungen an.{% else %}No DBMS connection configured yet. Add a DBMS connection under Settings first.{% endif %}</div>
+        <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">{% if is_de %}Verbindung anlegen →{% else %}Add Connection →{% endif %}</a>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- 2. SELECT DATABASES -->
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>2. {% if is_de %}Datenbanken auswählen{% else %}Select Databases to Backup{% endif %}</span></div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label" for="selection_mode">
+            {% if is_de %}Auswahlmodus{% else %}Selection Mode{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Alle Nicht-System-Datenbanken' erkennt automatisch neue Benutzerdatenbanken bei jedem Lauf; 'Ausgewählte Datenbanken' sichert gezielt deine Checkbox-Auswahl.{% else %}'Backup All Non-System Databases' automatically picks up new user DBs at run time; 'Selected Databases' backs up your exact checklist.{% endif %}">?</span>
+          </label>
+          <select id="selection_mode" name="selection_mode" onchange="toggleJobDbSelection()">
+            <option value="all_non_system"{% if editing.selection_mode == "all_non_system" %} selected{% endif %}>{% if is_de %}Alle Nicht-System-Datenbanken sichern (Backup All Non-System){% else %}Backup All Non-System Databases{% endif %}</option>
+            <option value="selected"{% if editing.selection_mode == "selected" %} selected{% endif %}>{% if is_de %}Ausgewählte Datenbanken (Checkliste){% else %}Selected Databases (Checklist){% endif %}</option>
+          </select>
+        </div>
+        <div class="field" style="justify-content:flex-end;">
+          <label class="check-row">
+            <input id="show_system_databases" type="checkbox" name="show_system_databases" value="true"{% if editing.show_system_databases %} checked{% endif %} onchange="refreshJobDbChecklistVisibility()" />
+            <span>{% if is_de %}Systemdatenbanken anzeigen (master, model, msdb, postgres){% else %}Show System Databases (master, model, msdb, postgres){% endif %}</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="btn-row" style="margin-top:10px;">
+        <button type="button" class="btn-secondary btn-sm" id="btn-job-discover" onclick="loadJobServerDatabases()" data-tip="{% if is_de %}Lädt alle Datenbanken direkt von der gewählten DBMS-Verbindung als Checkbox-Liste{% else %}Loads live databases from the selected DBMS connection as a checklist{% endif %}">
+          {% if is_de %}Datenbanken vom Server laden{% else %}Load Databases from Server{% endif %}
+        </button>
+      </div>
+      <div id="job-discover-result" class="inline-result" role="status"></div>
+      <div id="job-db-checklist" class="hidden" style="margin-top:10px; max-height:220px; overflow-y:auto; border:1px solid var(--border); border-radius:8px; padding:10px 12px; background:var(--surface); display:flex; flex-direction:column; gap:6px;"></div>
+
+      <div class="field" id="job-selected-csv-wrap" style="margin-top:12px;">
+        <label class="field-label" for="selected_databases_csv">
+          {% if is_de %}Ausgewählte Datenbanken (kommagetrennt oder per Checkliste oben){% else %}Selected Databases (comma-separated or checked above){% endif %}
+        </label>
+        <input id="selected_databases_csv" type="text" name="selected_databases_csv" value="{{ editing.selected_databases_csv }}" placeholder="eazybusiness, Mandant_1, Mandant_2" />
+      </div>
+    </div>
+
+    <!-- 3. DESTINATIONS -->
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>3. {% if is_de %}Speicherziele (Store Backups in Destinations){% else %}Store Backups in Destinations{% endif %}</span></div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label" for="destination_label">
+            {% if is_de %}Primäres WORM-Ziel{% else %}Primary WORM Destination{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nutzt das unter Einstellungen konfigurierte WORM-Ziel (Synology WriteOnce, S3 Object Lock, UniFi ENAS oder SMB/Lokal).{% else %}Uses your configured primary WORM storage target (Synology WriteOnce, S3 Object Lock, UniFi ENAS, or SMB/Local).{% endif %}">?</span>
+          </label>
+          <input id="destination_label" type="text" name="destination_label" value="{{ editing.destination_label }}" placeholder="primary-nas" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="local_backup_copy_dir">
+            {% if is_de %}Zusätzlicher lokaler Backup-Ordner (optional){% else %}Additional Local Backup Folder (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler zweiter lokaler Ordner auf dem PC/Server für eine zusätzliche schnelle lokale Kopie neben dem WORM-Speicher.{% else %}Optional secondary local directory on the server to keep a fast local copy alongside immutable WORM storage.{% endif %}">?</span>
+          </label>
+          <input id="local_backup_copy_dir" type="text" name="local_backup_copy_dir" value="{{ editing.local_backup_copy_dir }}" placeholder="D:\LocalBackups" />
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. SCHEDULE BACKUPS -->
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>4. {% if is_de %}Zeitplan (Schedule Backups){% else %}Schedule Backups{% endif %}</span></div>
+      <div class="field-grid-4">
+        <div class="field">
+          <label class="field-label" for="full_interval_hours">
+            {% if is_de %}FULL alle (Std.){% else %}FULL every (hours){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Rhythmus für Vollsicherungen in Stunden (z. B. 24 = täglich, 12 = zweimal täglich, 168 = wöchentlich).{% else %}Full backup recurrence in hours (e.g. 24 = daily, 12 = twice daily, 168 = weekly).{% endif %}">?</span>
+          </label>
+          <input id="full_interval_hours" type="number" name="full_interval_hours" min="1" max="744" value="{{ editing.full_interval_hours }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="full_hour_utc">{% if is_de %}FULL Stunde (UTC){% else %}FULL Hour (UTC){% endif %}</label>
+          <input id="full_hour_utc" type="number" name="full_hour_utc" min="0" max="23" value="{{ editing.full_hour_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="full_minute_utc">{% if is_de %}FULL Minute (UTC){% else %}FULL Minute (UTC){% endif %}</label>
+          <input id="full_minute_utc" type="number" name="full_minute_utc" min="0" max="59" value="{{ editing.full_minute_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="first_full_start_iso">
+            {% if is_de %}Erster FULL-Start (optional, UTC){% else %}First Full Backup Start (optional, UTC){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionales Startdatum/-uhrzeit im ISO-UTC-Format (z. B. 2026-12-20T01:05:00Z). Vor diesem Zeitpunkt startet der Job nicht.{% else %}Optional earliest start timestamp in RFC3339 UTC (e.g. 2026-12-20T01:05:00Z).{% endif %}">?</span>
+          </label>
+          <input id="first_full_start_iso" type="text" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" placeholder="2026-12-20T01:05:00Z" />
+        </div>
+      </div>
+
+      <div class="field-grid-4" style="margin-top:12px;">
+        <div class="field" style="justify-content:flex-end;">
+          <label class="check-row">
+            <input type="checkbox" name="diff_enabled" value="true"{% if editing.diff_enabled %} checked{% endif %} />
+            <span>{% if is_de %}Differential-Backup aktiv{% else %}Differential Backup Enabled{% endif %}</span>
+          </label>
+        </div>
+        <div class="field">
+          <label class="field-label" for="diff_interval_hours">{% if is_de %}DIFF alle (Std.){% else %}DIFF every (hours){% endif %}</label>
+          <input id="diff_interval_hours" type="number" name="diff_interval_hours" min="1" max="24" value="{{ editing.diff_interval_hours }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="diff_start_hour_utc">{% if is_de %}Run Between: Von (Std. UTC){% else %}Run Between: Start (UTC){% endif %}</label>
+          <input id="diff_start_hour_utc" type="number" name="diff_start_hour_utc" min="0" max="23" value="{{ editing.diff_start_hour_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="diff_end_hour_utc">{% if is_de %}Run Between: Bis (Std. UTC){% else %}Run Between: End (UTC){% endif %}</label>
+          <input id="diff_end_hour_utc" type="number" name="diff_end_hour_utc" min="0" max="23" value="{{ editing.diff_end_hour_utc }}" />
+        </div>
+      </div>
+
+      <div class="field-grid-4" style="margin-top:12px;">
+        <div class="field" style="justify-content:flex-end;">
+          <label class="check-row">
+            <input type="checkbox" name="log_enabled" value="true"{% if editing.log_enabled %} checked{% endif %} />
+            <span>{% if is_de %}Transaction-Log-Backup aktiv{% else %}Transaction Log Backup Enabled{% endif %}</span>
+          </label>
+        </div>
+        <div class="field">
+          <label class="field-label" for="log_interval_minutes">{% if is_de %}LOG alle (Min.){% else %}LOG every (min){% endif %}</label>
+          <input id="log_interval_minutes" type="number" name="log_interval_minutes" min="1" max="1440" value="{{ editing.log_interval_minutes }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="log_offset_minute">{% if is_de %}LOG Versatz (Min.){% else %}LOG Offset (min){% endif %}</label>
+          <input id="log_offset_minute" type="number" name="log_offset_minute" min="0" max="59" value="{{ editing.log_offset_minute }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="days_of_month_csv">
+            {% if is_de %}Nur an Monatstagen (optional){% else %}Certain Days of Month Only (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer = jeden Tag. Sonst z. B. '1, 15' für nur am 1. und 15. des Monats.{% else %}Leave blank for every day, or enter comma-separated days 1..31 (e.g. '1, 15').{% endif %}">?</span>
+          </label>
+          <input id="days_of_month_csv" type="text" name="days_of_month_csv" value="{{ editing.days_of_month_csv }}" placeholder="1, 15" />
+        </div>
+      </div>
+
+      <div style="margin-top:12px;">
+        <div class="field-label">{% if is_de %}Ausführen an Wochentagen (Run on Monday–Sunday){% else %}Run on Weekdays (Monday–Sunday){% endif %}</div>
+        <div class="weekday-bar">
+          <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="1"{% if editing.wd_1 %} checked{% endif %} /> {% if is_de %}Mo{% else %}Mon{% endif %}</label>
+          <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="2"{% if editing.wd_2 %} checked{% endif %} /> {% if is_de %}Di{% else %}Tue{% endif %}</label>
+          <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="3"{% if editing.wd_3 %} checked{% endif %} /> {% if is_de %}Mi{% else %}Wed{% endif %}</label>
+          <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="4"{% if editing.wd_4 %} checked{% endif %} /> {% if is_de %}Do{% else %}Thu{% endif %}</label>
+          <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="5"{% if editing.wd_5 %} checked{% endif %} /> {% if is_de %}Fr{% else %}Fri{% endif %}</label>
+          <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="6"{% if editing.wd_6 %} checked{% endif %} /> {% if is_de %}Sa{% else %}Sat{% endif %}</label>
+          <label class="wd-chip"><input type="checkbox" name="run_weekdays" value="7"{% if editing.wd_7 %} checked{% endif %} /> {% if is_de %}So{% else %}Sun{% endif %}</label>
+        </div>
+      </div>
+
+      <div class="field-grid-4" style="margin-top:12px;">
+        <div class="field" style="justify-content:flex-end;">
+          <label class="check-row">
+            <input type="checkbox" name="run_missed_backups" value="true"{% if editing.run_missed_backups %} checked{% endif %} />
+            <span>{% if is_de %}Verpasste Backups nachholen (Run Missed){% else %}Run Missed Backups{% endif %}</span>
+          </label>
+        </div>
+        <div class="field" style="justify-content:flex-end;">
+          <label class="check-row">
+            <input type="checkbox" name="restore_test_enabled" value="true"{% if editing.restore_test_enabled %} checked{% endif %} />
+            <span>{% if is_de %}Wöchentlicher Restore-Test aktiv{% else %}Weekly Restore Test Enabled{% endif %}</span>
+          </label>
+        </div>
+        <div class="field">
+          <label class="field-label" for="job_rt_weekday">{% if is_de %}Restore-Test Tag{% else %}Restore Test Day{% endif %}</label>
+          <select id="job_rt_weekday" name="restore_test_weekday">
+            <option value="1"{% if editing.restore_test_weekday == 1 %} selected{% endif %}>{% if is_de %}Montag{% else %}Monday{% endif %}</option>
+            <option value="2"{% if editing.restore_test_weekday == 2 %} selected{% endif %}>{% if is_de %}Dienstag{% else %}Tuesday{% endif %}</option>
+            <option value="3"{% if editing.restore_test_weekday == 3 %} selected{% endif %}>{% if is_de %}Mittwoch{% else %}Wednesday{% endif %}</option>
+            <option value="4"{% if editing.restore_test_weekday == 4 %} selected{% endif %}>{% if is_de %}Donnerstag{% else %}Thursday{% endif %}</option>
+            <option value="5"{% if editing.restore_test_weekday == 5 %} selected{% endif %}>{% if is_de %}Freitag{% else %}Friday{% endif %}</option>
+            <option value="6"{% if editing.restore_test_weekday == 6 %} selected{% endif %}>{% if is_de %}Samstag{% else %}Saturday{% endif %}</option>
+            <option value="7"{% if editing.restore_test_weekday == 7 %} selected{% endif %}>{% if is_de %}Sonntag{% else %}Sunday{% endif %}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="job_rt_hour">{% if is_de %}Restore-Test Stunde (UTC){% else %}Restore Test Hour (UTC){% endif %}</label>
+          <input id="job_rt_hour" type="number" name="restore_test_hour_utc" min="0" max="23" value="{{ editing.restore_test_hour_utc }}" />
+          <input type="hidden" name="restore_test_minute_utc" value="{{ editing.restore_test_minute_utc }}" />
+          <input type="hidden" name="diff_minute_utc" value="{{ editing.diff_minute_utc }}" />
+        </div>
+      </div>
+    </div>
+
+    <!-- 5. NOTIFICATIONS -->
+    <div class="sub-panel">
+      <div class="sub-panel-title">
+        <span>5. {% if is_de %}Benachrichtigungen &amp; Totmann-Schalter{% else %}Notifications &amp; Dead-Man's-Switch{% endif %}</span>
+        <span class="badge {% if smtp_configured %}badge-ok{% else %}badge-warn{% endif %}">
+          {% if smtp_configured %}✓ SMTP OK{% else %}{% if is_de %}SMTP optional unter Einstellungen{% else %}SMTP optional under Settings{% endif %}{% endif %}
+        </span>
+      </div>
+      <div class="field-grid-2">
+        <div>
+          <label class="check-row"><input type="checkbox" name="notify_on_failure" value="true"{% if editing.notify_on_failure %} checked{% endif %} /> <span>{% if is_de %}Bei Fehler benachrichtigen (empfohlen){% else %}Send alert on failure (recommended){% endif %}</span></label>
+          <label class="check-row"><input type="checkbox" name="notify_on_success" value="true"{% if editing.notify_on_success %} checked{% endif %} /> <span>{% if is_de %}Auch bei erfolgreichem Backup benachrichtigen (optional){% else %}Send confirmation on success (optional){% endif %}</span></label>
+          <label class="check-row"><input type="checkbox" name="send_email_confirmation" value="true"{% if editing.send_email_confirmation %} checked{% endif %} /> <span>{% if is_de %}E-Mail-Bestätigung (SMTP) aktivieren{% else %}Send Email Confirmation (SMTP){% endif %}</span></label>
+        </div>
+        <div class="field">
+          <label class="field-label" for="job_dms">
+            {% if is_de %}Job-spezifische Totmann-Schalter-URL (optional){% else %}Per-Job Dead-Man's-Switch Ping URL (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wird nur nach erfolgreichem Job-Lauf angepingt (z. B. Healthchecks.io oder Uptime Kuma Push). Bleibt der Ping aus, schlägt der externe Monitor Alarm.{% else %}Pinged ONLY after a healthy job run (Healthchecks.io / Uptime Kuma). Alerts externally if the server stops sending backups.{% endif %}">?</span>
+          </label>
+          <input id="job_dms" type="text" name="dead_man_switch_url" value="{{ editing.dead_man_switch_url }}" placeholder="https://hc-ping.com/..." />
+        </div>
+      </div>
+    </div>
+
+    <!-- 6. COMPRESSION & ENCRYPTION -->
+    <div class="sub-panel">
+      <div class="sub-panel-title">
+        <span>6. {% if is_de %}Kompression &amp; Verschlüsselung{% else %}Compression &amp; Encryption{% endif %}</span>
+        <span class="badge {% if archive_pw_set %}badge-ok{% else %}badge-warn{% endif %}">
+          {% if archive_pw_set %}✓ {{ editing.password_env }} OK{% else %}{{ editing.password_env }} {% if is_de %}nicht gesetzt{% else %}not set{% endif %}{% endif %}
+        </span>
+      </div>
+      <div class="small muted" style="margin-bottom:10px;">
+        {% if is_de %}
+          <strong>Lizenz- &amp; Sicherheitshinweis:</strong> DB2WORM ruft die offizielle externe <code>7z</code>/<code>7zz</code>-Binary (LGPL / BSD-3-Clause) als separaten Prozess auf — lizenzsauber ohne GPL-Kopplung. <strong>7-Zip (.7z)</strong> bietet AES-256 inkl. verschlüsselter Dateinamen (<code>-mhe=on</code>) und höchste Kompression; <strong>ZIP (.zip)</strong> nutzt AES-256 (<code>-mem=AES256</code>) für breite Kompatibilität.
+        {% else %}
+          <strong>Licensing &amp; Security Note:</strong> DB2WORM invokes the official external <code>7z</code>/<code>7zz</code> binary (LGPL / BSD-3-Clause) out-of-process — license-clean with zero GPL coupling. <strong>7-Zip (.7z)</strong> provides AES-256 + encrypted filenames (<code>-mhe=on</code>); <strong>ZIP (.zip)</strong> uses AES-256 (<code>-mem=AES256</code>) for universal unzip tools.
+        {% endif %}
+      </div>
+      <div class="field-grid-4">
+        <div class="field">
+          <label class="field-label" for="archive_format">{% if is_de %}Archivformat{% else %}Archive Format{% endif %}</label>
+          <select id="archive_format" name="archive_format">
+            <option value="seven_zip"{% if editing.archive_format == "seven_zip" %} selected{% endif %}>7-Zip (.7z · AES-256)</option>
+            <option value="zip"{% if editing.archive_format == "zip" %} selected{% endif %}>ZIP (.zip · AES-256)</option>
+            <option value="none"{% if editing.archive_format == "none" %} selected{% endif %}>{% if is_de %}Keine Kompression{% else %}None (Native){% endif %}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="compression_level">{% if is_de %}Kompressionslevel{% else %}Compression Level{% endif %}</label>
+          <select id="compression_level" name="compression_level">
+            <option value="0"{% if editing.compression_level == 0 %} selected{% endif %}>0 — Store (None)</option>
+            <option value="1"{% if editing.compression_level == 1 %} selected{% endif %}>1 — Fastest</option>
+            <option value="3"{% if editing.compression_level == 3 %} selected{% endif %}>3 — Fast (Recommended)</option>
+            <option value="5"{% if editing.compression_level == 5 %} selected{% endif %}>5 — Normal</option>
+            <option value="7"{% if editing.compression_level == 7 %} selected{% endif %}>7 — Maximum</option>
+            <option value="9"{% if editing.compression_level == 9 %} selected{% endif %}>9 — Ultra</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="compression_priority">{% if is_de %}Prozess-Priorität{% else %}Process Priority{% endif %}</label>
+          <select id="compression_priority" name="compression_priority">
+            <option value="low"{% if editing.compression_priority == "low" %} selected{% endif %}>Low (Idle)</option>
+            <option value="below_normal"{% if editing.compression_priority == "below_normal" %} selected{% endif %}>Below Normal (Default)</option>
+            <option value="normal"{% if editing.compression_priority == "normal" %} selected{% endif %}>Normal</option>
+            <option value="high"{% if editing.compression_priority == "high" %} selected{% endif %}>High</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="split_volume_mb">
+            {% if is_de %}In Volumes teilen (MiB, optional){% else %}Split into Volumes (MiB, optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Teilt sehr große Archive in Teilpakete fester Größe (z. B. 4096 = 4 GiB pro Teilpaket via -v4096m). Leer = eine Datei.{% else %}Splits huge archives into fixed-size volumes (e.g. 4096 = 4 GiB parts via -v4096m). Blank = single file.{% endif %}">?</span>
+          </label>
+          <input id="split_volume_mb" type="number" name="split_volume_mb" min="1" value="{{ editing.split_volume_mb }}" placeholder="4096" />
+        </div>
+      </div>
+
+      <div class="field-grid-3" style="margin-top:12px;">
+        <div class="field">
+          <label class="field-label" for="filename_template">
+            {% if is_de %}Dateinamens-Vorlage{% else %}Backup Filename Template{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Unterstützte Platzhalter: {db}, {kind}, {timestamp}, {host}, {job}.{% else %}Supported tokens: {db}, {kind}, {timestamp}, {host}, {job}.{% endif %}">?</span>
+          </label>
+          <input id="filename_template" type="text" name="filename_template" value="{{ editing.filename_template }}" placeholder="{db}_{kind}_{timestamp}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="custom_7z_switches">
+            {% if is_de %}7-Zip CLI-Switches (optional){% else %}7-Zip Command-Line Switches (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Feintuning-Parameter für 7-Zip (Allowlist-geprüft, z. B. -m0=lzma2 -mmt=6 -md=64m -ms=off). Passwort-/Pfad-Switches sind aus Sicherheitsgründen blockiert.{% else %}Allowlist-validated 7-Zip tuning switches (e.g. -m0=lzma2 -mmt=6 -md=64m -ms=off). Password/path switches are blocked for safety.{% endif %}">?</span>
+          </label>
+          <input id="custom_7z_switches" type="text" name="custom_7z_switches" value="{{ editing.custom_7z_switches }}" placeholder="-m0=lzma2 -mmt=6" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="password_env">{% if is_de %}Verschlüsselungs-Env-Variable{% else %}Encryption Password Env Var{% endif %}</label>
+          <input id="password_env" type="text" name="password_env" value="{{ editing.password_env }}" placeholder="DB2WORM_7Z_PASSWORD" />
+        </div>
+      </div>
+      <label class="check-row" style="margin-top:8px;">
+        <input type="checkbox" name="encrypt" value="true"{% if editing.encrypt %} checked{% endif %} />
+        <span>{% if is_de %}Komprimiertes Archiv mit AES-256 verschlüsseln (empfohlen){% else %}Encrypt compressed archive with AES-256 (recommended){% endif %}</span>
+      </label>
+    </div>
+
+    <!-- 7. CUSTOM SCRIPTS -->
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>7. {% if is_de %}Custom Scripts (Vor &amp; Nach dem Backup, optional){% else %}Custom Scripts (Before &amp; After Backup, optional){% endif %}</span></div>
+      <div class="field-grid-2">
+        <label class="check-row">
+          <input type="checkbox" name="scripts_enabled" value="true"{% if editing.scripts_enabled %} checked{% endif %} />
+          <span>{% if is_de %}Custom-Skript-Ausführung für diesen Job aktivieren (Opt-In){% else %}Enable Custom Script execution for this job (opt-in){% endif %}</span>
+        </label>
+        <div class="field">
+          <label class="field-label" for="script_timeout_secs">{% if is_de %}Skript-Timeout (Sekunden){% else %}Script Timeout (seconds){% endif %}</label>
+          <input id="script_timeout_secs" type="number" name="script_timeout_secs" min="5" max="3600" value="{{ editing.script_timeout_secs }}" />
+        </div>
+      </div>
+      <div class="field-grid-2" style="margin-top:10px;">
+        <div class="field">
+          <label class="field-label" for="before_backup_sql">{% if is_de %}SQL-Skript VOR dem Backup{% else %}SQL Script BEFORE Backup{% endif %}</label>
+          <textarea id="before_backup_sql" name="before_backup_sql" rows="2" placeholder="CHECKPOINT;">{{ editing.before_backup_sql }}</textarea>
+        </div>
+        <div class="field">
+          <label class="field-label" for="after_backup_sql">{% if is_de %}SQL-Skript NACH dem Backup{% else %}SQL Script AFTER Backup{% endif %}</label>
+          <textarea id="after_backup_sql" name="after_backup_sql" rows="2" placeholder="-- Optional cleanup SQL">{{ editing.after_backup_sql }}</textarea>
+        </div>
+        <div class="field">
+          <label class="field-label" for="before_backup_script">{% if is_de %}OS-Skript VOR dem Backup (.cmd/.bat/.ps1/.sh){% else %}OS Script BEFORE Backup (.cmd/.bat/.ps1/.sh){% endif %}</label>
+          <input id="before_backup_script" type="text" name="before_backup_script" value="{{ editing.before_backup_script }}" placeholder="C:\Scripts\pre-backup.ps1" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="after_backup_script">{% if is_de %}OS-Skript NACH dem Backup (.cmd/.bat/.ps1/.sh){% else %}OS Script AFTER Backup (.cmd/.bat/.ps1/.sh){% endif %}</label>
+          <input id="after_backup_script" type="text" name="after_backup_script" value="{{ editing.after_backup_script }}" placeholder="C:\Scripts\post-backup.cmd" />
+        </div>
+      </div>
+    </div>
+
+    <!-- 8. JOB OPTIONS -->
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>8. {% if is_de %}Job-Optionen (Staging, Reihenfolge, Prüfsummen, Ketten-Verhalten){% else %}Job Options (Staging, Order, Verification, Chain Behavior){% endif %}</span></div>
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="temp_staging_dir">
+            {% if is_de %}Temporärer Staging-Ordner (optional){% else %}Temporary Staging Folder (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zwischenspeicher auf dem Server für Backup + Komprimierung. Wird nach erfolgreichem WORM-Upload automatisch geleert, damit die Platte nicht vollläuft.{% else %}Temporary folder on the server used during backup &amp; compression; automatically cleaned up after successful WORM upload.{% endif %}">?</span>
+          </label>
+          <input id="temp_staging_dir" type="text" name="temp_staging_dir" value="{{ editing.temp_staging_dir }}" placeholder="C:\SQLBackup\Staging" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="sql_compression">
+            {% if is_de %}SQL Server Backup-Kompression{% else %}SQL Server Backup Compression{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Nicht komprimieren' vermeidet doppelte CPU-Last vor 7-Zip; 'Komprimieren' aktiviert SQL-Server-COMPRESSION; 'Server-Standard' übernimmt sp_configure.{% else %}'Do Not Compress' avoids double CPU load before 7-Zip; 'Compress Backup' adds SQL COMPRESSION; 'Server Default' respects sp_configure.{% endif %}">?</span>
+          </label>
+          <select id="sql_compression" name="sql_compression">
+            <option value="do_not_compress"{% if editing.sql_compression == "do_not_compress" %} selected{% endif %}>{% if is_de %}Nicht komprimieren (Standard bei 7-Zip){% else %}Do Not Compress Backup (Default with 7-Zip){% endif %}</option>
+            <option value="compress"{% if editing.sql_compression == "compress" %} selected{% endif %}>{% if is_de %}SQL Server Kompression aktivieren{% else %}Compress Backup (WITH COMPRESSION){% endif %}</option>
+            <option value="server_default"{% if editing.sql_compression == "server_default" %} selected{% endif %}>{% if is_de %}Server-Standard verwenden{% else %}Use Default Server Settings{% endif %}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="broken_chain_behavior">
+            {% if is_de %}Verhalten bei gebrochener Backup-Kette{% else %}Broken Backup Chain Behavior{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Legt fest, was passiert, wenn eine DIFF/LOG-Kette unterbrochen ist (z. B. durch Fremd-Backup): Fehler melden, Warnung ausgeben oder automatisch ein neues FULL erzeugen.{% else %}Action when a DIFF/LOG chain is broken (e.g. due to a foreign backup): raise error, log warning, or auto-heal by taking a fresh FULL backup.{% endif %}">?</span>
+          </label>
+          <select id="broken_chain_behavior" name="broken_chain_behavior">
+            <option value="generate_error"{% if editing.broken_chain_behavior == "generate_error" %} selected{% endif %}>{% if is_de %}Fehler erzeugen (Generate Error){% else %}Generate Error{% endif %}</option>
+            <option value="generate_warning"{% if editing.broken_chain_behavior == "generate_warning" %} selected{% endif %}>{% if is_de %}Warnung erzeugen (Generate Warning){% else %}Generate Warning{% endif %}</option>
+            <option value="make_full_backup"{% if editing.broken_chain_behavior == "make_full_backup" %} selected{% endif %}>{% if is_de %}Automatisch FULL-Backup erstellen (Make Full Backup){% else %}Make Full Backup (Auto-Heal){% endif %}</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field-grid-2" style="margin-top:10px;">
+        <div>
+          <label class="check-row"><input type="checkbox" name="one_db_at_a_time" value="true"{% if editing.one_db_at_a_time %} checked{% endif %} /> <span>{% if is_de %}Eine DB sichern → komprimieren → senden → bereinigen → nächste DB (empfohlener Standard){% else %}Backup one DB → compress → send → clean → repeat (recommended default){% endif %}</span></label>
+          <label class="check-row"><input type="checkbox" name="subfolder_per_database" value="true"{% if editing.subfolder_per_database %} checked{% endif %} /> <span>{% if is_de %}Jede Datenbank in eigenen Unterordner ablegen{% else %}Place the backup for each database into its own subfolder{% endif %}</span></label>
+          <label class="check-row"><input type="checkbox" name="checksum" value="true"{% if editing.checksum %} checked{% endif %} /> <span>{% if is_de %}CHECKSUM aktivieren (Standard){% else %}Enable CHECKSUM (default){% endif %}</span></label>
+        </div>
+        <div>
+          <label class="check-row"><input type="checkbox" name="verify_after_backup" value="true"{% if editing.verify_after_backup %} checked{% endif %} /> <span>{% if is_de %}Verify after Backup ausführen (RESTORE VERIFYONLY / pg_restore, Standard){% else %}Verify after Backup (RESTORE VERIFYONLY / pg_restore, default){% endif %}</span></label>
+          <label class="check-row"><input type="checkbox" name="copy_only" value="true"{% if editing.copy_only %} checked{% endif %} /> <span>COPY_ONLY {% if is_de %}(unterbricht bestehende Fremd-Ketten nicht){% else %}(never disrupts competing backup chains){% endif %}</span></label>
+          <label class="check-row"><input type="checkbox" name="ignore_offline_databases" value="true"{% if editing.ignore_offline_databases %} checked{% endif %} /> <span>{% if is_de %}Offline-Datenbanken ignorieren (mit Warnung überspringen){% else %}Ignore Offline Databases (skip with warning){% endif %}</span></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button type="submit" class="btn-success">{% if is_de %}Backup-Job speichern{% else %}Save Backup Job{% endif %}</button>
+      <a class="btn btn-secondary" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Abbrechen{% else %}Cancel{% endif %}</a>
+    </div>
+  </form>
+</div>
+{% endif %}
+
+<script>
+  const JOB_CSRF = "{{ csrf_token }}";
+  const JOB_IS_DE = {% if is_de %}true{% else %}false{% endif %};
+
+  function toggleJobDbSelection() {
+    const mode = document.getElementById('selection_mode')?.value;
+    const wrap = document.getElementById('job-selected-csv-wrap');
+    if (wrap) wrap.classList.toggle('hidden', mode === 'all_non_system');
+  }
+
+  function refreshJobDbChecklistVisibility() {
+    const showSys = document.getElementById('show_system_databases')?.checked;
+    document.querySelectorAll('#job-db-checklist .job-db-row').forEach(function (row) {
+      const isSys = row.getAttribute('data-system') === '1';
+      row.classList.toggle('hidden', isSys && !showSys);
+    });
+  }
+
+  async function loadJobServerDatabases() {
+    const connId = document.getElementById('job_connection_id')?.value;
+    const box = document.getElementById('job-discover-result');
+    const list = document.getElementById('job-db-checklist');
+    if (!connId) {
+      box.className = 'inline-result show err';
+      box.textContent = JOB_IS_DE ? 'Bitte zuerst oben eine DBMS-Verbindung auswählen.' : 'Please select a DBMS connection above first.';
+      return;
+    }
+    const btn = document.getElementById('btn-job-discover');
+    btn.disabled = true;
+    box.className = 'inline-result show info';
+    box.textContent = JOB_IS_DE ? 'Lade Datenbanken vom Server…' : 'Loading databases from server…';
+    try {
+      const resp = await fetch('/api/databases/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
+        body: JSON.stringify({ csrf_token: JOB_CSRF, connection_id: connId })
+      });
+      const data = await resp.json();
+      if (!data.ok) {
+        box.className = 'inline-result show err';
+        box.textContent = data.error || 'Discovery failed';
+        return;
+      }
+      box.className = 'inline-result show ok';
+      box.textContent = (JOB_IS_DE ? 'Geladen: ' : 'Loaded: ') + data.databases.length + ' (' + data.server_banner + ')';
+      const existing = (document.getElementById('selected_databases_csv')?.value || '')
+        .split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+      list.textContent = '';
+      data.databases.forEach(function (db) {
+        const label = document.createElement('label');
+        label.className = 'check-row job-db-row';
+        label.setAttribute('data-system', db.is_system ? '1' : '0');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.name = 'selected_db';
+        cb.value = db.name;
+        cb.checked = existing.length ? existing.includes(db.name.toLowerCase()) : !db.is_system;
+        const nameEl = document.createElement('strong');
+        nameEl.textContent = db.name;
+        const meta = document.createElement('span');
+        meta.className = 'small muted';
+        meta.textContent = db.recovery_model + ' · ' + db.state + ' · ' + db.size_mib + ' MiB';
+        label.appendChild(cb);
+        label.appendChild(nameEl);
+        label.appendChild(meta);
+        list.appendChild(label);
+      });
+      list.classList.remove('hidden');
+      refreshJobDbChecklistVisibility();
+    } catch (e) {
+      box.className = 'inline-result show err';
+      box.textContent = String(e);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  toggleJobDbSelection();
+</script>
+{% endblock %}

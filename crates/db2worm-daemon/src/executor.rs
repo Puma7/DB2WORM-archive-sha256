@@ -666,3 +666,208 @@ async fn finalize_with_notify(
         dead_man_pinged,
     }
 }
+
+/// Executes a named `BackupJobConfig` end-to-end: resolves its DBMS connection, optional dynamic
+/// `AllNonSystem` database discovery, custom Before/After OS/SQL scripts, job-specific options
+/// (staging dir, encryption, COPY_ONLY, SQL compression, notifications), and optional success alerts.
+pub async fn execute_named_backup_job(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    job_id: &str,
+    action: ScheduledAction,
+) -> ActionRunSummary {
+    let op_id = OperationId::new();
+    let Some(job) = cfg
+        .jobs
+        .iter()
+        .find(|j| j.id.eq_ignore_ascii_case(job_id.trim()))
+        .cloned()
+    else {
+        let msg = format!("Backup job '{job_id}' not found in configuration.");
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "job.run",
+                "E_JOB_NOT_FOUND",
+                msg.clone(),
+            ));
+        }
+        return ActionRunSummary {
+            operation_id: op_id,
+            action,
+            succeeded_dbs: Vec::new(),
+            failed_dbs: vec![(job_id.to_string(), msg)],
+            preflight_warnings: Vec::new(),
+            alert_decision: "job_not_found".to_string(),
+            dead_man_pinged: false,
+        };
+    };
+
+    let Some(conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id))
+        .cloned()
+    else {
+        let msg = format!(
+            "Backup job '{}' references missing DBMS connection '{}'.",
+            job.name, job.connection_id
+        );
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "job.run",
+                "E_CONN_NOT_FOUND",
+                msg.clone(),
+            ));
+        }
+        return ActionRunSummary {
+            operation_id: op_id,
+            action,
+            succeeded_dbs: Vec::new(),
+            failed_dbs: vec![(job.name, msg)],
+            preflight_warnings: Vec::new(),
+            alert_decision: "connection_not_found".to_string(),
+            dead_man_pinged: false,
+        };
+    };
+
+    // Optional opted-in Before-Backup OS script
+    if job.scripts.enabled
+        && let Some(pre_script) = job
+            .scripts
+            .before_backup_script
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        && let Err(err) =
+            crate::standby::run_custom_os_script(pre_script, job.scripts.timeout_secs).await
+    {
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "job.pre_script",
+                "E_PRE_SCRIPT",
+                err.clone(),
+            ));
+        }
+        return ActionRunSummary {
+            operation_id: op_id,
+            action,
+            succeeded_dbs: Vec::new(),
+            failed_dbs: vec![(job.name, err)],
+            preflight_warnings: Vec::new(),
+            alert_decision: "pre_script_failed".to_string(),
+            dead_man_pinged: false,
+        };
+    }
+
+    // Resolve target database list (`AllNonSystem` dynamic discovery OR explicit `Selected` checklist)
+    let mut db_names = job.selected_databases.clone();
+    if job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem {
+        let probe_target = conn.to_database_target("master", &job.options);
+        match conn.engine {
+            DatabaseEngine::MsSql => {
+                if let Ok(ms_cfg) =
+                    crate::producers::MsSqlBackupProducer::new(probe_target).build_client_config()
+                    && let Ok(mut client) = db2worm_db_mssql::MsSqlClient::connect(&ms_cfg).await
+                    && let Ok(found) = client.discover_databases().await
+                {
+                    db_names = found
+                        .into_iter()
+                        .filter(|d| {
+                            let lower = d.name.to_ascii_lowercase();
+                            let sys =
+                                matches!(lower.as_str(), "master" | "model" | "msdb" | "tempdb");
+                            let online_ok = !job.options.ignore_offline_databases
+                                || d.state.eq_ignore_ascii_case("ONLINE");
+                            !sys && online_ok
+                        })
+                        .map(|d| d.name)
+                        .collect();
+                }
+            }
+            DatabaseEngine::PostgreSql => {
+                if let Ok(pg_cfg) =
+                    crate::producers::PostgresBackupProducer::new(probe_target).build_pg_config()
+                    && let Ok(found) =
+                        db2worm_db_postgres::discover_postgres_databases(&pg_cfg).await
+                {
+                    db_names = found
+                        .into_iter()
+                        .filter(|d| !d.name.eq_ignore_ascii_case("postgres"))
+                        .map(|d| d.name)
+                        .collect();
+                }
+            }
+        }
+    }
+
+    let mut effective_cfg = cfg.clone();
+    effective_cfg.encrypt_archives =
+        job.compression.encrypt && job.compression.format != crate::jobs::ArchiveFormat::None;
+    if let Some(ref dms) = job.notifications.dead_man_switch_url
+        && !dms.trim().is_empty()
+    {
+        effective_cfg.notify.dead_man_switch_url = Some(dms.clone());
+    }
+    effective_cfg.databases = db_names
+        .iter()
+        .map(|name| conn.to_database_target(name, &job.options))
+        .collect();
+
+    let effective_action = if job.options.copy_only && action == ScheduledAction::FullRegular {
+        ScheduledAction::FullCopyOnly
+    } else {
+        action
+    };
+
+    let summary =
+        execute_scheduled_action_with_options(&effective_cfg, catalog, effective_action, false)
+            .await;
+
+    // Optional opted-in After-Backup OS script
+    if job.scripts.enabled
+        && let Some(post_script) = job
+            .scripts
+            .after_backup_script
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        && let Err(err) =
+            crate::standby::run_custom_os_script(post_script, job.scripts.timeout_secs).await
+    {
+        warn!(job = %job.name, error = %err, "Post-backup script failed");
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                summary.operation_id,
+                "job.post_script",
+                "E_POST_SCRIPT",
+                err,
+            ));
+        }
+    }
+
+    // Optional success confirmation notification (when explicitly opted in per job)
+    if summary.failed_dbs.is_empty()
+        && !summary.succeeded_dbs.is_empty()
+        && job.notifications.notify_on_success
+        && let Ok(notifier) = Notifier::new(hydrated_notify_config(&effective_cfg))
+    {
+        let _ = notifier
+            .dispatch_report(&NotificationMessage {
+                operation_id: summary.operation_id,
+                severity: "INFO".to_string(),
+                title: format!(
+                    "DB2WORM job '{}' ({effective_action:?}) succeeded",
+                    job.name
+                ),
+                body: format!(
+                    "Backed up {} database(s): {}",
+                    summary.succeeded_dbs.len(),
+                    summary.succeeded_dbs.join(", ")
+                ),
+            })
+            .await;
+    }
+
+    summary
+}

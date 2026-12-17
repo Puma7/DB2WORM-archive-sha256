@@ -70,6 +70,13 @@ pub enum ArchiverError {
     ProcessIo(#[from] std::io::Error),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArchiveFormatKind {
+    #[default]
+    SevenZip,
+    Zip,
+}
+
 #[derive(Debug, Clone)]
 pub struct SevenZipConfig {
     pub binary_path: PathBuf,
@@ -77,10 +84,15 @@ pub struct SevenZipConfig {
     pub expected_sha256: Option<String>,
     /// Optional expected lowercase SHA-256 hex digest of sibling `7z.dll` (checked when binary is `7z.exe`).
     pub expected_dll_sha256: Option<String>,
+    pub format: ArchiveFormatKind,
     pub compression_level: u8,
     pub max_threads: Option<u8>,
     pub encrypt_headers: bool,
     pub low_priority: bool,
+    /// Optional split volume size in MiB (e.g. `4096` -> `-v4096m`).
+    pub split_volume_mb: Option<u64>,
+    /// Pre-validated extra compression switches (e.g. `-m0=lzma2`, `-mmt=6`).
+    pub extra_switches: Vec<String>,
     /// Optional upper bound on total uncompressed bytes extracted from a single archive (zip-bomb defense).
     pub max_extract_bytes: Option<u64>,
     /// Hard wall-clock timeout for a single 7-Zip child process (`kill_on_drop` enforced).
@@ -95,10 +107,13 @@ impl SevenZipConfig {
             binary_path,
             expected_sha256: None,
             expected_dll_sha256: None,
+            format: ArchiveFormatKind::SevenZip,
             compression_level: DEFAULT_COMPRESSION_LEVEL,
             max_threads: Some(DEFAULT_MAX_THREADS),
             encrypt_headers: true,
             low_priority: true,
+            split_volume_mb: None,
+            extra_switches: Vec::new(),
             max_extract_bytes: None,
             command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
         })
@@ -276,8 +291,12 @@ impl SevenZipArchiver {
         }
 
         let mut cmd = self.build_base_command();
+        let format_flag = match self.config.format {
+            ArchiveFormatKind::SevenZip => "-t7z",
+            ArchiveFormatKind::Zip => "-tzip",
+        };
         cmd.arg("a")
-            .arg("-t7z")
+            .arg(format_flag)
             .arg("-bd")
             .arg("-y")
             .arg(format!("-mx={}", self.config.compression_level));
@@ -285,11 +304,23 @@ impl SevenZipArchiver {
         if let Some(threads) = self.config.max_threads {
             cmd.arg(format!("-mmt={threads}"));
         }
+        if let Some(vol_mb) = self.config.split_volume_mb
+            && vol_mb > 0
+        {
+            cmd.arg(format!("-v{vol_mb}m"));
+        }
+        for sw in &self.config.extra_switches {
+            cmd.arg(sw);
+        }
 
         let encrypted = valid_password.is_some();
-        let header_encrypted = encrypted && self.config.encrypt_headers;
+        let header_encrypted = encrypted
+            && self.config.format == ArchiveFormatKind::SevenZip
+            && self.config.encrypt_headers;
         if encrypted {
-            if self.config.encrypt_headers {
+            if self.config.format == ArchiveFormatKind::Zip {
+                cmd.arg("-mem=AES256");
+            } else if self.config.encrypt_headers {
                 cmd.arg("-mhe=on");
             }
             // Bare `-p` instructs 7-Zip to read the passphrase from stdin without exposing it in argv.
@@ -320,24 +351,31 @@ impl SevenZipArchiver {
             });
         }
 
-        // Verify archive integrity immediately before hashing and upload.
-        self.test_archive(output_archive, valid_password).await?;
+        // Verify archive integrity immediately before hashing and upload (supports split .001 volumes).
+        let primary_path = if tokio::fs::try_exists(output_archive).await? {
+            output_archive.to_path_buf()
+        } else {
+            let mut vol1 = output_archive.as_os_str().to_os_string();
+            vol1.push(".001");
+            PathBuf::from(vol1)
+        };
+        self.test_archive(&primary_path, valid_password).await?;
 
-        let hash_path = output_archive.to_path_buf();
+        let hash_path = primary_path.clone();
         let (archive_sha256, archive_size_bytes) =
             tokio::task::spawn_blocking(move || sha256_file(&hash_path))
                 .await
                 .map_err(|e| ArchiverError::ProcessIo(std::io::Error::other(e.to_string())))??;
 
         info!(
-            archive = %output_archive.display(),
+            archive = %primary_path.display(),
             original_size_bytes,
             archive_size_bytes,
             "7-Zip archive created and verified"
         );
 
         Ok(ArchiveResult {
-            archive_path: output_archive.to_path_buf(),
+            archive_path: primary_path,
             archive_size_bytes,
             archive_sha256,
             original_size_bytes,
@@ -804,10 +842,13 @@ Attributes = D
             binary_path: fake_exe.clone(),
             expected_sha256: Some(exe_sha),
             expected_dll_sha256: None,
+            format: ArchiveFormatKind::SevenZip,
             compression_level: DEFAULT_COMPRESSION_LEVEL,
             max_threads: Some(DEFAULT_MAX_THREADS),
             encrypt_headers: true,
             low_priority: true,
+            split_volume_mb: None,
+            extra_switches: Vec::new(),
             max_extract_bytes: None,
             command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
         };
@@ -993,6 +1034,29 @@ Attributes = D
             .compress_file(&input, &archive, None)
             .await
             .unwrap();
+
+        // Standard ZIP + AES-256 + extra switches + split volume roundtrip
+        let mut zip_cfg = archiver.config().clone();
+        zip_cfg.format = ArchiveFormatKind::Zip;
+        zip_cfg.extra_switches = vec!["-mmt=2".to_string()];
+        let zip_archiver = SevenZipArchiver::new(zip_cfg).unwrap();
+        let zip_out = dir.path().join("sample.zip");
+        let zip_res = zip_archiver
+            .compress_file(&input, &zip_out, Some(&password))
+            .await
+            .unwrap();
+        assert!(zip_res.encrypted);
+        assert!(!zip_res.header_encrypted);
+
+        let mut split_cfg = archiver.config().clone();
+        split_cfg.split_volume_mb = Some(1);
+        let split_archiver = SevenZipArchiver::new(split_cfg).unwrap();
+        let split_out = dir.path().join("split_sample.7z");
+        let split_res = split_archiver
+            .compress_file(&input, &split_out, None)
+            .await
+            .unwrap();
+        assert!(split_res.archive_path.to_string_lossy().ends_with(".001"));
 
         // Validation guards
         let mut bad_level = archiver.config().clone();

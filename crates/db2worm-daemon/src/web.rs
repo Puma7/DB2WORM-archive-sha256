@@ -19,6 +19,7 @@ use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_re
 use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version, discover_postgres_databases,
 };
+use db2worm_notify::{SmtpConfig, SmtpTlsMode};
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script,
@@ -29,12 +30,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::JobCoordinator;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme};
-use crate::executor::{execute_scheduled_action_with_options, save_observed_worm_level};
+use crate::executor::{
+    execute_named_backup_job, execute_scheduled_action_with_options, save_observed_worm_level,
+};
+use crate::jobs::{
+    ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
+    CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig, JobNotificationConfig,
+    JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode, RestoreMirrorTaskConfig,
+    SqlServerCompressionMode, next_job_action_after, parse_and_validate_7z_switches, slugify_id,
+};
 use crate::pipeline::{check_network_gate, open_configured_storage, upload_worm_test_file};
 use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
 };
 use crate::service::{render_systemd_unit, render_windows_service_commands};
+use crate::standby::{
+    HostHealthSnapshot, StandbyRestorePlan, build_standby_restore_plan,
+    collect_host_health_snapshot,
+};
 
 pub struct AppState {
     pub config: Mutex<DaemonConfig>,
@@ -256,6 +269,8 @@ pub struct UiParams {
     pub q: Option<String>,
     pub db: Option<String>,
     pub stop_at: Option<String>,
+    pub edit: Option<String>,
+    pub new: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -346,6 +361,8 @@ pub struct DbConnectionRequest {
     pub csrf_token: Option<String>,
     /// If set, test the already-configured database by name (optionally using `password_once`).
     pub configured_name: Option<String>,
+    /// If set, test or discover databases using a saved `DbmsConnectionConfig` by ID.
+    pub connection_id: Option<String>,
     pub engine: Option<String>,
     pub host: Option<String>,
     pub port: Option<String>,
@@ -410,6 +427,122 @@ pub struct TestUploadForm {
     pub smb_password_once: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PreviewRestoreTaskRequest {
+    pub csrf_token: Option<String>,
+    pub task_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PreviewRestoreTaskResponse {
+    ok: bool,
+    plan: Option<StandbyRestorePlan>,
+    error: Option<String>,
+    operation_id: String,
+}
+
+struct DbmsConnectionView {
+    id: String,
+    name: String,
+    engine: String,
+    endpoint: String,
+    encrypt_connection: bool,
+    trust_server_certificate: bool,
+    auth: String,
+    secret_ready: bool,
+}
+
+struct BackupJobSummaryView {
+    id: String,
+    name: String,
+    enabled: bool,
+    connection_name: String,
+    databases_label: String,
+    destination_label: String,
+    schedule_label: String,
+    next_run_label: String,
+    compression_label: String,
+    options_label: String,
+}
+
+struct JobEditorView {
+    id: String,
+    name: String,
+    enabled: bool,
+    connection_id: String,
+    selection_mode: String,
+    selected_databases_csv: String,
+    show_system_databases: bool,
+    destination_label: String,
+    local_backup_copy_dir: String,
+    full_interval_hours: u32,
+    full_hour_utc: u32,
+    full_minute_utc: u32,
+    diff_enabled: bool,
+    diff_interval_hours: u32,
+    diff_start_hour_utc: u32,
+    diff_end_hour_utc: u32,
+    diff_minute_utc: u32,
+    log_enabled: bool,
+    log_interval_minutes: u32,
+    log_offset_minute: u32,
+    wd_1: bool,
+    wd_2: bool,
+    wd_3: bool,
+    wd_4: bool,
+    wd_5: bool,
+    wd_6: bool,
+    wd_7: bool,
+    days_of_month_csv: String,
+    first_full_start_iso: String,
+    run_missed_backups: bool,
+    restore_test_enabled: bool,
+    restore_test_weekday: u32,
+    restore_test_hour_utc: u32,
+    restore_test_minute_utc: u32,
+    notify_on_failure: bool,
+    notify_on_success: bool,
+    send_email_confirmation: bool,
+    dead_man_switch_url: String,
+    archive_format: String,
+    compression_level: u8,
+    compression_priority: String,
+    split_volume_mb: String,
+    filename_template: String,
+    custom_7z_switches: String,
+    encrypt: bool,
+    password_env: String,
+    scripts_enabled: bool,
+    before_backup_sql: String,
+    after_backup_sql: String,
+    before_backup_script: String,
+    after_backup_script: String,
+    script_timeout_secs: u64,
+    temp_staging_dir: String,
+    subfolder_per_database: bool,
+    one_db_at_a_time: bool,
+    checksum: bool,
+    verify_after_backup: bool,
+    copy_only: bool,
+    ignore_offline_databases: bool,
+    sql_compression: String,
+    broken_chain_behavior: String,
+}
+
+struct RestoreTaskView {
+    id: String,
+    name: String,
+    enabled: bool,
+    source_job_id: String,
+    source_database: String,
+    source_worm_subdir: String,
+    target_connection_name: String,
+    target_database_name: String,
+    restore_mode: String,
+    run_after_backup: bool,
+    poll_interval_minutes: u32,
+}
+
 struct UiChrome {
     lang: String,
     theme: String,
@@ -417,6 +550,7 @@ struct UiChrome {
     theme_toggle_label: String,
     mode_label: String,
     nav_overview: String,
+    nav_jobs: String,
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
@@ -428,30 +562,33 @@ impl UiChrome {
             Theme::Light => "dark",
             Theme::Dark => "light",
         };
-        let (theme_toggle, nav_overview, nav_restore, nav_history, nav_settings) = match locale {
-            Locale::En => (
-                if theme == Theme::Light {
-                    "Dark Mode"
-                } else {
-                    "Light Mode"
-                },
-                "Overview",
-                "Restore",
-                "History",
-                "Settings",
-            ),
-            Locale::De => (
-                if theme == Theme::Light {
-                    "Dunkel"
-                } else {
-                    "Hell"
-                },
-                "Übersicht",
-                "Wiederherstellung",
-                "Verlauf",
-                "Einstellungen",
-            ),
-        };
+        let (theme_toggle, nav_overview, nav_jobs, nav_restore, nav_history, nav_settings) =
+            match locale {
+                Locale::En => (
+                    if theme == Theme::Light {
+                        "Dark Mode"
+                    } else {
+                        "Light Mode"
+                    },
+                    "Servers & Overview",
+                    "Backup Jobs",
+                    "Restore & Mirror",
+                    "History",
+                    "Settings",
+                ),
+                Locale::De => (
+                    if theme == Theme::Light {
+                        "Dunkel"
+                    } else {
+                        "Hell"
+                    },
+                    "Server & Übersicht",
+                    "Backup-Jobs",
+                    "Restore & Mirror",
+                    "Verlauf",
+                    "Einstellungen",
+                ),
+            };
         let mode_label = match mode {
             OperatingMode::Test => "TEST",
             OperatingMode::Production => "PRODUCTION",
@@ -463,6 +600,7 @@ impl UiChrome {
             theme_toggle_label: theme_toggle.to_string(),
             mode_label: mode_label.to_string(),
             nav_overview: nav_overview.to_string(),
+            nav_jobs: nav_jobs.to_string(),
             nav_restore: nav_restore.to_string(),
             nav_history: nav_history.to_string(),
             nav_settings: nav_settings.to_string(),
@@ -490,6 +628,7 @@ struct DashboardTemplate {
     theme_toggle_label: String,
     mode_label: String,
     nav_overview: String,
+    nav_jobs: String,
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
@@ -510,6 +649,37 @@ struct DashboardTemplate {
     zero_db_warning: String,
     next_runs_summary: String,
     databases: Vec<DbRowView>,
+    host: HostHealthSnapshot,
+    connections: Vec<DbmsConnectionView>,
+    jobs: Vec<BackupJobSummaryView>,
+    csrf_token: String,
+}
+
+#[derive(Template)]
+#[template(path = "jobs.html")]
+struct BackupJobsTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_history: String,
+    nav_settings: String,
+    current_path: String,
+    page_title: String,
+    csrf_token: String,
+    status_message: String,
+    status_is_error: bool,
+    jobs: Vec<BackupJobSummaryView>,
+    connections: Vec<DbmsConnectionView>,
+    editing: JobEditorView,
+    show_editor: bool,
+    smtp_configured: bool,
+    archive_pw_set: bool,
 }
 
 struct PlanStepView {
@@ -545,6 +715,7 @@ struct RestoreTemplate {
     theme_toggle_label: String,
     mode_label: String,
     nav_overview: String,
+    nav_jobs: String,
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
@@ -566,6 +737,12 @@ struct RestoreTemplate {
     latest_utc: String,
     is_postgres: bool,
     has_backups: bool,
+    restore_tasks: Vec<RestoreTaskView>,
+    connections: Vec<DbmsConnectionView>,
+    jobs: Vec<BackupJobSummaryView>,
+    csrf_token: String,
+    status_message: String,
+    status_is_error: bool,
 }
 
 struct EventRowView {
@@ -587,6 +764,7 @@ struct HistoryTemplate {
     theme_toggle_label: String,
     mode_label: String,
     nav_overview: String,
+    nav_jobs: String,
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
@@ -609,6 +787,7 @@ struct SettingsTemplate {
     theme_toggle_label: String,
     mode_label: String,
     nav_overview: String,
+    nav_jobs: String,
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
@@ -630,13 +809,27 @@ struct SettingsTemplate {
     btn_test_upload: String,
     btn_cutover: String,
     configured_databases: Vec<ConfiguredDbView>,
+    connections: Vec<DbmsConnectionView>,
     status_message: String,
     status_is_error: bool,
     active_storage_type: String,
     smb_password_env_set: bool,
     s3_keys_env_set: bool,
     seven_zip_password_env_set: bool,
+    smtp_password_env_set: bool,
     next_runs_summary: String,
+    cfg_server_name: String,
+    cfg_timezone: String,
+    cfg_health_check_enabled: bool,
+    cfg_min_free_disk_gb: u64,
+    cfg_alert_on_server_down: bool,
+    cfg_alert_on_db_health_error: bool,
+    cfg_smtp_host: String,
+    cfg_smtp_port: u16,
+    cfg_smtp_username: String,
+    cfg_smtp_from: String,
+    cfg_smtp_to: String,
+    cfg_smtp_tls_mode: String,
     cfg_locale: String,
     cfg_theme: String,
     cfg_mode: String,
@@ -676,10 +869,26 @@ struct SettingsTemplate {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(dashboard_handler))
+        .route("/backup-jobs", get(backup_jobs_handler))
+        .route("/backup-jobs/save", post(save_backup_job_handler))
+        .route("/backup-jobs/delete", post(delete_backup_job_handler))
+        .route("/backup-jobs/run", post(run_backup_job_handler))
         .route("/restore", get(restore_handler))
+        .route("/restore/tasks/save", post(save_restore_task_handler))
+        .route("/restore/tasks/delete", post(delete_restore_task_handler))
+        .route(
+            "/api/restore/tasks/preview",
+            post(preview_restore_task_handler),
+        )
         .route("/history", get(history_handler))
         .route("/settings", get(settings_handler))
         .route("/settings/save", post(save_settings_handler))
+        .route("/settings/server/save", post(save_server_and_smtp_handler))
+        .route("/settings/connections/save", post(save_connection_handler))
+        .route(
+            "/settings/connections/remove",
+            post(remove_connection_handler),
+        )
         .route("/settings/databases/add", post(add_database_handler))
         .route(
             "/settings/databases/bulk-add",
@@ -933,6 +1142,7 @@ async fn dashboard_handler(
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
         nav_overview: chrome.nav_overview,
+        nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
@@ -953,6 +1163,10 @@ async fn dashboard_handler(
         zero_db_warning,
         next_runs_summary,
         databases,
+        host: collect_host_health_snapshot(&cfg),
+        connections: build_connection_views(&cfg),
+        jobs: build_job_summary_views(&cfg, locale),
+        csrf_token: state.csrf_token.clone(),
     };
 
     render_template(tmpl)
@@ -1204,6 +1418,7 @@ async fn restore_handler(
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
         nav_overview: chrome.nav_overview,
+        nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
@@ -1230,6 +1445,12 @@ async fn restore_handler(
         latest_utc,
         is_postgres,
         has_backups,
+        restore_tasks: build_restore_task_views(&cfg),
+        connections: build_connection_views(&cfg),
+        jobs: build_job_summary_views(&cfg, locale),
+        csrf_token: state.csrf_token.clone(),
+        status_message: String::new(),
+        status_is_error: false,
     })
 }
 
@@ -1293,6 +1514,7 @@ async fn history_handler(
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
         nav_overview: chrome.nav_overview,
+        nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
@@ -2017,6 +2239,33 @@ fn resolve_db_connection_request(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(SecretString::new);
+
+    if let Some(conn_id) = clean_opt(&req.connection_id) {
+        let conn = cfg
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&conn_id))
+            .ok_or_else(|| format!("DBMS connection '{conn_id}' not found."))?;
+        let pw = once_pw.or_else(|| {
+            conn.password_env
+                .as_deref()
+                .and_then(|k| std::env::var(k).ok())
+                .filter(|v| !v.is_empty())
+                .map(SecretString::new)
+        });
+        return Ok(ResolvedDbConn {
+            engine: conn.engine,
+            host: conn.host.clone(),
+            port: conn.port,
+            instance_name: conn.instance_name.clone(),
+            username: conn.username.clone(),
+            password_env: conn.password_env.clone(),
+            password: pw,
+            windows_auth: conn.windows_auth,
+            trust_server_certificate: conn.trust_server_certificate,
+            database_name: clean_opt(&req.database_name),
+        });
+    }
 
     if let Some(conf_name) = clean_opt(&req.configured_name) {
         let target = cfg
@@ -3355,6 +3604,18 @@ fn render_settings_page(
         OperatingMode::Production => "production",
     };
 
+    let smtp_password_env_set = std::env::var("DB2WORM_SMTP_PASSWORD")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let smtp = cfg.notify.smtp.as_ref();
+    let cfg_smtp_tls_mode = match smtp.map(|s| s.tls_mode).unwrap_or_default() {
+        SmtpTlsMode::Auto => "auto",
+        SmtpTlsMode::StartTls => "start_tls",
+        SmtpTlsMode::ImplicitTls => "implicit_tls",
+        SmtpTlsMode::None => "none",
+    }
+    .to_string();
+
     render_template(SettingsTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -3363,6 +3624,7 @@ fn render_settings_page(
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
         nav_overview: chrome.nav_overview,
+        nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
@@ -3389,13 +3651,27 @@ fn render_settings_page(
         btn_test_upload: btn_test_upload.to_string(),
         btn_cutover: btn_cutover.to_string(),
         configured_databases,
+        connections: build_connection_views(cfg),
         status_message,
         status_is_error,
         active_storage_type,
         smb_password_env_set,
         s3_keys_env_set,
         seven_zip_password_env_set,
+        smtp_password_env_set,
         next_runs_summary,
+        cfg_server_name: cfg.server.server_name.clone(),
+        cfg_timezone: cfg.server.timezone.clone(),
+        cfg_health_check_enabled: cfg.server.health_check_enabled,
+        cfg_min_free_disk_gb: cfg.server.min_free_disk_gb,
+        cfg_alert_on_server_down: cfg.server.alert_on_server_down,
+        cfg_alert_on_db_health_error: cfg.server.alert_on_db_health_error,
+        cfg_smtp_host: smtp.map(|s| s.host.clone()).unwrap_or_default(),
+        cfg_smtp_port: smtp.map(|s| s.port).unwrap_or(587),
+        cfg_smtp_username: smtp.map(|s| s.username.clone()).unwrap_or_default(),
+        cfg_smtp_from: smtp.map(|s| s.from.clone()).unwrap_or_default(),
+        cfg_smtp_to: smtp.map(|s| s.to.join(", ")).unwrap_or_default(),
+        cfg_smtp_tls_mode,
         cfg_locale: cfg.locale.code().to_string(),
         cfg_theme: cfg.theme.as_str().to_string(),
         cfg_mode: cfg_mode.to_string(),
@@ -3573,5 +3849,1163 @@ fn parse_vendor_profile(raw: &str) -> NasVendorProfile {
         "generic_smb" => NasVendorProfile::GenericSmb,
         "local_usb_offline" => NasVendorProfile::LocalUsbOffline,
         _ => NasVendorProfile::SynologyWriteOnce,
+    }
+}
+
+fn build_connection_views(cfg: &DaemonConfig) -> Vec<DbmsConnectionView> {
+    cfg.connections
+        .iter()
+        .map(|c| {
+            let endpoint = match (&c.instance_name, c.port) {
+                (Some(inst), _) => format!("{}\\{inst}", c.host),
+                (None, Some(p)) => format!("{}:{p}", c.host),
+                (None, None) => c.host.clone(),
+            };
+            let secret_ready = if c.windows_auth {
+                true
+            } else if let Some(env_name) =
+                c.password_env.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                std::env::var(env_name)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+            } else {
+                true
+            };
+            let auth = if c.windows_auth {
+                "Windows SSPI".to_string()
+            } else {
+                format!(
+                    "{} (env: {})",
+                    c.username.as_deref().unwrap_or("—"),
+                    c.password_env.as_deref().unwrap_or("DB2WORM_DB_PASSWORD")
+                )
+            };
+            DbmsConnectionView {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                engine: format!("{:?}", c.engine),
+                endpoint,
+                encrypt_connection: c.encrypt_connection,
+                trust_server_certificate: c.trust_server_certificate,
+                auth,
+                secret_ready,
+            }
+        })
+        .collect()
+}
+
+fn build_job_summary_views(cfg: &DaemonConfig, locale: Locale) -> Vec<BackupJobSummaryView> {
+    let now = Utc::now();
+    let full_act = match cfg.mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    cfg.jobs
+        .iter()
+        .map(|j| {
+            let conn_name = cfg
+                .connections
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(&j.connection_id))
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| {
+                    if j.connection_id.is_empty() {
+                        "—".to_string()
+                    } else {
+                        j.connection_id.clone()
+                    }
+                });
+            let databases_label = match j.selection_mode {
+                DatabaseSelectionMode::AllNonSystem => match locale {
+                    Locale::De => "Alle Nicht-System-DBs".to_string(),
+                    Locale::En => "All Non-System DBs".to_string(),
+                },
+                DatabaseSelectionMode::Selected => {
+                    if j.selected_databases.is_empty() {
+                        "—".to_string()
+                    } else if j.selected_databases.len() <= 3 {
+                        j.selected_databases.join(", ")
+                    } else {
+                        format!(
+                            "{} (+{})",
+                            j.selected_databases[..2].join(", "),
+                            j.selected_databases.len() - 2
+                        )
+                    }
+                }
+            };
+            let mut dest = j.destination_label.clone();
+            if let Some(ref local_cp) = j.options.local_backup_copy_dir {
+                dest.push_str(&format!(" + {}", local_cp.display()));
+            }
+            let schedule_label = format!(
+                "FULL /{}h ({:02}:{:02} UTC) · DIFF {} · LOG {}",
+                j.schedule.full_interval_hours,
+                j.schedule.full_hour_utc,
+                j.schedule.full_minute_utc,
+                if j.schedule.diff_enabled {
+                    format!("/{}h", j.schedule.diff_interval_hours)
+                } else {
+                    "off".to_string()
+                },
+                if j.schedule.log_enabled {
+                    format!("/{}m", j.schedule.log_interval_minutes)
+                } else {
+                    "off".to_string()
+                }
+            );
+            let next_run_label = next_job_action_after(&j.schedule, cfg.mode, full_act, now)
+                .map_or_else(
+                    || "—".to_string(),
+                    |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+                );
+            let fmt_str = match j.compression.format {
+                ArchiveFormat::SevenZip => format!("7-Zip L{}", j.compression.level),
+                ArchiveFormat::Zip => format!("ZIP L{}", j.compression.level),
+                ArchiveFormat::None => "None".to_string(),
+            };
+            let compression_label =
+                if j.compression.encrypt && j.compression.format != ArchiveFormat::None {
+                    format!("{fmt_str} + AES-256")
+                } else {
+                    fmt_str
+                };
+            let mut flags = Vec::new();
+            if j.options.one_db_at_a_time {
+                flags.push("1-by-1");
+            }
+            if j.options.checksum {
+                flags.push("CHECKSUM");
+            }
+            if j.options.verify_after_backup {
+                flags.push("VERIFY");
+            }
+            if j.options.copy_only {
+                flags.push("COPY_ONLY");
+            }
+            BackupJobSummaryView {
+                id: j.id.clone(),
+                name: j.name.clone(),
+                enabled: j.enabled,
+                connection_name: conn_name,
+                databases_label,
+                destination_label: dest,
+                schedule_label,
+                next_run_label,
+                compression_label,
+                options_label: flags.join(" · "),
+            }
+        })
+        .collect()
+}
+
+fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
+    let has_wd =
+        |d: u32| job.schedule.run_weekdays.is_empty() || job.schedule.run_weekdays.contains(&d);
+    JobEditorView {
+        id: job.id.clone(),
+        name: job.name.clone(),
+        enabled: job.enabled,
+        connection_id: job.connection_id.clone(),
+        selection_mode: match job.selection_mode {
+            DatabaseSelectionMode::AllNonSystem => "all_non_system",
+            DatabaseSelectionMode::Selected => "selected",
+        }
+        .to_string(),
+        selected_databases_csv: job.selected_databases.join(", "),
+        show_system_databases: job.show_system_databases,
+        destination_label: job.destination_label.clone(),
+        local_backup_copy_dir: job
+            .options
+            .local_backup_copy_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        full_interval_hours: job.schedule.full_interval_hours,
+        full_hour_utc: job.schedule.full_hour_utc,
+        full_minute_utc: job.schedule.full_minute_utc,
+        diff_enabled: job.schedule.diff_enabled,
+        diff_interval_hours: job.schedule.diff_interval_hours,
+        diff_start_hour_utc: job.schedule.diff_start_hour_utc,
+        diff_end_hour_utc: job.schedule.diff_end_hour_utc,
+        diff_minute_utc: job.schedule.diff_minute_utc,
+        log_enabled: job.schedule.log_enabled,
+        log_interval_minutes: job.schedule.log_interval_minutes,
+        log_offset_minute: job.schedule.log_offset_minute,
+        wd_1: has_wd(1),
+        wd_2: has_wd(2),
+        wd_3: has_wd(3),
+        wd_4: has_wd(4),
+        wd_5: has_wd(5),
+        wd_6: has_wd(6),
+        wd_7: has_wd(7),
+        days_of_month_csv: job
+            .schedule
+            .days_of_month
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        first_full_start_iso: job
+            .schedule
+            .first_full_start_utc
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_default(),
+        run_missed_backups: job.schedule.run_missed_backups,
+        restore_test_enabled: job.schedule.restore_test_enabled,
+        restore_test_weekday: job.schedule.restore_test_weekday,
+        restore_test_hour_utc: job.schedule.restore_test_hour_utc,
+        restore_test_minute_utc: job.schedule.restore_test_minute_utc,
+        notify_on_failure: job.notifications.notify_on_failure,
+        notify_on_success: job.notifications.notify_on_success,
+        send_email_confirmation: job.notifications.send_email_confirmation,
+        dead_man_switch_url: job
+            .notifications
+            .dead_man_switch_url
+            .clone()
+            .unwrap_or_default(),
+        archive_format: match job.compression.format {
+            ArchiveFormat::SevenZip => "seven_zip",
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::None => "none",
+        }
+        .to_string(),
+        compression_level: job.compression.level,
+        compression_priority: match job.compression.priority {
+            CompressionPriority::Low => "low",
+            CompressionPriority::BelowNormal => "below_normal",
+            CompressionPriority::Normal => "normal",
+            CompressionPriority::High => "high",
+        }
+        .to_string(),
+        split_volume_mb: job
+            .compression
+            .split_volume_mb
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        filename_template: job.compression.filename_template.clone(),
+        custom_7z_switches: job.compression.custom_7z_switches.join(" "),
+        encrypt: job.compression.encrypt,
+        password_env: job.compression.password_env.clone(),
+        scripts_enabled: job.scripts.enabled,
+        before_backup_sql: job.scripts.before_backup_sql.clone().unwrap_or_default(),
+        after_backup_sql: job.scripts.after_backup_sql.clone().unwrap_or_default(),
+        before_backup_script: job.scripts.before_backup_script.clone().unwrap_or_default(),
+        after_backup_script: job.scripts.after_backup_script.clone().unwrap_or_default(),
+        script_timeout_secs: job.scripts.timeout_secs,
+        temp_staging_dir: job
+            .options
+            .temp_staging_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        subfolder_per_database: job.options.subfolder_per_database,
+        one_db_at_a_time: job.options.one_db_at_a_time,
+        checksum: job.options.checksum,
+        verify_after_backup: job.options.verify_after_backup,
+        copy_only: job.options.copy_only,
+        ignore_offline_databases: job.options.ignore_offline_databases,
+        sql_compression: match job.options.sql_compression {
+            SqlServerCompressionMode::DoNotCompress => "do_not_compress",
+            SqlServerCompressionMode::Compress => "compress",
+            SqlServerCompressionMode::ServerDefault => "server_default",
+        }
+        .to_string(),
+        broken_chain_behavior: match job.options.broken_chain_behavior {
+            BrokenChainBehavior::GenerateWarning => "generate_warning",
+            BrokenChainBehavior::GenerateError => "generate_error",
+            BrokenChainBehavior::MakeFullBackup => "make_full_backup",
+        }
+        .to_string(),
+    }
+}
+
+fn build_restore_task_views(cfg: &DaemonConfig) -> Vec<RestoreTaskView> {
+    cfg.restore_tasks
+        .iter()
+        .map(|t| {
+            let conn_name = cfg
+                .connections
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(&t.target_connection_id))
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| t.target_connection_id.clone());
+            let mode = match t.restore_mode {
+                RestoreMirrorMode::Recovery => "recovery",
+                RestoreMirrorMode::NoRecovery => "no_recovery",
+                RestoreMirrorMode::Standby => "standby",
+            }
+            .to_string();
+            RestoreTaskView {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                enabled: t.enabled,
+                source_job_id: t.source_job_id.clone().unwrap_or_default(),
+                source_database: t.source_database.clone(),
+                source_worm_subdir: t.source_worm_subdir.clone(),
+                target_connection_name: conn_name,
+                target_database_name: t.target_database_name.clone().unwrap_or_default(),
+                restore_mode: mode,
+                run_after_backup: t.run_after_backup,
+                poll_interval_minutes: t.poll_interval_minutes,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_backup_jobs_page(
+    cfg: &DaemonConfig,
+    csrf_token: &str,
+    locale: Locale,
+    theme: Theme,
+    edit_id: Option<&str>,
+    force_new: bool,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
+    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let mut default_job = BackupJobConfig::default();
+    if let Some(first_conn) = cfg.connections.first() {
+        default_job.connection_id = first_conn.id.clone();
+    }
+    let (editing_job, show_editor) = if let Some(id) = edit_id {
+        if let Some(found) = cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(id)) {
+            (found.clone(), true)
+        } else {
+            (default_job, true)
+        }
+    } else if force_new || cfg.jobs.is_empty() {
+        default_job.id = String::new();
+        (default_job, true)
+    } else {
+        (default_job, false)
+    };
+    let archive_pw_set = std::env::var(&editing_job.compression.password_env)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    render_template(BackupJobsTemplate {
+        is_de: locale == Locale::De,
+        lang: chrome.lang,
+        theme: chrome.theme,
+        alt_theme: chrome.alt_theme,
+        theme_toggle_label: chrome.theme_toggle_label,
+        mode_label: chrome.mode_label,
+        nav_overview: chrome.nav_overview,
+        nav_jobs: chrome.nav_jobs,
+        nav_restore: chrome.nav_restore,
+        nav_history: chrome.nav_history,
+        nav_settings: chrome.nav_settings,
+        current_path: "/backup-jobs".to_string(),
+        page_title: if locale == Locale::De {
+            "Backup-Jobs"
+        } else {
+            "Backup Jobs"
+        }
+        .to_string(),
+        csrf_token: csrf_token.to_string(),
+        status_message,
+        status_is_error,
+        jobs: build_job_summary_views(cfg, locale),
+        connections: build_connection_views(cfg),
+        editing: build_job_editor_view(&editing_job),
+        show_editor,
+        smtp_configured: cfg.notify.smtp.is_some(),
+        archive_pw_set,
+    })
+}
+
+async fn backup_jobs_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<UiParams>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &params);
+    render_backup_jobs_page(
+        &cfg,
+        &state.csrf_token,
+        locale,
+        theme,
+        params.edit.as_deref(),
+        params.new.is_some(),
+        String::new(),
+        false,
+    )
+}
+
+async fn save_backup_job_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let get_s = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let get_b = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1")
+    };
+    let get_u32 = |k: &str, default: u32| -> u32 {
+        get_s(k)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default)
+    };
+    let get_u64 = |k: &str, default: u64| -> u64 {
+        get_s(k)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(default)
+    };
+
+    let name = get_s("name").unwrap_or_else(|| "Backup Job".to_string());
+    let id = get_s("id").unwrap_or_else(|| slugify_id(&name));
+    let connection_id = get_s("connection_id").unwrap_or_default();
+
+    // Collect selected databases from BOTH checkboxes (`selected_db`) and comma/newline text box (`selected_databases_csv`)
+    let mut selected_set = BTreeSet::new();
+    let mut selected_databases = Vec::new();
+    for db in extract_all_urlencoded_fields(&body, "selected_db") {
+        let trimmed = db.trim().to_string();
+        if !trimmed.is_empty() && selected_set.insert(trimmed.to_ascii_lowercase()) {
+            selected_databases.push(trimmed);
+        }
+    }
+    if let Some(csv) = get_s("selected_databases_csv") {
+        for part in csv.split([',', '\n', ';']) {
+            let trimmed = part.trim().to_string();
+            if !trimmed.is_empty() && selected_set.insert(trimmed.to_ascii_lowercase()) {
+                selected_databases.push(trimmed);
+            }
+        }
+    }
+
+    let run_weekdays: Vec<u32> = extract_all_urlencoded_fields(&body, "run_weekdays")
+        .into_iter()
+        .filter_map(|s| s.trim().parse::<u32>().ok())
+        .collect();
+    let days_of_month: Vec<u32> = get_s("days_of_month_csv")
+        .map(|raw| {
+            raw.split([',', ' ', ';'])
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let first_full_start_utc = match get_s("first_full_start_iso") {
+        Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
+            Ok(dt) => Some(dt.with_timezone(&Utc)),
+            Err(e) => {
+                return render_backup_jobs_page(
+                    &current,
+                    &state.csrf_token,
+                    current.locale,
+                    current.theme,
+                    Some(&id),
+                    false,
+                    format!("Invalid First Full Start timestamp (use RFC3339 UTC, e.g. 2026-12-20T01:05:00Z): {e}"),
+                    true,
+                )
+                .into_response();
+            }
+        },
+        None => None,
+    };
+
+    let custom_7z_switches = match get_s("custom_7z_switches") {
+        Some(raw) => match parse_and_validate_7z_switches(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return render_backup_jobs_page(
+                    &current,
+                    &state.csrf_token,
+                    current.locale,
+                    current.theme,
+                    Some(&id),
+                    false,
+                    format!("Rejected 7-Zip switches: {e}"),
+                    true,
+                )
+                .into_response();
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let job = BackupJobConfig {
+        id: id.clone(),
+        name: name.clone(),
+        enabled: get_b("enabled"),
+        connection_id,
+        selection_mode: match get_s("selection_mode").as_deref() {
+            Some("all_non_system") => DatabaseSelectionMode::AllNonSystem,
+            _ => DatabaseSelectionMode::Selected,
+        },
+        selected_databases,
+        show_system_databases: get_b("show_system_databases"),
+        destination_label: get_s("destination_label").unwrap_or_else(|| "primary-nas".to_string()),
+        schedule: JobScheduleConfig {
+            full_interval_hours: get_u32("full_interval_hours", 24),
+            full_hour_utc: get_u32("full_hour_utc", 1),
+            full_minute_utc: get_u32("full_minute_utc", 5),
+            diff_enabled: get_b("diff_enabled"),
+            diff_interval_hours: get_u32("diff_interval_hours", 4),
+            diff_start_hour_utc: get_u32("diff_start_hour_utc", 5),
+            diff_end_hour_utc: get_u32("diff_end_hour_utc", 21),
+            diff_minute_utc: get_u32("diff_minute_utc", 5),
+            log_enabled: get_b("log_enabled"),
+            log_interval_minutes: get_u32("log_interval_minutes", 10),
+            log_offset_minute: get_u32("log_offset_minute", 5),
+            run_weekdays,
+            days_of_month,
+            first_full_start_utc,
+            run_missed_backups: get_b("run_missed_backups"),
+            restore_test_enabled: get_b("restore_test_enabled"),
+            restore_test_weekday: get_u32("restore_test_weekday", 7),
+            restore_test_hour_utc: get_u32("restore_test_hour_utc", 6),
+            restore_test_minute_utc: get_u32("restore_test_minute_utc", 5),
+        },
+        compression: CompressionOptions {
+            format: match get_s("archive_format").as_deref() {
+                Some("zip") => ArchiveFormat::Zip,
+                Some("none") => ArchiveFormat::None,
+                _ => ArchiveFormat::SevenZip,
+            },
+            level: get_u32("compression_level", 3).min(255) as u8,
+            priority: match get_s("compression_priority").as_deref() {
+                Some("low") => CompressionPriority::Low,
+                Some("normal") => CompressionPriority::Normal,
+                Some("high") => CompressionPriority::High,
+                _ => CompressionPriority::BelowNormal,
+            },
+            split_volume_mb: get_s("split_volume_mb").and_then(|s| s.parse::<u64>().ok()),
+            filename_template: get_s("filename_template")
+                .unwrap_or_else(|| "{db}_{kind}_{timestamp}".to_string()),
+            custom_7z_switches,
+            encrypt: get_b("encrypt"),
+            password_env: get_s("password_env")
+                .unwrap_or_else(|| "DB2WORM_7Z_PASSWORD".to_string()),
+        },
+        scripts: CustomScriptsConfig {
+            enabled: get_b("scripts_enabled"),
+            before_backup_sql: get_s("before_backup_sql"),
+            after_backup_sql: get_s("after_backup_sql"),
+            before_backup_script: get_s("before_backup_script"),
+            after_backup_script: get_s("after_backup_script"),
+            timeout_secs: get_u64("script_timeout_secs", 300),
+        },
+        options: JobOptionsConfig {
+            temp_staging_dir: get_s("temp_staging_dir").map(PathBuf::from),
+            subfolder_per_database: get_b("subfolder_per_database"),
+            one_db_at_a_time: get_b("one_db_at_a_time"),
+            checksum: get_b("checksum"),
+            verify_after_backup: get_b("verify_after_backup"),
+            copy_only: get_b("copy_only"),
+            ignore_offline_databases: get_b("ignore_offline_databases"),
+            sql_compression: match get_s("sql_compression").as_deref() {
+                Some("compress") => SqlServerCompressionMode::Compress,
+                Some("server_default") => SqlServerCompressionMode::ServerDefault,
+                _ => SqlServerCompressionMode::DoNotCompress,
+            },
+            broken_chain_behavior: match get_s("broken_chain_behavior").as_deref() {
+                Some("generate_warning") => BrokenChainBehavior::GenerateWarning,
+                Some("make_full_backup") => BrokenChainBehavior::MakeFullBackup,
+                _ => BrokenChainBehavior::GenerateError,
+            },
+            local_backup_copy_dir: get_s("local_backup_copy_dir").map(PathBuf::from),
+        },
+        notifications: JobNotificationConfig {
+            notify_on_failure: get_b("notify_on_failure"),
+            notify_on_success: get_b("notify_on_success"),
+            send_email_confirmation: get_b("send_email_confirmation"),
+            dead_man_switch_url: get_s("dead_man_switch_url"),
+        },
+    };
+
+    let mut candidate = current.clone();
+    candidate.jobs.retain(|j| !j.id.eq_ignore_ascii_case(&id));
+    candidate.jobs.push(job);
+
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "jobs.save",
+                    format!("Saved backup job '{name}' (id={id})"),
+                ));
+            }
+            let msg = match candidate.locale {
+                Locale::De => format!("Backup-Job '{name}' gespeichert (op={op_id})."),
+                Locale::En => format!("Saved backup job '{name}' (op={op_id})."),
+            };
+            render_backup_jobs_page(
+                &candidate,
+                &state.csrf_token,
+                candidate.locale,
+                candidate.theme,
+                None,
+                false,
+                msg,
+                false,
+            )
+            .into_response()
+        }
+        Err(err) => render_backup_jobs_page(
+            &current,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            Some(&id),
+            false,
+            format!("Rejected backup job: {err} (op={op_id})"),
+            true,
+        )
+        .into_response(),
+    }
+}
+
+async fn delete_backup_job_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let mut candidate = state.config_snapshot();
+    candidate
+        .jobs
+        .retain(|j| !j.id.eq_ignore_ascii_case(id.trim()));
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "jobs.delete",
+                    format!("Deleted backup job '{id}'"),
+                ));
+            }
+            render_backup_jobs_page(
+                &candidate,
+                &state.csrf_token,
+                candidate.locale,
+                candidate.theme,
+                None,
+                false,
+                format!("Deleted backup job '{id}' (op={op_id})."),
+                false,
+            )
+            .into_response()
+        }
+        Err(err) => render_backup_jobs_page(
+            &state.config_snapshot(),
+            &state.csrf_token,
+            candidate.locale,
+            candidate.theme,
+            None,
+            false,
+            format!("Failed to delete backup job: {err}"),
+            true,
+        )
+        .into_response(),
+    }
+}
+
+async fn run_backup_job_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let cfg = state.config_snapshot();
+    let action = match cfg.mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    let op_id = OperationId::new();
+    let bg_state = Arc::clone(&state);
+    let bg_id = id.clone();
+    tokio::spawn(async move {
+        let snap = bg_state.config_snapshot();
+        let _ = execute_named_backup_job(&snap, &bg_state.catalog, &bg_id, action).await;
+    });
+    let msg = match cfg.locale {
+        Locale::De => format!(
+            "Backup-Job '{id}' wurde im Hintergrund gestartet ({action:?}, op={op_id}). Ergebnisse erscheinen unter Verlauf."
+        ),
+        Locale::En => format!(
+            "Backup job '{id}' started in the background ({action:?}, op={op_id}). Inspect History for progress."
+        ),
+    };
+    render_backup_jobs_page(
+        &cfg,
+        &state.csrf_token,
+        cfg.locale,
+        cfg.theme,
+        None,
+        false,
+        msg,
+        false,
+    )
+    .into_response()
+}
+
+async fn save_server_and_smtp_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let mut candidate = current.clone();
+    let get_s = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let get_b = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1")
+    };
+
+    if let Some(name) = get_s("server_name") {
+        candidate.server.server_name = name;
+    }
+    if let Some(tz) = get_s("timezone") {
+        candidate.server.timezone = tz;
+    }
+    candidate.server.health_check_enabled = get_b("health_check_enabled");
+    if let Some(min_gb) = get_s("min_free_disk_gb").and_then(|s| s.parse::<u64>().ok()) {
+        candidate.server.min_free_disk_gb = min_gb;
+    }
+    candidate.server.alert_on_server_down = get_b("alert_on_server_down");
+    candidate.server.alert_on_db_health_error = get_b("alert_on_db_health_error");
+
+    if let Some(smtp_host) = get_s("smtp_host") {
+        let port = get_s("smtp_port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(587);
+        let to: Vec<String> = get_s("smtp_to")
+            .map(|raw| {
+                raw.split([',', ';', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tls_mode = match get_s("smtp_tls_mode").as_deref() {
+            Some("start_tls") => SmtpTlsMode::StartTls,
+            Some("implicit_tls") => SmtpTlsMode::ImplicitTls,
+            Some("none") => SmtpTlsMode::None,
+            _ => SmtpTlsMode::Auto,
+        };
+        candidate.notify.smtp = Some(SmtpConfig {
+            host: smtp_host,
+            port,
+            username: get_s("smtp_username").unwrap_or_default(),
+            password: None,
+            from: get_s("smtp_from").unwrap_or_default(),
+            to,
+            tls_mode,
+        });
+    } else if extract_urlencoded_field(&body, "smtp_host").is_some() {
+        candidate.notify.smtp = None;
+    }
+
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "settings.server_smtp",
+                    format!(
+                        "Updated server '{}' health checks & SMTP settings",
+                        candidate.server.server_name
+                    ),
+                ));
+            }
+            let msg = match candidate.locale {
+                Locale::De => format!("Server- & E-Mail-Einstellungen gespeichert (op={op_id})."),
+                Locale::En => format!("Server & SMTP settings saved (op={op_id})."),
+            };
+            render_settings_page(
+                &candidate,
+                &state.config_path,
+                &state.csrf_token,
+                candidate.locale,
+                candidate.theme,
+                msg,
+                false,
+            )
+            .into_response()
+        }
+        Err(err) => render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            format!("Rejected server/SMTP settings: {err} (op={op_id})"),
+            true,
+        )
+        .into_response(),
+    }
+}
+
+async fn save_connection_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let get_s = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let get_b = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1")
+    };
+    let engine = match get_s("engine").as_deref() {
+        Some("postgresql") | Some("postgres") => DatabaseEngine::PostgreSql,
+        _ => DatabaseEngine::MsSql,
+    };
+    let name = get_s("name").unwrap_or_else(|| "DBMS Server".to_string());
+    let id = get_s("id").unwrap_or_else(|| slugify_id(&name));
+    let conn = DbmsConnectionConfig {
+        id: id.clone(),
+        name: name.clone(),
+        engine,
+        host: get_s("host").unwrap_or_else(|| "127.0.0.1".to_string()),
+        port: get_s("port").and_then(|s| s.parse::<u16>().ok()),
+        instance_name: get_s("instance_name"),
+        windows_auth: engine == DatabaseEngine::MsSql && get_b("windows_auth"),
+        username: get_s("username"),
+        password_env: get_s("password_env"),
+        encrypt_connection: get_b("encrypt_connection"),
+        trust_server_certificate: engine == DatabaseEngine::MsSql
+            && get_b("trust_server_certificate"),
+        ca_cert_path: get_s("ca_cert_path").map(PathBuf::from),
+        sql_server_staging_dir: get_s("sql_server_staging_dir").map(PathBuf::from),
+        enabled: true,
+    };
+    let mut candidate = current.clone();
+    candidate
+        .connections
+        .retain(|c| !c.id.eq_ignore_ascii_case(&id));
+    candidate.connections.push(conn);
+
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "connections.save",
+                    format!("Saved DBMS connection '{name}' (id={id})"),
+                ));
+            }
+            let msg = match candidate.locale {
+                Locale::De => format!("DBMS-Verbindung '{name}' gespeichert (op={op_id})."),
+                Locale::En => format!("Saved DBMS connection '{name}' (op={op_id})."),
+            };
+            render_settings_page(
+                &candidate,
+                &state.config_path,
+                &state.csrf_token,
+                candidate.locale,
+                candidate.theme,
+                msg,
+                false,
+            )
+            .into_response()
+        }
+        Err(err) => render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            format!("Rejected DBMS connection: {err} (op={op_id})"),
+            true,
+        )
+        .into_response(),
+    }
+}
+
+async fn remove_connection_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let current = state.config_snapshot();
+    let mut candidate = current.clone();
+    candidate
+        .connections
+        .retain(|c| !c.id.eq_ignore_ascii_case(id.trim()));
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "connections.remove",
+                    format!("Removed DBMS connection '{id}'"),
+                ));
+            }
+            render_settings_page(
+                &candidate,
+                &state.config_path,
+                &state.csrf_token,
+                candidate.locale,
+                candidate.theme,
+                format!("Removed DBMS connection '{id}' (op={op_id})."),
+                false,
+            )
+            .into_response()
+        }
+        Err(err) => render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            format!("Cannot remove DBMS connection '{id}': {err} (op={op_id})"),
+            true,
+        )
+        .into_response(),
+    }
+}
+
+async fn save_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let get_s = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let get_b = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1")
+    };
+    let name = get_s("name").unwrap_or_else(|| "Standby Mirror Task".to_string());
+    let id = get_s("id").unwrap_or_else(|| slugify_id(&name));
+    let task = RestoreMirrorTaskConfig {
+        id: id.clone(),
+        name: name.clone(),
+        enabled: get_b("enabled"),
+        source_job_id: get_s("source_job_id"),
+        source_database: get_s("source_database").unwrap_or_else(|| "*".to_string()),
+        source_worm_subdir: get_s("source_worm_subdir")
+            .unwrap_or_else(|| current.storage.subdir.clone()),
+        target_connection_id: get_s("target_connection_id").unwrap_or_default(),
+        target_database_name: get_s("target_database_name"),
+        restore_mode: match get_s("restore_mode").as_deref() {
+            Some("no_recovery") => RestoreMirrorMode::NoRecovery,
+            Some("standby") => RestoreMirrorMode::Standby,
+            _ => RestoreMirrorMode::Recovery,
+        },
+        relocate_data_dir: get_s("relocate_data_dir").map(PathBuf::from),
+        overwrite_existing: get_b("overwrite_existing"),
+        run_after_backup: get_b("run_after_backup"),
+        poll_interval_minutes: get_s("poll_interval_minutes")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0),
+    };
+    let mut candidate = current.clone();
+    candidate
+        .restore_tasks
+        .retain(|t| !t.id.eq_ignore_ascii_case(&id));
+    candidate.restore_tasks.push(task);
+
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "restore_tasks.save",
+                    format!("Saved standby restore task '{name}' (id={id})"),
+                ));
+            }
+            (
+                StatusCode::SEE_OTHER,
+                [(header::LOCATION, "/restore#section-standby")],
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            format!("Rejected restore task: {err} (op={op_id})"),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let mut candidate = state.config_snapshot();
+    candidate
+        .restore_tasks
+        .retain(|t| !t.id.eq_ignore_ascii_case(id.trim()));
+    if candidate.save(&state.config_path).is_ok() {
+        *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate;
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cat.record_audit_event(&AuditEvent::success(
+            op_id,
+            "restore_tasks.delete",
+            format!("Deleted standby restore task '{id}'"),
+        ));
+    }
+    (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, "/restore#section-standby")],
+    )
+        .into_response()
+}
+
+async fn preview_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewRestoreTaskRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let Some(task) = cfg
+        .restore_tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(req.task_id.trim()))
+    else {
+        return Json(PreviewRestoreTaskResponse {
+            ok: false,
+            plan: None,
+            error: Some(format!("Restore task '{}' not found.", req.task_id)),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    };
+    let Some(target_conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+    else {
+        return Json(PreviewRestoreTaskResponse {
+            ok: false,
+            plan: None,
+            error: Some(format!(
+                "Target DBMS connection '{}' not found.",
+                task.target_connection_id
+            )),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    };
+    let manifests: Vec<_> = state
+        .catalog
+        .lock()
+        .map(|c| {
+            c.list_backups(None, 5_000)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.manifest)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    match build_standby_restore_plan(task, target_conn, &manifests) {
+        Ok(plan) => {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "restore_tasks.preview",
+                    format!(
+                        "Computed standby mirror plan for '{}' -> {} ({:?})",
+                        plan.source_database, plan.target_database, plan.restore_mode
+                    ),
+                ));
+            }
+            Json(PreviewRestoreTaskResponse {
+                ok: true,
+                plan: Some(plan),
+                error: None,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Err(err) => Json(PreviewRestoreTaskResponse {
+            ok: false,
+            plan: None,
+            error: Some(err),
+            operation_id: op_id.to_string(),
+        })
+        .into_response(),
     }
 }

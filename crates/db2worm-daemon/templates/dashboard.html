@@ -3,12 +3,66 @@
 {% if !zero_db_warning.is_empty() %}
 <div class="alert alert-warn">
   <div><strong>{{ zero_db_warning }}</strong></div>
-  <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-databases">
-    {% if is_de %}Datenbanken einrichten →{% else %}Configure Databases →{% endif %}
-  </a>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
+      {% if is_de %}DBMS-Verbindung anlegen →{% else %}Add DBMS Connection →{% endif %}
+    </a>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">
+      {% if is_de %}+ Backup-Job anlegen{% else %}+ New Backup Job{% endif %}
+    </a>
+  </div>
 </div>
 {% endif %}
 
+<!-- SERVER OVERVIEW & HEALTH CHECK CARD -->
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{{ host.server_name }}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Server-Status, Systemdetails und lokaler Health-Check (Laufwerk, DBMS-Verbindungen, Backup-Jobs).{% else %}Server status, host details, and live health checks (local drive headroom, DBMS connections, backup jobs).{% endif %}
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <span class="badge {% if host.healthy %}badge-ok{% else %}badge-err{% endif %}">
+        {% if host.healthy %}{% if is_de %}● Server Online &amp; Gesund{% else %}● Server Online &amp; Healthy{% endif %}{% else %}{% if is_de %}● Health-Check Warnung{% else %}● Health Check Warning{% endif %}{% endif %}
+      </span>
+      <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-server">
+        {% if is_de %}Health-Check &amp; Server bearbeiten{% else %}Edit Server &amp; Health{% endif %}
+      </a>
+    </div>
+  </div>
+  <div class="meta-strip">
+    <div class="meta-box">
+      <div class="meta-k">{% if is_de %}Letzte IP{% else %}Host IP{% endif %}</div>
+      <div class="meta-v mono">{{ host.local_ip }}</div>
+    </div>
+    <div class="meta-box">
+      <div class="meta-k">{% if is_de %}Typ / OS{% else %}Type / OS{% endif %}</div>
+      <div class="meta-v">{{ host.os_label }}</div>
+    </div>
+    <div class="meta-box">
+      <div class="meta-k">DB2WORM Version</div>
+      <div class="meta-v mono">v{{ host.version }}</div>
+    </div>
+    <div class="meta-box">
+      <div class="meta-k">{% if is_de %}Zeitzone{% else %}Timezone{% endif %}</div>
+      <div class="meta-v">{{ host.timezone }}</div>
+    </div>
+    <div class="meta-box">
+      <div class="meta-k">{% if is_de %}Lokaler Speicher frei{% else %}Local Drive Free{% endif %}</div>
+      <div class="meta-v">
+        <span class="badge {% if host.disk_healthy %}badge-ok{% else %}badge-err{% endif %}">{{ host.data_dir_free_gb }} GB (min {{ host.min_free_disk_gb }} GB)</span>
+      </div>
+    </div>
+    <div class="meta-box">
+      <div class="meta-k">DBMS / Jobs / Mirror</div>
+      <div class="meta-v">{{ host.connections_enabled }}/{{ host.connections_total }} · {{ host.jobs_enabled }}/{{ host.jobs_total }} · {{ host.restore_tasks_total }}</div>
+    </div>
+  </div>
+</div>
+
+<!-- KPI GRID -->
 <div class="kpi-grid">
   <div class="kpi-card">
     <div class="kpi-label">
@@ -41,6 +95,131 @@
   </div>
 </div>
 
+<!-- DBMS CONNECTIONS ON THIS SERVER -->
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Datenbank-Server-Verbindungen (DBMS){% else %}Database Server Connections (DBMS){% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Mehrere SQL-Server- oder PostgreSQL-Instanzen auf diesem oder entfernten Servern verwalten und testen.{% else %}Manage and live-test multiple MS SQL Server or PostgreSQL instances from one console.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
+      {% if is_de %}+ DBMS-Verbindung hinzufügen{% else %}+ Add DBMS Connection{% endif %}
+    </a>
+  </div>
+  {% if connections.is_empty() %}
+    <p class="muted">
+      {% if is_de %}Noch keine benannte DBMS-Verbindung eingerichtet. Lege unter Einstellungen eine oder mehrere SQL-Server-/PostgreSQL-Verbindungen an.{% else %}No named DBMS connections configured yet. Add one or more SQL Server / PostgreSQL connections under Settings.{% endif %}
+    </p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Engine</th>
+          <th>Host / Instanz</th>
+          <th>{% if is_de %}Anmeldung &amp; TLS{% else %}Auth &amp; TLS{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in connections %}
+        <tr>
+          <td><strong>{{ c.name }}</strong> <span class="small muted">({{ c.id }})</span></td>
+          <td class="cell-nowrap"><span class="badge badge-info">{{ c.engine }}</span></td>
+          <td class="cell-mono">{{ c.endpoint }}</td>
+          <td>
+            <div class="small">{{ c.auth }}</div>
+            <div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
+              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}✓ Auth OK{% else %}Env missing{% endif %}</span>
+              {% if c.encrypt_connection %}<span class="badge badge-info">TLS</span>{% endif %}
+              {% if c.trust_server_certificate %}<span class="badge badge-warn">TrustCert</span>{% endif %}
+            </div>
+          </td>
+          <td class="cell-nowrap">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="testOverviewConn('{{ c.id }}', '{{ c.name }}', this)" data-tip="{% if is_de %}Verbindung zu diesem Datenbank-Server live testen{% else %}Live-test connectivity and credentials for this DBMS server{% endif %}">
+              {% if is_de %}Testen{% else %}Test{% endif %}
+            </button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div id="overview-conn-test-result" class="inline-result" role="status"></div>
+  {% endif %}
+</div>
+
+<!-- BACKUP JOBS SUMMARY -->
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Backup-Jobs{% else %}Backup Jobs{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Übersicht aller konfigurierten Backup-Jobs inkl. gewählter Datenbanken, Zeitplan, Kompression und nächstem Start.{% else %}Overview of all configured backup jobs with selected databases, schedule, compression, and next scheduled run.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">
+      {% if is_de %}+ Neuer Backup-Job{% else %}+ New Backup Job{% endif %}
+    </a>
+  </div>
+  {% if jobs.is_empty() %}
+    <p class="muted">
+      {% if is_de %}Noch kein dedizierter Backup-Job angelegt. Klicke auf „+ Neuer Backup-Job“, um Datenbanken, Zeitplan, Kompression, Skripte und Job-Optionen individuell festzulegen.{% else %}No dedicated backup jobs created yet. Click "+ New Backup Job" to configure databases, schedule, compression, scripts, and options.{% endif %}
+    </p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Job &amp; DBMS</th>
+          <th>{% if is_de %}Datenbanken &amp; Ziel{% else %}Databases &amp; Destination{% endif %}</th>
+          <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
+          <th>{% if is_de %}Kompression &amp; Optionen{% else %}Compression &amp; Options{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr>
+          <td class="cell-wrap">
+            <strong>{{ j.name }}</strong>
+            <div class="small muted">{{ j.connection_name }}</div>
+            <div style="margin-top:3px;"><span class="badge {% if j.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if j.enabled %}{% if is_de %}Aktiv{% else %}Active{% endif %}{% else %}{% if is_de %}Pausiert{% else %}Paused{% endif %}{% endif %}</span></div>
+          </td>
+          <td class="cell-wrap">
+            <div>{{ j.databases_label }}</div>
+            <div class="small muted">→ {{ j.destination_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <div class="small">{{ j.schedule_label }}</div>
+            <div class="small muted">Next: {{ j.next_run_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <span class="badge badge-info">{{ j.compression_label }}</span>
+            <div class="small muted" style="margin-top:3px;">{{ j.options_label }}</div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <form method="post" action="/backup-jobs/run" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Diesen Backup-Job sofort im Hintergrund starten{% else %}Run this backup job immediately in the background{% endif %}">{% if is_de %}Starten{% else %}Run{% endif %}</button>
+              </form>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<!-- PROTECTED DATABASES & WORM STATUS -->
 <div class="card">
   <div class="card-header">
     <div>
@@ -79,7 +258,7 @@
           <td class="cell-nowrap">{{ db.recoverable_until }}</td>
           <td class="cell-nowrap"><span class="badge {{ db.worm_badge_class }}">{{ db.worm_label }}</span></td>
           <td class="cell-nowrap">
-            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Wiederherstellungskette für diese Datenbank berechnen{% else %}Calculate verified restore chain for this database{% endif %}">
+            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name }}&lang={{ lang }}&theme={{ theme }}">
               {% if is_de %}Wiederherstellen{% else %}Restore{% endif %}
             </a>
           </td>
@@ -93,9 +272,7 @@
 
 <div class="card">
   <div class="card-header">
-    <div>
-      <h3>{{ heading_nas_guidance }}</h3>
-    </div>
+    <div><h3>{{ heading_nas_guidance }}</h3></div>
     <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-schedule">
       {% if is_de %}Zeitplan anpassen{% else %}Edit Schedule{% endif %}
     </a>
@@ -107,4 +284,28 @@
   </div>
   {% endif %}
 </div>
+
+<script>
+  async function testOverviewConn(connId, label, btn) {
+    btn.disabled = true;
+    const box = document.getElementById('overview-conn-test-result');
+    box.className = 'inline-result show info';
+    box.textContent = label + ': {% if is_de %}Prüfe Verbindung…{% else %}Testing connection…{% endif %}';
+    try {
+      const resp = await fetch('/api/databases/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': '{{ csrf_token }}' },
+        body: JSON.stringify({ csrf_token: '{{ csrf_token }}', connection_id: connId })
+      });
+      const data = await resp.json();
+      box.className = 'inline-result show ' + (data.ok ? 'ok' : 'err');
+      box.textContent = label + ': ' + data.summary + (data.details && data.details.length ? ' — ' + data.details.join(' | ') : '');
+    } catch (e) {
+      box.className = 'inline-result show err';
+      box.textContent = label + ': ' + e;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+</script>
 {% endblock %}

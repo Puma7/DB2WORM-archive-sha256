@@ -631,6 +631,14 @@ mod tests {
         ];
         assert!(matches!(dup_db.validate(), Err(ConfigError::Validation(_))));
 
+        // Multi-server validation wired into DaemonConfig::validate()
+        let mut bad_server = cfg.clone();
+        bad_server.server.server_name.clear();
+        assert!(matches!(
+            bad_server.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
         // Loopback bind guard (#47)
         assert!(is_loopback_bind("127.0.0.1:8742"));
         assert!(is_loopback_bind("[::1]:8742"));
@@ -1803,6 +1811,161 @@ mod tests {
             reloaded_ext.notify.dead_man_switch_url.as_deref(),
             Some("https://hc-ping.example.com/uuid")
         );
+
+        // Server identity, health check & SMTP settings roundtrip
+        let srv_resp = client
+            .post(format!("{base}/settings/server/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&server_name=ERP-PROD-01&timezone=Europe%2FBerlin&min_free_disk_gb=50&health_check_enabled=true&alert_on_server_down=true&alert_on_db_health_error=true&smtp_host=smtp.example.com&smtp_port=587&smtp_tls_mode=start_tls&smtp_username=alerts&smtp_from=db2worm%40example.com&smtp_to=ops%40example.com"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(srv_resp.contains("ERP-PROD-01"));
+        let reloaded_srv = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+        assert_eq!(reloaded_srv.server.server_name, "ERP-PROD-01");
+        assert_eq!(reloaded_srv.server.min_free_disk_gb, 50);
+        assert_eq!(
+            reloaded_srv.notify.smtp.as_ref().unwrap().host,
+            "smtp.example.com"
+        );
+
+        // Multi-DBMS Connections (MS SQL + PostgreSQL)
+        let conn1 = client
+            .post(format!("{base}/settings/connections/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=Local+SQL+WAWI&engine=mssql&host=127.0.0.1&instance_name=JTLWAWI&windows_auth=true&encrypt_connection=true&trust_server_certificate=true"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(conn1.contains("Local SQL WAWI"));
+
+        let conn2 = client
+            .post(format!("{base}/settings/connections/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=Standby+SQL+Mirror&engine=mssql&host=10.0.0.50&port=1433&windows_auth=true&encrypt_connection=true"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(conn2.contains("Standby SQL Mirror"));
+
+        // Backup Jobs page & full Backup Job Editor save (with weekdays, days_of_month, ZIP/7z switches, scripts, options!)
+        let jobs_page = client
+            .get(format!("{base}/backup-jobs?new=1&lang=de"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(jobs_page.contains("Neuen Backup-Job einrichten"));
+        assert!(jobs_page.contains("Local SQL WAWI"));
+
+        // Unsafe 7-Zip switch rejected!
+        let bad_sw = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=EvilSwitch&connection_id=local-sql-wawi&custom_7z_switches=-pLeak"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(bad_sw.contains("Rejected 7-Zip switches"));
+
+        // Valid full Backup Job saved cleanly!
+        let job_saved = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=ERP+Nightly&enabled=true&connection_id=local-sql-wawi&selection_mode=selected&selected_databases_csv=eazybusiness%2C+Mandant_1&destination_label=primary-nas&local_backup_copy_dir=D%3A%5CLocalCopy&full_interval_hours=24&full_hour_utc=1&full_minute_utc=5&diff_enabled=true&diff_interval_hours=4&diff_start_hour_utc=5&diff_end_hour_utc=21&diff_minute_utc=5&log_enabled=true&log_interval_minutes=10&log_offset_minute=5&run_weekdays=1&run_weekdays=3&run_weekdays=5&days_of_month_csv=1%2C15&run_missed_backups=true&notify_on_failure=true&notify_on_success=true&send_email_confirmation=true&archive_format=seven_zip&compression_level=5&compression_priority=below_normal&split_volume_mb=4096&filename_template=%7Bdb%7D_%7Bkind%7D_%7Btimestamp%7D&custom_7z_switches=-m0%3Dlzma2+-mmt%3D4&encrypt=true&scripts_enabled=true&before_backup_sql=CHECKPOINT%3B&one_db_at_a_time=true&subfolder_per_database=true&checksum=true&verify_after_backup=true&ignore_offline_databases=true&sql_compression=server_default&broken_chain_behavior=make_full_backup"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(job_saved.contains("ERP Nightly"));
+        let reloaded_job = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+        assert_eq!(reloaded_job.jobs.len(), 1);
+        assert_eq!(reloaded_job.jobs[0].schedule.run_weekdays, vec![1, 3, 5]);
+        assert_eq!(reloaded_job.jobs[0].schedule.days_of_month, vec![1, 15]);
+        assert_eq!(reloaded_job.jobs[0].compression.split_volume_mb, Some(4096));
+        assert!(reloaded_job.jobs[0].options.ignore_offline_databases);
+
+        // Automated Restore / Warm-Standby Mirror Task save + live preview!
+        let rt_save = client
+            .post(format!("{base}/restore/tasks/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=ERP+Standby&enabled=true&source_job_id=erp-nightly&source_worm_subdir=DB2WORM&source_database=eazybusiness&target_connection_id=standby-sql-mirror&target_database_name=eazybusiness_Mirror&restore_mode=no_recovery&overwrite_existing=true&run_after_backup=true&poll_interval_minutes=10"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(rt_save.status().is_success() || rt_save.status().is_redirection());
+
+        let rt_preview: serde_json::Value = client
+            .post(format!("{base}/api/restore/tasks/preview"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "task_id": "erp-standby"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rt_preview["ok"], serde_json::json!(true));
+        assert!(
+            rt_preview["plan"]["script_preview"]
+                .as_str()
+                .unwrap()
+                .contains("NORECOVERY")
+        );
+
+        // Clean delete of restore task, job & connection
+        let _ = client
+            .post(format!("{base}/restore/tasks/delete"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id=erp-standby"))
+            .send()
+            .await
+            .unwrap();
+        let _ = client
+            .post(format!("{base}/backup-jobs/delete"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id=erp-nightly"))
+            .send()
+            .await
+            .unwrap();
+        let _ = client
+            .post(format!("{base}/settings/connections/remove"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id=local-sql-wawi"))
+            .send()
+            .await
+            .unwrap();
 
         // RFC 4180 CSV quoting & spreadsheet formula neutralization (#33)
         assert_eq!(csv_escape_field("plain"), "plain");

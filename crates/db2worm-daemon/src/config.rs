@@ -6,6 +6,11 @@ use db2worm_storage::{NasVendorProfile, S3ObjectLockMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::jobs::{
+    BackupJobConfig, DbmsConnectionConfig, RestoreMirrorTaskConfig, ServerIdentityConfig,
+    validate_multi_server_config,
+};
+
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8742";
 
 #[derive(Debug, Error)]
@@ -198,6 +203,14 @@ pub struct DaemonConfig {
     pub databases: Vec<DatabaseTargetConfig>,
     pub schedule: ScheduleConfig,
     pub notify: NotifyConfig,
+    #[serde(default)]
+    pub server: ServerIdentityConfig,
+    #[serde(default)]
+    pub connections: Vec<DbmsConnectionConfig>,
+    #[serde(default)]
+    pub jobs: Vec<BackupJobConfig>,
+    #[serde(default)]
+    pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
 }
 
 impl Default for DaemonConfig {
@@ -219,6 +232,10 @@ impl Default for DaemonConfig {
                 reminder_hours: db2worm_notify::DEFAULT_REMINDER_HOURS,
                 ..Default::default()
             },
+            server: ServerIdentityConfig::default(),
+            connections: Vec::new(),
+            jobs: Vec::new(),
+            restore_tasks: Vec::new(),
         }
     }
 }
@@ -374,6 +391,13 @@ impl DaemonConfig {
                 )));
             }
         }
+        validate_multi_server_config(
+            &self.server,
+            &self.connections,
+            &self.jobs,
+            &self.restore_tasks,
+        )
+        .map_err(ConfigError::Validation)?;
         Ok(())
     }
 }
