@@ -514,6 +514,10 @@ pub fn build_standby_restore_plan(
                             .unwrap_or(&[]),
                         relocate_data_dir: relocate_str.as_deref(),
                         recovery_clause,
+                        use_checksum: plan
+                            .steps
+                            .iter()
+                            .all(|s| s.has_backup_checksums.unwrap_or(true)),
                     },
                 )
                 .map_err(|e| {
@@ -2362,11 +2366,12 @@ mod tests {
 
         async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
             self.executed_sql.lock().unwrap().push(sql.to_string());
-            // Track simulated state transitions from executed RESTORE statements
-            if let Some(start) = sql.find('[')
-                && let Some(end) = sql[start + 1..].find(']')
+            // Track simulated state transitions from executed RESTORE statements (skip leading `USE [master];`)
+            let restore_slice = sql.find("RESTORE ").map(|i| &sql[i..]).unwrap_or(sql);
+            if let Some(start) = restore_slice.find('[')
+                && let Some(end) = restore_slice[start + 1..].find(']')
             {
-                let db = sql[start + 1..start + 1 + end].to_ascii_lowercase();
+                let db = restore_slice[start + 1..start + 1 + end].to_ascii_lowercase();
                 let next_state = if sql.contains("WITH STANDBY") || sql.contains(", STANDBY =") {
                     TargetDbState::Standby
                 } else if sql.contains("NORECOVERY") {
@@ -2526,6 +2531,7 @@ mod tests {
             file_path: "erp_full.7z".to_string(),
             server_utc_offset_minutes: None,
             logical_files: Vec::new(),
+            has_backup_checksums: Some(true),
         };
         let step_diff = BackupHeaderInfo {
             backup_kind: BackupKind::Diff,

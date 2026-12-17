@@ -21,8 +21,10 @@ pub use sql::{
     CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
     MsSqlStepRecovery, SqlCompressionArg, SqlServiceInfo, TargetDbState, build_mssql_checkdb_sql,
     build_mssql_drop_db_sql, build_mssql_kick_sessions_sql, build_mssql_promote_sql,
-    build_mssql_restore_step_sql, build_sql_like_prefix_pattern, decode_backup_type_code,
-    evaluate_checkdb_rows, naive_server_local_to_utc, quote_ident, quote_literal,
+    build_mssql_restore_step_sql, build_mssql_restore_step_sql_with_checksum,
+    build_relocate_dest_path, build_relocate_file_stem, build_sql_like_prefix_pattern,
+    decode_backup_type_code, evaluate_checkdb_rows, naive_server_local_to_utc, quote_ident,
+    quote_literal,
 };
 
 #[cfg(test)]
@@ -158,6 +160,15 @@ mod tests {
             TargetDbState::from_sys_databases("ONLINE", true),
             TargetDbState::Standby
         );
+        // Non-ONLINE DB with stale is_in_standby=true must NOT report healthy Standby (#113)
+        assert_eq!(
+            TargetDbState::from_sys_databases("SUSPECT", true),
+            TargetDbState::Other("SUSPECT".to_string())
+        );
+        assert_eq!(
+            TargetDbState::from_sys_databases("RESTORING", true),
+            TargetDbState::Restoring
+        );
         assert_eq!(
             TargetDbState::from_sys_databases("SUSPECT", false),
             TargetDbState::Other("SUSPECT".to_string())
@@ -236,33 +247,93 @@ mod tests {
             build_mssql_checkdb_sql("Shop_Check").unwrap(),
             "DBCC CHECKDB ([Shop_Check]) WITH NO_INFOMSGS, ALL_ERRORMSGS, DATA_PURITY, TABLERESULTS;"
         );
+        let drop_sql = build_mssql_drop_db_sql("Shop_Check").unwrap();
+        assert!(drop_sql.starts_with("USE [master]; "));
+        assert!(drop_sql.contains("DROP DATABASE [Shop_Check]"));
+        let kick_sql = build_mssql_kick_sessions_sql("Shop_Mirror").unwrap();
+        assert!(kick_sql.starts_with("USE [master]; "));
+        assert!(kick_sql.contains("sys.dm_exec_sessions"));
+        assert!(!kick_sql.contains("SINGLE_USER"));
+        let promote_sql = build_mssql_promote_sql("Shop_Mirror").unwrap();
         assert!(
-            build_mssql_drop_db_sql("Shop_Check")
-                .unwrap()
-                .contains("DROP DATABASE [Shop_Check]")
+            promote_sql.starts_with("USE [master]; RESTORE DATABASE [Shop_Mirror] WITH RECOVERY;")
         );
-        assert!(
-            build_mssql_kick_sessions_sql("Shop_Mirror")
-                .unwrap()
-                .contains("SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
-        );
-        assert_eq!(
-            build_mssql_promote_sql("Shop_Mirror").unwrap(),
-            "RESTORE DATABASE [Shop_Mirror] WITH RECOVERY;"
+        assert!(promote_sql.contains("SET MULTI_USER WITH ROLLBACK IMMEDIATE"));
+
+        // FILESTREAM (`S`), log-first `.mdf` detection, collision-free stems & conditional CHECKSUM (#122)
+        let fs_logical = vec![
+            db2worm_core::MsSqlLogicalFile {
+                logical_name: "LogFirst".to_string(),
+                physical_name: r"L:\Log.ldf".to_string(),
+                file_type: "L".to_string(),
+            },
+            db2worm_core::MsSqlLogicalFile {
+                logical_name: "PrimaryData".to_string(),
+                physical_name: r"D:\Primary.mdf".to_string(),
+                file_type: "D".to_string(),
+            },
+            db2worm_core::MsSqlLogicalFile {
+                logical_name: "FsContainer".to_string(),
+                physical_name: r"D:\FS".to_string(),
+                file_type: "S".to_string(),
+            },
+        ];
+        let fs_sql = build_mssql_restore_step_sql_with_checksum(
+            "Sales.EU",
+            BackupKind::Full,
+            r"D:\Stage\a.bak",
+            &MsSqlStepRecovery::NoRecovery,
+            false,
+            false,
+            &fs_logical,
+            Some(r"E:\Data"),
+            Some(r"F:\Log"),
+        )
+        .unwrap();
+        assert!(fs_sql.starts_with("USE [master]; "));
+        assert!(!fs_sql.contains("CHECKSUM"));
+        assert!(fs_sql.contains(".ldf'"));
+        assert!(fs_sql.contains(".mdf'"));
+        assert!(fs_sql.contains("_2_fs'"));
+        assert_ne!(
+            build_relocate_file_stem("Sales.EU"),
+            build_relocate_file_stem("Sales EU")
         );
 
         let healthy = evaluate_checkdb_rows(
             "Shop_Check",
-            vec![CheckDbIssue {
-                error: 0,
-                level: 0,
-                state: 0,
-                message: "CHECKDB found 0 allocation errors".to_string(),
-                repair_level: None,
-            }],
+            vec![
+                CheckDbIssue {
+                    error: 0,
+                    level: 0,
+                    state: 0,
+                    message: "CHECKDB found 0 allocation errors".to_string(),
+                    repair_level: None,
+                },
+                // Level 10 info row with non-zero Error must NOT be flagged as corruption (#122)
+                CheckDbIssue {
+                    error: 8989,
+                    level: 10,
+                    state: 1,
+                    message: "Informational CHECKDB notice".to_string(),
+                    repair_level: None,
+                },
+            ],
         );
         assert!(healthy.passed);
         assert!(healthy.issues.is_empty());
+
+        let repair_flagged = evaluate_checkdb_rows(
+            "Shop_Check",
+            vec![CheckDbIssue {
+                error: 8939,
+                level: 10,
+                state: 1,
+                message: "Repairable notice".to_string(),
+                repair_level: Some("repair_rebuild".to_string()),
+            }],
+        );
+        assert!(!repair_flagged.passed);
 
         let corrupt = evaluate_checkdb_rows(
             "Shop_Check",

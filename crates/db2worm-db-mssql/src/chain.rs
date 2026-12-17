@@ -27,6 +27,8 @@ pub struct BackupHeaderInfo {
     pub server_utc_offset_minutes: Option<i32>,
     #[serde(default)]
     pub logical_files: Vec<MsSqlLogicalFile>,
+    #[serde(default)]
+    pub has_backup_checksums: Option<bool>,
 }
 
 impl BackupHeaderInfo {
@@ -45,6 +47,7 @@ impl BackupHeaderInfo {
             backup_finish_utc: Some(self.backup_finish_utc),
             server_utc_offset_minutes: self.server_utc_offset_minutes,
             logical_files: self.logical_files.clone(),
+            has_backup_checksums: self.has_backup_checksums,
         }
     }
 }
@@ -81,12 +84,16 @@ fn build_chain_from_base(
 ) -> ChainAttempt {
     let mut steps = vec![full.clone()];
     let mut current_lsn = full.last_lsn;
+    // Guaranteed PITR point: FULL/DIFF recover to their recovery LSN near `backup_finish_utc`,
+    // whereas `BACKUP LOG` captures `LastLSN` near `backup_start_utc` (#122).
     let mut covered_until = full.backup_finish_utc;
+    let mut last_finish_utc = full.backup_finish_utc;
     let fork_id = full.recovery_fork_id.as_str();
 
     if let Some(d) = diff {
         current_lsn = d.last_lsn;
         covered_until = d.backup_finish_utc;
+        last_finish_utc = d.backup_finish_utc;
         steps.push(d.clone());
     }
 
@@ -110,23 +117,29 @@ fn build_chain_from_base(
                 break;
             }
             let _ = log_iter.next();
-            if h.last_lsn > h.first_lsn {
+            if h.last_lsn > current_lsn {
                 advancing_heap.push((h.last_lsn, idx));
-            } else if h.first_lsn == h.last_lsn {
-                quiet_by_lsn.entry(h.first_lsn).or_default().push_back(idx);
+            } else if h.last_lsn == current_lsn {
+                // Includes quiet post-FULL/DIFF logs where `first_lsn <= current_lsn && last_lsn == current_lsn` (#122).
+                quiet_by_lsn.entry(h.last_lsn).or_default().push_back(idx);
             }
         }
 
         let mut chosen_idx: Option<usize> = None;
         while let Some((top_last, idx)) = advancing_heap.pop() {
-            if top_last <= current_lsn {
+            if top_last < current_lsn {
                 break;
             }
             let cand = candidate_logs[idx];
-            if !used_paths.contains(cand.file_path.as_str()) {
-                chosen_idx = Some(idx);
-                break;
+            if used_paths.contains(cand.file_path.as_str()) {
+                continue;
             }
+            if top_last == current_lsn {
+                quiet_by_lsn.entry(current_lsn).or_default().push_back(idx);
+                continue;
+            }
+            chosen_idx = Some(idx);
+            break;
         }
 
         if chosen_idx.is_none()
@@ -135,7 +148,7 @@ fn build_chain_from_base(
             while let Some(idx) = queue.pop_front() {
                 let cand = candidate_logs[idx];
                 if !used_paths.contains(cand.file_path.as_str())
-                    && cand.backup_finish_utc > covered_until
+                    && cand.backup_finish_utc > last_finish_utc
                 {
                     chosen_idx = Some(idx);
                     break;
@@ -150,7 +163,10 @@ fn build_chain_from_base(
         let chosen = candidate_logs[idx];
         used_paths.insert(chosen.file_path.as_str());
         current_lsn = chosen.last_lsn;
-        covered_until = covered_until.max(chosen.backup_finish_utc);
+        // Advance guaranteed PITR coverage using `backup_start_utc` for LOG backups so transactions
+        // committed during a long-running LOG backup are never silently dropped (#122).
+        covered_until = covered_until.max(chosen.backup_start_utc);
+        last_finish_utc = last_finish_utc.max(chosen.backup_finish_utc);
         steps.push(chosen.clone());
     }
 
@@ -270,17 +286,33 @@ pub fn resolve_restore_chain(
     let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
     let attempts = candidate_chains(&valid, limit, target_utc)?;
 
-    // Prefer a gap-free chain covering `target_utc` (if given); among intact chains pick the newest
-    // coverage, fewest steps (FULL+DIFF over FULL+many-LOGs), and regular FULL over COPY_ONLY.
+    // Prefer a gap-free chain covering `target_utc` (if given):
+    // - When `target_utc.is_some()`, every matching intact chain already covers the requested point,
+    //   so rank by fewest steps first, then newest base FULL, then regular over COPY_ONLY (#122).
+    // - When `target_utc.is_none()`, maximize `covered_until_utc` first, then fewest steps, then regular.
     let intact = attempts
         .iter()
         .filter(|a| a.gap.is_none() && target_utc.is_none_or(|req| a.plan.covered_until_utc >= req))
         .max_by(|a, b| {
-            a.plan
-                .covered_until_utc
-                .cmp(&b.plan.covered_until_utc)
-                .then_with(|| b.plan.steps.len().cmp(&a.plan.steps.len()))
-                .then_with(|| a.full_is_regular.cmp(&b.full_is_regular))
+            if target_utc.is_some() {
+                b.plan
+                    .steps
+                    .len()
+                    .cmp(&a.plan.steps.len())
+                    .then_with(|| {
+                        a.plan.steps[0]
+                            .backup_finish_utc
+                            .cmp(&b.plan.steps[0].backup_finish_utc)
+                    })
+                    .then_with(|| a.full_is_regular.cmp(&b.full_is_regular))
+                    .then_with(|| a.plan.covered_until_utc.cmp(&b.plan.covered_until_utc))
+            } else {
+                a.plan
+                    .covered_until_utc
+                    .cmp(&b.plan.covered_until_utc)
+                    .then_with(|| b.plan.steps.len().cmp(&a.plan.steps.len()))
+                    .then_with(|| a.full_is_regular.cmp(&b.full_is_regular))
+            }
         });
     if let Some(best) = intact {
         return Ok(best.plan.clone());
@@ -347,7 +379,9 @@ pub fn resolve_best_reachable_chain(
     };
 
     let mut plan = best.plan;
-    if limitation.is_some() {
+    // Only clamp `stop_at_utc` when an explicit target was requested; for latest-reachable restore
+    // (`target_utc = None`), omitting `STOPAT` restores the complete intact prefix without Msg 4338 drift (#122).
+    if target_utc.is_some() && limitation.is_some() {
         plan.stop_at_utc = Some(plan.covered_until_utc);
     }
 
@@ -391,6 +425,7 @@ mod tests {
             backup_finish_utc: finish,
             server_utc_offset_minutes: Some(60),
             logical_files: Vec::new(),
+            has_backup_checksums: Some(true),
         }
     }
 
@@ -616,20 +651,137 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["full.bak", "log1.trn"]);
         assert_eq!(best.plan.covered_until_utc, utc(1, 15));
-        assert_eq!(best.plan.stop_at_utc, Some(utc(1, 15)));
+        assert_eq!(best.plan.stop_at_utc, None);
         assert!(best.limitation.as_deref().unwrap().contains("150"));
         assert!(best.limitation.as_deref().unwrap().contains("200"));
 
-        // Target beyond available logs without gap returns limitation + latest reachable point
+        // Target beyond available logs without gap returns limitation + clamped stop_at_utc (#122)
         let no_gap = headers[0..2].to_vec();
         let beyond = resolve_best_reachable_chain(&no_gap, Some(utc(2, 0))).unwrap();
         assert_eq!(beyond.plan.covered_until_utc, utc(1, 15));
+        assert_eq!(beyond.plan.stop_at_utc, Some(utc(1, 15)));
         assert!(beyond.limitation.is_some());
 
         // Intact chain returns limitation = None
         let exact = resolve_best_reachable_chain(&no_gap, Some(utc(1, 15))).unwrap();
         assert!(exact.limitation.is_none());
         assert_eq!(exact.plan.covered_until_utc, utc(1, 15));
+
+        // Regression tests for #122:
+        // 1) PITR must advance until `backup_start_utc >= target_utc` (not `backup_finish_utc`)!
+        let mut slow_log1 = hdr(
+            "slow_log1.trn",
+            BackupKind::Log,
+            120,
+            150,
+            utc(1, 20),
+            "g-sl1",
+            None,
+        );
+        slow_log1.backup_start_utc = utc(1, 10);
+        let mut log2_after = hdr(
+            "log2_after.trn",
+            BackupKind::Log,
+            150,
+            190,
+            utc(1, 30),
+            "g-sl2",
+            None,
+        );
+        log2_after.backup_start_utc = utc(1, 25);
+        let pitr_headers = vec![headers[0].clone(), slow_log1, log2_after];
+        let pitr_plan = resolve_restore_chain(&pitr_headers, Some(utc(1, 15))).unwrap();
+        let pitr_names: Vec<&str> = pitr_plan
+            .steps
+            .iter()
+            .map(|s| s.file_path.as_str())
+            .collect();
+        assert_eq!(
+            pitr_names,
+            vec!["full.bak", "slow_log1.trn", "log2_after.trn"]
+        );
+        assert_eq!(pitr_plan.covered_until_utc, utc(1, 25));
+
+        // 2) Quiet post-FULL log with `first_lsn < last_lsn == current_lsn` is included (#122)!
+        let quiet_overlap = hdr(
+            "quiet_overlap.trn",
+            BackupKind::Log,
+            115,
+            120,
+            utc(1, 15),
+            "g-qo",
+            None,
+        );
+        let quiet_plan = resolve_restore_chain(&[headers[0].clone(), quiet_overlap], None).unwrap();
+        assert_eq!(quiet_plan.steps.len(), 2);
+        assert_eq!(quiet_plan.steps[1].file_path, "quiet_overlap.trn");
+
+        // 3) When `target_utc.is_some()`, prefer the shorter newer chain over an older longer chain (#122)!
+        let old_full = hdr(
+            "old_full.bak",
+            BackupKind::Full,
+            10,
+            20,
+            utc(0, 5),
+            "g-oldf",
+            None,
+        );
+        let old_l1 = hdr(
+            "old_l1.trn",
+            BackupKind::Log,
+            20,
+            50,
+            utc(1, 0),
+            "g-ol1",
+            None,
+        );
+        let old_l2 = hdr(
+            "old_l2.trn",
+            BackupKind::Log,
+            50,
+            80,
+            utc(2, 0),
+            "g-ol2",
+            None,
+        );
+        let old_l3 = hdr(
+            "old_l3.trn",
+            BackupKind::Log,
+            80,
+            120,
+            utc(3, 55),
+            "g-ol3",
+            None,
+        );
+        let new_full = hdr(
+            "new_full.bak",
+            BackupKind::Full,
+            100,
+            120,
+            utc(3, 0),
+            "g-newf",
+            None,
+        );
+        let new_l1 = hdr(
+            "new_l1.trn",
+            BackupKind::Log,
+            120,
+            140,
+            utc(3, 30),
+            "g-nl1",
+            None,
+        );
+        let short_plan = resolve_restore_chain(
+            &[old_full, old_l1, old_l2, old_l3, new_full, new_l1],
+            Some(utc(3, 20)),
+        )
+        .unwrap();
+        let short_names: Vec<&str> = short_plan
+            .steps
+            .iter()
+            .map(|s| s.file_path.as_str())
+            .collect();
+        assert_eq!(short_names, vec!["new_full.bak", "new_l1.trn"]);
     }
 
     #[test]

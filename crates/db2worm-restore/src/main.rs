@@ -10,9 +10,11 @@ use db2worm_core::{
 use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError,
     build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
-    generate_mssql_restore_script_with_options, generate_postgres_restore_powershell_script,
-    generate_postgres_restore_script, reconstruct_all_timelines_with_diagnostics,
-    select_latest_postgres_manifest, stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
+    estimate_required_extract_bytes, generate_mssql_restore_script_with_options,
+    generate_postgres_restore_powershell_script, generate_postgres_restore_script,
+    is_raw_unarchived_manifest, reconstruct_all_timelines_with_diagnostics,
+    select_latest_postgres_manifest, stage_and_decrypt_chain_with_options,
+    stage_and_decrypt_postgres_dump_with_options,
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
@@ -264,17 +266,25 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 None => None,
             };
 
-            let archiver = SevenZipArchiver::new(SevenZipConfig::discover()?)?;
             let pw = load_secret(archive_password_file.as_ref(), "DB2WORM_7Z_PASSWORD")?;
             let dest_db = target_db.unwrap_or_else(|| format!("{}_RestoreTest", tl.database_name));
 
             if tl.engine == DatabaseEngine::PostgreSql {
                 let manifest = select_latest_postgres_manifest(&tl.manifests, stop_utc)?;
-                let (dump_path, globals_path) = stage_and_decrypt_postgres_dump(
+                let archiver = if is_raw_unarchived_manifest(manifest) {
+                    None
+                } else {
+                    let cap = estimate_required_extract_bytes(&[manifest]).max(64 * 1024 * 1024);
+                    Some(SevenZipArchiver::new(
+                        SevenZipConfig::discover()?.with_max_extract_bytes(cap),
+                    )?)
+                };
+                let (dump_path, globals_path) = stage_and_decrypt_postgres_dump_with_options(
                     backend.as_ref(),
                     &cli.subdir,
                     manifest,
-                    &archiver,
+                    Some(&tl.manifest_dirs),
+                    archiver.as_ref(),
                     pw.as_ref(),
                     &output_dir,
                 )
@@ -315,23 +325,60 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     (plan, stop_utc)
                 };
 
-                let extracted = stage_and_decrypt_chain(
+                let selected_manifests: Vec<&_> = plan
+                    .steps
+                    .iter()
+                    .filter_map(|s| {
+                        tl.manifests
+                            .iter()
+                            .find(|m| m.archive_file_name == s.file_path)
+                    })
+                    .collect();
+                let needs_7z = selected_manifests
+                    .iter()
+                    .any(|m| !is_raw_unarchived_manifest(m));
+                let archiver = if needs_7z {
+                    let cap =
+                        estimate_required_extract_bytes(&selected_manifests).max(64 * 1024 * 1024);
+                    Some(SevenZipArchiver::new(
+                        SevenZipConfig::discover()?.with_max_extract_bytes(cap),
+                    )?)
+                } else {
+                    None
+                };
+
+                let extracted = stage_and_decrypt_chain_with_options(
                     backend.as_ref(),
                     &cli.subdir,
                     &tl.manifests,
+                    Some(&tl.manifest_dirs),
                     &plan,
-                    &archiver,
+                    archiver.as_ref(),
                     pw.as_ref(),
                     &output_dir,
                 )
                 .await?;
 
                 let first_full = plan.steps.first();
-                let logical_files = first_full
-                    .map(|s| s.logical_files.as_slice())
-                    .unwrap_or(&[]);
+                let last_step = plan.steps.last();
+                // Merge unique logical files across steps so newly added DIFF/LOG files are relocated too (#122).
+                let mut logical_files = Vec::new();
+                let mut seen_logical = std::collections::HashSet::new();
+                for step in &plan.steps {
+                    for lf in &step.logical_files {
+                        if seen_logical.insert(lf.logical_name.to_ascii_lowercase()) {
+                            logical_files.push(lf.clone());
+                        }
+                    }
+                }
+                // Use last step's TZ offset so `STOPAT` is accurate across DST transitions (#122).
                 let tz_offset = server_tz_offset
+                    .or_else(|| last_step.and_then(|s| s.server_utc_offset_minutes))
                     .or_else(|| first_full.and_then(|s| s.server_utc_offset_minutes));
+                let use_checksum = plan
+                    .steps
+                    .iter()
+                    .all(|s| s.has_backup_checksums.unwrap_or(true));
 
                 let script = generate_mssql_restore_script_with_options(
                     &dest_db,
@@ -340,9 +387,10 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         allow_overwrite,
                         stop_at_utc: effective_stop,
                         server_utc_offset_minutes: tz_offset,
-                        logical_files,
+                        logical_files: &logical_files,
                         relocate_data_dir: relocate_data_dir.as_deref(),
                         recovery_clause: MsSqlRecoveryClause::Recovery,
+                        use_checksum,
                     },
                 )?;
                 let script_path = output_dir.join("restore.sql");
@@ -364,7 +412,8 @@ mod tests {
         MsSqlLogicalFile, MsSqlLsnMetadata, PgGlobalsStatus, WormProtectionLevel,
     };
     use db2worm_restore::{
-        estimate_required_extract_bytes, generate_mssql_restore_script, reconstruct_all_timelines,
+        generate_mssql_restore_script, reconstruct_all_timelines, stage_and_decrypt_chain,
+        stage_and_decrypt_postgres_dump,
     };
     use db2worm_storage::{LocalStorageBackend, upload_backup_atomic};
     use tempfile::tempdir;
@@ -418,6 +467,7 @@ mod tests {
                 logical_files: &logical_files,
                 relocate_data_dir: Some(r"F:\RestoreTemp"),
                 recovery_clause: MsSqlRecoveryClause::Recovery,
+                use_checksum: true,
             },
         )
         .unwrap();
@@ -447,6 +497,7 @@ mod tests {
                 logical_files: &logical_files,
                 relocate_data_dir: Some("/var/opt/mssql/restore/"),
                 recovery_clause: MsSqlRecoveryClause::NoRecovery,
+                use_checksum: true,
             },
         )
         .unwrap();
@@ -471,10 +522,12 @@ mod tests {
                 recovery_clause: MsSqlRecoveryClause::Standby {
                     undo_file_path: r"D:\Standby\o'brien.tuf".to_string(),
                 },
+                use_checksum: false,
             },
         )
         .unwrap();
         assert!(standby_sql.contains(r"WITH STANDBY = N'D:\Standby\o''brien.tuf';"));
+        assert!(!standby_sql.contains("CHECKSUM"));
         assert!(standby_sql.contains("DBCC CHECKDB"));
 
         // Overwrite allowed emits REPLACE (#41)
@@ -522,9 +575,9 @@ mod tests {
         assert!(sh.contains("createdb -- 'shopdb_RestoreTest'\n"));
         assert!(!sh.contains("|| true"));
         assert!(!sh.contains("dropdb"));
-        assert!(
-            sh.contains("pg_restore --exit-on-error --no-owner --dbname 'shopdb_RestoreTest' --")
-        );
+        assert!(sh.contains(
+            "pg_restore --exit-on-error --no-owner --no-privileges --dbname 'shopdb_RestoreTest' --"
+        ));
 
         let sh_ow = generate_postgres_restore_script("shopdb", true, "/tmp/a.dump", None).unwrap();
         assert!(sh_ow.contains("dropdb --if-exists -- 'shopdb'"));
@@ -631,6 +684,7 @@ mod tests {
                 backup_finish_utc: Some(t),
                 server_utc_offset_minutes: Some(60),
                 logical_files: Vec::new(),
+                has_backup_checksums: Some(true),
             }),
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
@@ -931,5 +985,147 @@ mod tests {
             .await,
             Err(RestoreError::ChecksumMismatch(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn raw_unarchived_and_flat_layout_restore_works_without_seven_zip() {
+        // Regression test for #115: ArchiveFormat::None raw `.bak`/`.dump` AND flat `<root>/FULL` layout
+        // must reconstruct and stage completely WITHOUT 7-Zip!
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let backend = LocalStorageBackend::new(&nas).unwrap();
+        let now = Utc::now();
+
+        let flat_full = nas.join("DB2WORM").join("FULL");
+        std::fs::create_dir_all(&flat_full).unwrap();
+        let raw_bak = flat_full.join("flatdb_FULL_raw.bak");
+        std::fs::write(&raw_bak, b"RAW_MSSQL_NATIVE_BACKUP_BYTES").unwrap();
+        let (bak_sha, bak_len) = db2worm_core::sha256_file(&raw_bak).unwrap();
+        let raw_mssql_m = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: "flatdb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "flatdb_FULL_raw.bak".to_string(),
+            archive_size_bytes: bak_len,
+            archive_sha256: bak_sha,
+            original_file_name: "flatdb_FULL.bak".to_string(),
+            original_size_bytes: bak_len,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Standard,
+            mssql_lsn: Some(MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "120".to_string(),
+                checkpoint_lsn: "100".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "g-raw-flat".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-raw".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(now),
+                backup_finish_utc: Some(now),
+                server_utc_offset_minutes: Some(60),
+                logical_files: Vec::new(),
+                has_backup_checksums: Some(false),
+            }),
+            tool_version: "1.0.0-rc.7".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+        std::fs::write(
+            flat_full.join(raw_mssql_m.manifest_file_name()),
+            raw_mssql_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        assert!(is_raw_unarchived_manifest(&raw_mssql_m));
+
+        let raw_dump = flat_full.join("flatpg_FULL_raw.dump");
+        std::fs::write(&raw_dump, b"PGDMP_RAW_UNARCHIVED").unwrap();
+        let (dump_sha, dump_len) = db2worm_core::sha256_file(&raw_dump).unwrap();
+        let raw_pg_m = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "flatpg".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "flatpg_FULL_raw.dump".to_string(),
+            archive_size_bytes: dump_len,
+            archive_sha256: dump_sha,
+            original_file_name: "flatpg_FULL.dump".to_string(),
+            original_size_bytes: dump_len,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Standard,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.7".to_string(),
+            source_id: None,
+            pg_globals_status: Some(PgGlobalsStatus::Skipped),
+        };
+        std::fs::write(
+            flat_full.join(raw_pg_m.manifest_file_name()),
+            raw_pg_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        let report = reconstruct_all_timelines_with_diagnostics(&backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(report.timelines.len(), 2);
+
+        let ms_tl = report
+            .timelines
+            .iter()
+            .find(|t| t.database_name == "flatdb")
+            .unwrap();
+        let plan = build_mssql_plan_from_manifests(&ms_tl.manifests, None).unwrap();
+        assert_eq!(plan.steps[0].has_backup_checksums, Some(false));
+        let staged = stage_and_decrypt_chain_with_options(
+            &backend,
+            "DB2WORM",
+            &ms_tl.manifests,
+            Some(&ms_tl.manifest_dirs),
+            &plan,
+            None,
+            None,
+            &tmp.path().join("ms_raw_out"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(
+            std::fs::read(&staged[0].1).unwrap(),
+            b"RAW_MSSQL_NATIVE_BACKUP_BYTES"
+        );
+
+        let pg_tl = report
+            .timelines
+            .iter()
+            .find(|t| t.database_name == "flatpg")
+            .unwrap();
+        let (pg_staged, pg_globals) = stage_and_decrypt_postgres_dump_with_options(
+            &backend,
+            "DB2WORM",
+            &pg_tl.manifests[0],
+            Some(&pg_tl.manifest_dirs),
+            None,
+            None,
+            &tmp.path().join("pg_raw_out"),
+        )
+        .await
+        .unwrap();
+        assert!(pg_globals.is_none());
+        assert_eq!(std::fs::read(&pg_staged).unwrap(), b"PGDMP_RAW_UNARCHIVED");
     }
 }

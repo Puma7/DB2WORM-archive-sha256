@@ -292,6 +292,7 @@ mod tests {
                 backup_finish_utc: Some(created),
                 server_utc_offset_minutes: Some(0),
                 logical_files: Vec::new(),
+                has_backup_checksums: Some(true),
             });
             m
         };
@@ -314,6 +315,7 @@ mod tests {
                 backup_finish_utc: l.backup_finish_utc.unwrap(),
                 server_utc_offset_minutes: l.server_utc_offset_minutes,
                 logical_files: Vec::new(),
+                has_backup_checksums: l.has_backup_checksums,
             }
         };
 

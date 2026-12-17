@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Duration, Timelike, Utc};
 use db2worm_core::{
@@ -35,6 +36,9 @@ pub enum WatchError {
 
     #[error("Notification error: {0}")]
     Notify(#[from] db2worm_notify::NotifyError),
+
+    #[error("Watcher audit cancelled by shutdown signal")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,12 +96,15 @@ impl Default for WatchConfig {
 }
 
 /// Cached SHA-256 computation keyed by relative manifest path; stores the actual computed digest
-/// so any change in expected manifest SHA-256 (tampering OR correction) is caught immediately (#18).
+/// AND inode `ctime_ns` so any change in expected manifest SHA-256 or Linux `chattr -i` immutability
+/// unlock is caught immediately (#18, #123).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedArchiveDigest {
     archive_file_name: String,
     size_bytes: u64,
     mtime_ns: u128,
+    #[serde(default)]
+    ctime_ns: i128,
     computed_sha256: String,
     verified_at_epoch: i64,
     #[serde(default)]
@@ -158,12 +165,54 @@ fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String) {
             format!("{} ({sid})", manifest.database_name),
         )
     } else {
+        // Scope legacy manifests by engine so same-name MS SQL & PostgreSQL DBs never collide (#123).
+        let engine_tag = match manifest.engine {
+            DatabaseEngine::MsSql => "mssql",
+            DatabaseEngine::PostgreSql => "postgres",
+        };
         (
-            manifest.database_name.to_ascii_lowercase(),
+            format!(
+                "{engine_tag}:{}",
+                manifest.database_name.to_ascii_lowercase()
+            ),
             manifest.database_name.clone(),
         )
     }
 }
+
+fn manifest_server_key(manifest: &BackupManifest) -> String {
+    if let Some(sid) = manifest
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some((server_part, _db_part)) = sid.rsplit_once(':')
+    {
+        return server_part.to_ascii_lowercase();
+    }
+    "default".to_string()
+}
+
+fn is_tier_spec_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.split('+').all(|part| {
+            let p = part.trim();
+            p.eq_ignore_ascii_case("full")
+                || p.eq_ignore_ascii_case("diff")
+                || p.eq_ignore_ascii_case("log")
+        })
+}
+
+fn parse_engine_token(token: &str) -> Option<DatabaseEngine> {
+    if token.eq_ignore_ascii_case("mssql") {
+        Some(DatabaseEngine::MsSql)
+    } else if token.eq_ignore_ascii_case("postgres") || token.eq_ignore_ascii_case("postgresql") {
+        Some(DatabaseEngine::PostgreSql)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DbExpectation {
     name: String,
@@ -172,31 +221,66 @@ struct DbExpectation {
     expect_log: Option<bool>,
 }
 
+/// Parses required database specs while preserving colon-delimited `source_id` strings
+/// (e.g. `mssql:srv-a:1433:-:eazybusiness`, `mssql:srv-a:1433:-:eazybusiness:mssql:full+diff`,
+/// `cache_db:mssql:full+diff`, or plain `eazybusiness`, #123).
 fn parse_db_expectation(raw: &str) -> DbExpectation {
-    let parts: Vec<&str> = raw.split(':').map(str::trim).collect();
-    let name = parts.first().copied().unwrap_or("").to_string();
-    let engine_override = parts.get(1).and_then(|e| {
-        if e.eq_ignore_ascii_case("mssql") {
-            Some(DatabaseEngine::MsSql)
-        } else if e.eq_ignore_ascii_case("postgres") || e.eq_ignore_ascii_case("postgresql") {
-            Some(DatabaseEngine::PostgreSql)
-        } else {
-            None
-        }
-    });
-    let (expect_diff, expect_log) = match parts.get(2).filter(|t| !t.is_empty()) {
-        Some(tiers) => {
-            let lower = tiers.to_ascii_lowercase();
-            (Some(lower.contains("diff")), Some(lower.contains("log")))
-        }
-        None => (None, None),
-    };
+    let mut remainder = raw.trim();
+    let mut expect_diff = None;
+    let mut expect_log = None;
+    let mut engine_override = None;
+
+    if let Some((left, last)) = remainder.rsplit_once(':')
+        && !left.trim().is_empty()
+        && is_tier_spec_token(last.trim())
+    {
+        let lower = last.trim().to_ascii_lowercase();
+        expect_diff = Some(lower.contains("diff"));
+        expect_log = Some(lower.contains("log"));
+        remainder = left.trim();
+    }
+
+    if let Some((left, last)) = remainder.rsplit_once(':')
+        && !left.trim().is_empty()
+        && let Some(eng) = parse_engine_token(last.trim())
+    {
+        engine_override = Some(eng);
+        remainder = left.trim();
+    }
+
     DbExpectation {
-        name,
+        name: remainder.to_string(),
         engine_override,
         expect_diff,
         expect_log,
     }
+}
+
+fn metadata_ctime_ns(meta: &std::fs::Metadata) -> i128 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        i128::from(meta.ctime())
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i128::from(meta.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+fn is_backup_archive_filename(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "7z" | "zip" | "bak" | "trn" | "dump"
+            )
+        })
 }
 
 /// Independent NAS-side audit that returns the report plus pending `AlertState` without committing
@@ -204,6 +288,16 @@ fn parse_db_expectation(raw: &str) -> DbExpectation {
 pub fn run_nas_audit_planned(
     cfg: &WatchConfig,
     now_utc: DateTime<Utc>,
+) -> Result<PlannedWatchAudit, WatchError> {
+    run_nas_audit_planned_with_cancel(cfg, now_utc, None)
+}
+
+/// Same as `run_nas_audit_planned`, checking an optional cooperative cancellation flag during
+/// long SHA-256 scrub loops so `SIGTERM` / `SIGINT` stops cleanly without waiting for TB scrubs (#123).
+pub fn run_nas_audit_planned_with_cancel(
+    cfg: &WatchConfig,
+    now_utc: DateTime<Utc>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PlannedWatchAudit, WatchError> {
     let op_id = OperationId::new();
     if !cfg.backup_root.is_dir() {
@@ -258,7 +352,8 @@ pub fn run_nas_audit_planned(
     let mut manifest_referenced_archives: HashSet<PathBuf> = HashSet::new();
     let mut discovered_archives: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
     let mut by_db: BTreeMap<String, AuditedBucket> = BTreeMap::new();
-    let mut latest_server_free: Option<(DateTime<Utc>, u64)> = None;
+    let mut latest_server_free_by_server: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
+    let mut cache_dirty = false;
 
     let mut files = Vec::new();
     collect_files_recursive(&cfg.backup_root, 0, &mut files)?;
@@ -267,6 +362,9 @@ pub fn run_nas_audit_planned(
     let now_epoch = now_utc.timestamp();
 
     for path in &files {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(WatchError::Cancelled);
+        }
         // Gracefully skip files removed concurrently during atomic `.part` -> final renames (#51).
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
@@ -294,7 +392,7 @@ pub fn run_nas_audit_planned(
             continue;
         }
 
-        if name.ends_with(".7z") || name.ends_with(".zip") {
+        if is_backup_archive_filename(name) {
             let mod_utc: DateTime<Utc> = meta
                 .modified()
                 .map(DateTime::<Utc>::from)
@@ -350,7 +448,9 @@ pub fn run_nas_audit_planned(
                     "Missing backup archive for manifest '{rel_key}': {}",
                     manifest.archive_file_name
                 ));
-                cache.entries.remove(&rel_key);
+                if cache.entries.remove(&rel_key).is_some() {
+                    cache_dirty = true;
+                }
                 let (bucket_key, display_name) = manifest_bucket_key(&manifest);
                 by_db
                     .entry(bucket_key)
@@ -375,14 +475,22 @@ pub fn run_nas_audit_planned(
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
+        let ctime_ns = metadata_ctime_ns(&arch_meta);
 
-        // Avoid spawning `lsattr` on every manifest when `require_worm_locked` is off or immutability is already cached (#105).
+        // Include `ctime_ns` in cache validation so Linux `chattr -i` unlocks invalidate cached
+        // immutability immediately, and honor `verify_scrub_ttl_hours = 0` + backward clock skew (#123).
         let cached_entry = cache.entries.get(&rel_key).filter(|entry| {
             entry.archive_file_name == manifest.archive_file_name
                 && entry.size_bytes == arch_meta.len()
                 && entry.mtime_ns == mtime_ns
+                && entry.ctime_ns == ctime_ns
         });
-        let cached_immutable = cached_entry.is_some_and(|e| e.is_immutable);
+        let still_fresh = cached_entry.is_some_and(|entry| {
+            scrub_ttl_secs > 0
+                && now_epoch >= entry.verified_at_epoch
+                && (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs
+        });
+        let cached_immutable = still_fresh && cached_entry.is_some_and(|e| e.is_immutable);
         let is_immutable = if cached_immutable {
             true
         } else if cfg.require_worm_locked {
@@ -405,15 +513,18 @@ pub fn run_nas_audit_planned(
         }
 
         // Compare cached computed digest against current manifest expected SHA-256 EVERY run (#18)!
-        let cached_digest = cached_entry.and_then(|entry| {
-            let still_fresh =
-                scrub_ttl_secs <= 0 || (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs;
-            still_fresh.then(|| entry.computed_sha256.clone())
-        });
+        let cached_digest = if still_fresh {
+            cached_entry.map(|entry| entry.computed_sha256.clone())
+        } else {
+            None
+        };
 
         let actual_sha = if let Some(sha) = cached_digest {
-            if is_immutable && let Some(entry) = cache.entries.get_mut(&rel_key) {
-                entry.is_immutable = true;
+            if let Some(entry) = cache.entries.get_mut(&rel_key)
+                && entry.is_immutable != is_immutable
+            {
+                entry.is_immutable = is_immutable;
+                cache_dirty = true;
             }
             sha
         } else {
@@ -426,11 +537,13 @@ pub fn run_nas_audit_planned(
                             archive_file_name: manifest.archive_file_name.clone(),
                             size_bytes: arch_meta.len(),
                             mtime_ns,
+                            ctime_ns,
                             computed_sha256: sha.clone(),
                             verified_at_epoch: now_epoch,
                             is_immutable,
                         },
                     );
+                    cache_dirty = true;
                     sha
                 }
                 Err(err) => {
@@ -450,9 +563,15 @@ pub fn run_nas_audit_planned(
             ));
         }
 
-        match latest_server_free {
-            Some((ts, _)) if ts >= manifest.created_at_utc => {}
-            _ => latest_server_free = Some((manifest.created_at_utc, manifest.server_free_bytes)),
+        let server_key = manifest_server_key(&manifest);
+        match latest_server_free_by_server.get(&server_key) {
+            Some((ts, _)) if *ts >= manifest.created_at_utc => {}
+            _ => {
+                latest_server_free_by_server.insert(
+                    server_key,
+                    (manifest.created_at_utc, manifest.server_free_bytes),
+                );
+            }
         }
 
         let (bucket_key, display_name) = manifest_bucket_key(&manifest);
@@ -486,9 +605,15 @@ pub fn run_nas_audit_planned(
         }
     }
 
-    // Prune deleted manifests from local verification cache and persist atomically.
+    // Prune deleted manifests from local verification cache and persist atomically ONLY when modified (#123).
+    let before_retain = cache.entries.len();
     cache.entries.retain(|k, _| seen_manifest_keys.contains(k));
-    write_file_atomic(&cache_path, &serde_json::to_string_pretty(&cache)?)?;
+    if cache.entries.len() != before_retain {
+        cache_dirty = true;
+    }
+    if cache_dirty {
+        write_file_atomic(&cache_path, &serde_json::to_string_pretty(&cache)?)?;
+    }
 
     // Empty inventory MUST NOT report healthy unless explicitly opted in (#10)!
     if manifests_total == 0 && !cfg.allow_empty_inventory {
@@ -629,14 +754,19 @@ pub fn run_nas_audit_planned(
         }
     }
 
-    if let Some((_, free_bytes)) = latest_server_free
-        && free_bytes < cfg.min_server_free_bytes
-    {
-        problems.push(format!(
-            "Backup server free space critically low: {} GB free (min {} GB)",
-            free_bytes / db2worm_core::GIB,
-            cfg.min_server_free_bytes / db2worm_core::GIB
-        ));
+    for (server_key, &(_, free_bytes)) in &latest_server_free_by_server {
+        if free_bytes < cfg.min_server_free_bytes {
+            let label = if server_key == "default" {
+                String::new()
+            } else {
+                format!(" ({server_key})")
+            };
+            problems.push(format!(
+                "Backup server{label} free space critically low: {} GB free (min {} GB)",
+                free_bytes / db2worm_core::GIB,
+                cfg.min_server_free_bytes / db2worm_core::GIB
+            ));
+        }
     }
 
     if let Some(pct) = total_used_bytes
@@ -786,6 +916,7 @@ fn manifest_to_mssql_header(m: &BackupManifest) -> Option<BackupHeaderInfo> {
         backup_finish_utc: lsn.backup_finish_utc.unwrap_or(m.created_at_utc),
         server_utc_offset_minutes: lsn.server_utc_offset_minutes,
         logical_files: lsn.logical_files.clone(),
+        has_backup_checksums: lsn.has_backup_checksums,
     })
 }
 

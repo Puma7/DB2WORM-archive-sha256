@@ -1,16 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use db2worm_archiver::SevenZipArchiver;
 use db2worm_core::{
-    BackupKind, BackupManifest, DatabaseEngine, MANIFEST_FILE_SUFFIX, MsSqlLogicalFile,
+    BackupId, BackupKind, BackupManifest, DatabaseEngine, MANIFEST_FILE_SUFFIX, MsSqlLogicalFile,
     PgGlobalsStatus, SecretString, check_available_space, is_internal_storage_dir,
     sanitize_identifier, verify_file_sha256,
 };
 use db2worm_db_mssql::{
-    BackupHeaderInfo, BestReachablePlan, RestorePlan, quote_ident, quote_literal,
-    resolve_best_reachable_chain, resolve_restore_chain,
+    BackupHeaderInfo, BestReachablePlan, RestorePlan, build_relocate_dest_path, quote_ident,
+    quote_literal, resolve_best_reachable_chain, resolve_restore_chain,
 };
 use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
 use thiserror::Error;
@@ -70,6 +70,9 @@ pub struct ReconstructedDbTimeline {
     pub engine: DatabaseEngine,
     pub source_id: Option<String>,
     pub manifests: Vec<BackupManifest>,
+    /// Exact remote directory (relative to storage root) where each manifest & archive was found,
+    /// supporting flat `<root>/FULL|DIFF|LOG` (`subfolder_per_database = false`) and custom folders (#115).
+    pub manifest_dirs: HashMap<BackupId, String>,
     /// Latest manifest upload timestamp (distinct from actual recoverable point, #9).
     pub latest_uploaded_utc: Option<DateTime<Utc>>,
     /// Latest actually recoverable timestamp validated via chain/base anchor (`None` for LOG-only, #9, #66).
@@ -78,6 +81,20 @@ pub struct ReconstructedDbTimeline {
     pub chain_limitation: Option<String>,
     /// PostgreSQL cluster globals status from the newest dump manifest (#72).
     pub latest_pg_globals_status: Option<PgGlobalsStatus>,
+}
+
+/// Returns `true` when `manifest` represents an unarchived, unencrypted raw native backup file
+/// (`ArchiveFormat::None` -> `.bak`/`.trn`/`.dump`, #115).
+#[must_use]
+pub fn is_raw_unarchived_manifest(manifest: &BackupManifest) -> bool {
+    if manifest.encrypted || manifest.header_encrypted || manifest.compression_level != 0 {
+        return false;
+    }
+    let ext = Path::new(&manifest.archive_file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(ext.as_deref(), Some("bak" | "trn" | "dump"))
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +114,7 @@ pub enum MsSqlRecoveryClause {
     },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MsSqlRestoreScriptOptions<'a> {
     pub allow_overwrite: bool,
     pub stop_at_utc: Option<DateTime<Utc>>,
@@ -109,9 +126,27 @@ pub struct MsSqlRestoreScriptOptions<'a> {
     pub relocate_data_dir: Option<&'a str>,
     /// Final recovery state (`RECOVERY`, `NORECOVERY`, or `STANDBY = N'...'`, #96).
     pub recovery_clause: MsSqlRecoveryClause,
+    /// Emit `CHECKSUM` on `RESTORE` statements (`true` by default; set `false` for backups taken
+    /// with `checksum = false` to avoid SQL Server Msg 3187, #122).
+    pub use_checksum: bool,
+}
+
+impl Default for MsSqlRestoreScriptOptions<'_> {
+    fn default() -> Self {
+        Self {
+            allow_overwrite: false,
+            stop_at_utc: None,
+            server_utc_offset_minutes: None,
+            logical_files: &[],
+            relocate_data_dir: None,
+            recovery_clause: MsSqlRecoveryClause::Recovery,
+            use_checksum: true,
+        }
+    }
 }
 
 /// Scans a NAS backup root without SQLite and rebuilds all database timelines fault-tolerantly,
+/// supporting BOTH `<root>/<db>/FULL|DIFF|LOG` AND flat `<root>/FULL|DIFF|LOG` layouts (#115),
 /// returning per-manifest diagnostics alongside healthy timelines (#9, #11, #14, #15, #66, #72).
 pub async fn reconstruct_all_timelines_with_diagnostics(
     backend: &dyn StorageBackend,
@@ -122,91 +157,98 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
     let mut diagnostics = Vec::new();
     // Group strictly by `(engine, source_id || database_name)` so normalized folder collisions
     // such as `Sales.EU` and `Sales EU` never collapse into one timeline (#14)!
-    let mut grouped: BTreeMap<(String, String), Vec<BackupManifest>> = BTreeMap::new();
+    type GroupedTimelineBucket = (Vec<BackupManifest>, HashMap<BackupId, String>);
+    let mut grouped: BTreeMap<(String, String), GroupedTimelineBucket> = BTreeMap::new();
 
+    // Collect candidate tier directories: both flat `<root>/FULL|DIFF|LOG` and `<root>/<db>/FULL|DIFF|LOG` (#115).
+    let mut tier_dirs: Vec<String> = Vec::new();
     for entry in entries {
         if !entry.is_dir || is_internal_storage_dir(&entry.name) {
             continue;
         }
-        let db_dir = join_rel(&root, &entry.name);
-        for tier in ["FULL", "DIFF", "LOG"] {
-            let tier_dir = join_rel(&db_dir, tier);
-            let tier_entries = match backend.list_dir(&tier_dir).await {
-                Ok(e) => e,
+        if matches!(entry.name.as_str(), "FULL" | "DIFF" | "LOG") {
+            tier_dirs.push(join_rel(&root, &entry.name));
+        } else {
+            let db_dir = join_rel(&root, &entry.name);
+            for tier in ["FULL", "DIFF", "LOG"] {
+                tier_dirs.push(join_rel(&db_dir, tier));
+            }
+        }
+    }
+
+    for tier_dir in tier_dirs {
+        let tier_entries = match backend.list_dir(&tier_dir).await {
+            Ok(e) => e,
+            Err(err) => {
+                diagnostics.push(ManifestDiagnostic {
+                    rel_path: tier_dir,
+                    reason: err.to_string(),
+                });
+                continue;
+            }
+        };
+        for file in tier_entries {
+            if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
+                continue;
+            }
+            let rel = join_rel(&tier_dir, &file.name);
+            if file.size_bytes > MAX_MANIFEST_BYTES as u64 {
+                warn!(path = %rel, bytes = file.size_bytes, "Skipping oversized backup manifest during reconstruction (#105)");
+                diagnostics.push(ManifestDiagnostic {
+                    rel_path: rel,
+                    reason: format!(
+                        "manifest exceeds {} MiB safety limit ({} B)",
+                        MAX_MANIFEST_BYTES / (1024 * 1024),
+                        file.size_bytes
+                    ),
+                });
+                continue;
+            }
+            match backend.read_bytes_capped(&rel, MAX_MANIFEST_BYTES).await {
+                Ok(raw) => match String::from_utf8(raw) {
+                    Ok(text) => match BackupManifest::from_json(&text) {
+                        Ok(parsed) => {
+                            let engine_key = format!("{:?}", parsed.engine);
+                            let identity = parsed
+                                .source_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| parsed.database_name.clone());
+                            let entry = grouped.entry((engine_key, identity)).or_default();
+                            entry.1.insert(parsed.backup_id, tier_dir.clone());
+                            entry.0.push(parsed);
+                        }
+                        Err(err) => {
+                            warn!(path = %rel, error = %err, "Skipping malformed backup manifest during reconstruction");
+                            diagnostics.push(ManifestDiagnostic {
+                                rel_path: rel,
+                                reason: err.to_string(),
+                            });
+                        }
+                    },
+                    Err(err) => {
+                        warn!(path = %rel, error = %err, "Skipping non-UTF-8 backup manifest during reconstruction");
+                        diagnostics.push(ManifestDiagnostic {
+                            rel_path: rel,
+                            reason: format!("non-UTF-8 manifest content: {err}"),
+                        });
+                    }
+                },
                 Err(err) => {
-                    diagnostics.push(ManifestDiagnostic {
-                        rel_path: tier_dir,
-                        reason: err.to_string(),
-                    });
-                    continue;
-                }
-            };
-            for file in tier_entries {
-                if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
-                    continue;
-                }
-                let rel = join_rel(&tier_dir, &file.name);
-                if file.size_bytes > MAX_MANIFEST_BYTES as u64 {
-                    warn!(path = %rel, bytes = file.size_bytes, "Skipping oversized backup manifest during reconstruction (#105)");
+                    warn!(path = %rel, error = %err, "Failed reading backup manifest during reconstruction");
                     diagnostics.push(ManifestDiagnostic {
                         rel_path: rel,
-                        reason: format!(
-                            "manifest exceeds {} MiB safety limit ({} B)",
-                            MAX_MANIFEST_BYTES / (1024 * 1024),
-                            file.size_bytes
-                        ),
+                        reason: err.to_string(),
                     });
-                    continue;
-                }
-                match backend.read_bytes(&rel).await {
-                    Ok(raw) if raw.len() > MAX_MANIFEST_BYTES => {
-                        warn!(path = %rel, bytes = raw.len(), "Skipping oversized backup manifest payload during reconstruction (#105)");
-                        diagnostics.push(ManifestDiagnostic {
-                            rel_path: rel,
-                            reason: format!(
-                                "manifest payload exceeds {} MiB safety limit ({} B)",
-                                MAX_MANIFEST_BYTES / (1024 * 1024),
-                                raw.len()
-                            ),
-                        });
-                    }
-                    Ok(raw) => {
-                        let text = String::from_utf8_lossy(&raw);
-                        match BackupManifest::from_json(&text) {
-                            Ok(parsed) => {
-                                let engine_key = format!("{:?}", parsed.engine);
-                                let identity = parsed
-                                    .source_id
-                                    .clone()
-                                    .unwrap_or_else(|| parsed.database_name.clone());
-                                grouped
-                                    .entry((engine_key, identity))
-                                    .or_default()
-                                    .push(parsed);
-                            }
-                            Err(err) => {
-                                warn!(path = %rel, error = %err, "Skipping malformed backup manifest during reconstruction");
-                                diagnostics.push(ManifestDiagnostic {
-                                    rel_path: rel,
-                                    reason: err.to_string(),
-                                });
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!(path = %rel, error = %err, "Failed reading backup manifest during reconstruction");
-                        diagnostics.push(ManifestDiagnostic {
-                            rel_path: rel,
-                            reason: err.to_string(),
-                        });
-                    }
                 }
             }
         }
     }
 
     let mut timelines = Vec::new();
-    for (_, mut manifests) in grouped {
+    for (_, (mut manifests, manifest_dirs)) in grouped {
         if manifests.is_empty() {
             continue;
         }
@@ -243,6 +285,7 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
             engine,
             source_id,
             manifests,
+            manifest_dirs,
             latest_uploaded_utc,
             recoverable_until_utc,
             chain_limitation,
@@ -316,6 +359,7 @@ pub fn manifests_to_mssql_headers(
             backup_finish_utc: lsn.backup_finish_utc.unwrap_or(m.created_at_utc),
             server_utc_offset_minutes: lsn.server_utc_offset_minutes,
             logical_files: lsn.logical_files.clone(),
+            has_backup_checksums: lsn.has_backup_checksums,
         });
     }
     Ok(headers)
@@ -354,16 +398,42 @@ pub fn estimate_required_extract_bytes(selected: &[&BackupManifest]) -> u64 {
     total_extracted.saturating_add(max_archive)
 }
 
-/// Downloads required `.7z` archives via bounded streaming, verifies SHA-256, checks disk space up front (#65),
+/// Downloads required `.7z`/`.zip`/raw archives via bounded streaming, verifies SHA-256, checks disk space up front (#65),
 /// extracts each step into its own isolated per-backup directory (`step_000_<id>` — never clobbering
-/// identical inner `<db>_LOG.trn` filenames, #6), verifies extracted file size (#54), and deletes each
-/// temporary `.7z` immediately after extraction (#54, #65).
+/// identical inner `<db>_LOG.trn` filenames, #6), bypasses 7-Zip for `ArchiveFormat::None` raw native files (#115),
+/// verifies extracted file size (#54), and deletes each temporary archive immediately after extraction (#54, #65).
 pub async fn stage_and_decrypt_chain(
     backend: &dyn StorageBackend,
     base_subdir: &str,
     manifests: &[BackupManifest],
     plan: &RestorePlan,
     archiver: &SevenZipArchiver,
+    password: Option<&SecretString>,
+    extract_dir: &Path,
+) -> Result<Vec<(BackupKind, String)>, RestoreError> {
+    stage_and_decrypt_chain_with_options(
+        backend,
+        base_subdir,
+        manifests,
+        None,
+        plan,
+        Some(archiver),
+        password,
+        extract_dir,
+    )
+    .await
+}
+
+/// Extended variant supporting optional 7-Zip (for `ArchiveFormat::None` raw `.bak`/`.trn` chains)
+/// and discovered `manifest_dirs` (for flat `<root>/FULL|DIFF|LOG` layouts, #115).
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_and_decrypt_chain_with_options(
+    backend: &dyn StorageBackend,
+    base_subdir: &str,
+    manifests: &[BackupManifest],
+    manifest_dirs: Option<&HashMap<BackupId, String>>,
+    plan: &RestorePlan,
+    archiver: Option<&SevenZipArchiver>,
     password: Option<&SecretString>,
     extract_dir: &Path,
 ) -> Result<Vec<(BackupKind, String)>, RestoreError> {
@@ -395,10 +465,11 @@ pub async fn stage_and_decrypt_chain(
     let mut extracted_files = Vec::with_capacity(ordered_manifests.len());
 
     for (idx, manifest) in ordered_manifests.iter().enumerate() {
-        let rel = join_rel(
-            &join_rel(&db_dir, manifest.backup_kind.as_str()),
-            &manifest.archive_file_name,
-        );
+        let tier_dir = manifest_dirs
+            .and_then(|map| map.get(&manifest.backup_id))
+            .cloned()
+            .unwrap_or_else(|| join_rel(&db_dir, manifest.backup_kind.as_str()));
+        let rel = join_rel(&tier_dir, &manifest.archive_file_name);
         let local_archive = archive_tmp.join(&manifest.archive_file_name);
         backend.read_file_to_local(&rel, &local_archive).await?;
 
@@ -414,14 +485,23 @@ pub async fn stage_and_decrypt_chain(
         std::fs::create_dir_all(&step_dir)?;
         restrict_dir_permissions(&step_dir);
 
-        let extract_res = archiver
-            .extract_archive(&local_archive, &step_dir, password)
-            .await;
-        // Always delete temporary downloaded archive immediately to bound disk usage (#54, #65).
-        let _ = std::fs::remove_file(&local_archive);
-        extract_res?;
-
         let native_file = step_dir.join(&manifest.original_file_name);
+        if is_raw_unarchived_manifest(manifest) {
+            // Raw unarchived native backup (`ArchiveFormat::None`): move verified file directly (#115).
+            std::fs::rename(&local_archive, &native_file)?;
+        } else {
+            let arch = archiver.ok_or_else(|| {
+                let _ = std::fs::remove_file(&local_archive);
+                RestoreError::Archiver(db2worm_archiver::ArchiverError::BinaryNotFound)
+            })?;
+            let extract_res = arch
+                .extract_archive(&local_archive, &step_dir, password)
+                .await;
+            // Always delete temporary downloaded archive immediately to bound disk usage (#54, #65).
+            let _ = std::fs::remove_file(&local_archive);
+            extract_res?;
+        }
+
         let actual_size = std::fs::metadata(&native_file)?.len();
         if manifest.original_size_bytes > 0 && actual_size != manifest.original_size_bytes {
             return Err(RestoreError::ExtractedSizeMismatch {
@@ -432,7 +512,7 @@ pub async fn stage_and_decrypt_chain(
         }
 
         let native_path = native_file.to_string_lossy().into_owned();
-        info!(file = %native_path, kind = manifest.backup_kind.as_str(), "Verified and extracted archive");
+        info!(file = %native_path, kind = manifest.backup_kind.as_str(), "Verified and staged backup step");
         extracted_files.push((manifest.backup_kind, native_path));
     }
 
@@ -475,10 +555,10 @@ pub fn generate_mssql_restore_script_with_options(
     let q_target = quote_ident(target_db_name)?;
     let mut sql = String::new();
     sql.push_str("-- Generated by DB2WORM portable disaster-recovery tool\n");
+    sql.push_str("USE [master];\n");
     sql.push_str("SET NOCOUNT ON;\n");
     sql.push_str("SET XACT_ABORT ON;\n\n");
 
-    let safe_dir_name = sanitize_identifier(target_db_name);
     let relocate_root = opts
         .relocate_data_dir
         .unwrap_or(r"C:\SQLRestore")
@@ -508,33 +588,30 @@ pub fn generate_mssql_restore_script_with_options(
         sql.push_str("-- NOTE: Legacy manifest lacks RESTORE FILELISTONLY metadata; run `RESTORE FILELISTONLY` and add WITH MOVE if restoring side-by-side.\n");
     }
 
+    let checksum_clause = if opts.use_checksum { ", CHECKSUM" } else { "" };
     for (idx, (kind, path)) in steps.iter().enumerate() {
         let q_path = quote_literal(path)?;
         match kind {
             BackupKind::Full => {
-                let mut clauses = vec![
-                    "NORECOVERY".to_string(),
-                    "CHECKSUM".to_string(),
-                    "STATS = 10".to_string(),
-                ];
+                let mut clauses = vec!["NORECOVERY".to_string()];
+                if opts.use_checksum {
+                    clauses.push("CHECKSUM".to_string());
+                }
+                clauses.push("STATS = 10".to_string());
                 if opts.allow_overwrite {
                     clauses.push("REPLACE".to_string());
                 }
                 if idx == 0 {
+                    let mut saw_primary_data = false;
                     for (fidx, lf) in opts.logical_files.iter().enumerate() {
-                        let ext = if lf.file_type.eq_ignore_ascii_case("L") {
-                            "ldf"
-                        } else if fidx == 0 {
-                            "mdf"
-                        } else {
-                            "ndf"
-                        };
-                        let sep = if relocate_root.starts_with('/') {
-                            '/'
-                        } else {
-                            '\\'
-                        };
-                        let dest_phys = format!("{relocate_root}{sep}{safe_dir_name}_{fidx}.{ext}");
+                        let dest_phys = build_relocate_dest_path(
+                            target_db_name,
+                            fidx,
+                            lf,
+                            relocate_root,
+                            relocate_root,
+                            &mut saw_primary_data,
+                        );
                         clauses.push(format!(
                             "MOVE {} TO {}",
                             quote_literal(&lf.logical_name)?,
@@ -549,17 +626,17 @@ pub fn generate_mssql_restore_script_with_options(
             }
             BackupKind::Diff => {
                 sql.push_str(&format!(
-                    "RESTORE DATABASE {q_target} FROM DISK = {q_path} WITH NORECOVERY, CHECKSUM, STATS = 10;\n"
+                    "RESTORE DATABASE {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}, STATS = 10;\n"
                 ));
             }
             BackupKind::Log => {
                 if let Some(ref iso) = stop_at_local_str {
                     sql.push_str(&format!(
-                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY, CHECKSUM, STOPAT = '{iso}';\n"
+                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}, STOPAT = '{iso}';\n"
                     ));
                 } else {
                     sql.push_str(&format!(
-                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY, CHECKSUM;\n"
+                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause};\n"
                     ));
                 }
             }
@@ -611,14 +688,38 @@ pub fn select_latest_postgres_manifest(
         .ok_or_else(|| RestoreError::NoManifestsFound("postgresql".to_string()))
 }
 
-/// Downloads a PostgreSQL `.7z` backup via streaming, checks disk space up front (#65), verifies SHA-256,
-/// extracts into a clean per-backup directory (eliminating stale `globals.sql` pickup, #54), removes the
+/// Downloads a PostgreSQL `.7z`/`.zip`/raw dump via streaming, checks disk space up front (#65), verifies SHA-256,
+/// extracts into a clean per-backup directory (or stages directly for `ArchiveFormat::None`, #115), removes the
 /// temporary archive, and returns `(dump_file_path, optional_globals_sql_path)`.
 pub async fn stage_and_decrypt_postgres_dump(
     backend: &dyn StorageBackend,
     base_subdir: &str,
     manifest: &BackupManifest,
     archiver: &SevenZipArchiver,
+    password: Option<&SecretString>,
+    extract_dir: &Path,
+) -> Result<(String, Option<String>), RestoreError> {
+    stage_and_decrypt_postgres_dump_with_options(
+        backend,
+        base_subdir,
+        manifest,
+        None,
+        Some(archiver),
+        password,
+        extract_dir,
+    )
+    .await
+}
+
+/// Extended PostgreSQL staging helper supporting optional 7-Zip (`ArchiveFormat::None` raw `.dump`)
+/// and discovered `manifest_dirs` (flat `<root>/FULL` layout, #115).
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_and_decrypt_postgres_dump_with_options(
+    backend: &dyn StorageBackend,
+    base_subdir: &str,
+    manifest: &BackupManifest,
+    manifest_dirs: Option<&HashMap<BackupId, String>>,
+    archiver: Option<&SevenZipArchiver>,
     password: Option<&SecretString>,
     extract_dir: &Path,
 ) -> Result<(String, Option<String>), RestoreError> {
@@ -633,10 +734,11 @@ pub async fn stage_and_decrypt_postgres_dump(
 
     let root = normalize_rel_path(base_subdir)?;
     let safe_db = sanitize_identifier(&manifest.database_name);
-    let rel = join_rel(
-        &join_rel(&join_rel(&root, &safe_db), manifest.backup_kind.as_str()),
-        &manifest.archive_file_name,
-    );
+    let tier_dir = manifest_dirs
+        .and_then(|map| map.get(&manifest.backup_id))
+        .cloned()
+        .unwrap_or_else(|| join_rel(&join_rel(&root, &safe_db), manifest.backup_kind.as_str()));
+    let rel = join_rel(&tier_dir, &manifest.archive_file_name);
 
     let local_archive = archive_tmp.join(&manifest.archive_file_name);
     backend.read_file_to_local(&rel, &local_archive).await?;
@@ -653,14 +755,23 @@ pub async fn stage_and_decrypt_postgres_dump(
     std::fs::create_dir_all(&step_dir)?;
     restrict_dir_permissions(&step_dir);
 
-    let extract_res = archiver
-        .extract_archive(&local_archive, &step_dir, password)
-        .await;
-    let _ = std::fs::remove_file(&local_archive);
-    let _ = std::fs::remove_dir(&archive_tmp);
-    extract_res?;
-
     let dump_file = step_dir.join(&manifest.original_file_name);
+    if is_raw_unarchived_manifest(manifest) {
+        std::fs::rename(&local_archive, &dump_file)?;
+        let _ = std::fs::remove_dir(&archive_tmp);
+    } else {
+        let arch = archiver.ok_or_else(|| {
+            let _ = std::fs::remove_file(&local_archive);
+            RestoreError::Archiver(db2worm_archiver::ArchiverError::BinaryNotFound)
+        })?;
+        let extract_res = arch
+            .extract_archive(&local_archive, &step_dir, password)
+            .await;
+        let _ = std::fs::remove_file(&local_archive);
+        let _ = std::fs::remove_dir(&archive_tmp);
+        extract_res?;
+    }
+
     let actual_size = std::fs::metadata(&dump_file)?.len();
     if manifest.original_size_bytes > 0 && actual_size != manifest.original_size_bytes {
         return Err(RestoreError::ExtractedSizeMismatch {
@@ -676,7 +787,7 @@ pub async fn stage_and_decrypt_postgres_dump(
         .is_file()
         .then(|| globals_candidate.to_string_lossy().into_owned());
 
-    info!(file = %dump_path, has_globals = globals_path.is_some(), "Verified and extracted PostgreSQL archive");
+    info!(file = %dump_path, has_globals = globals_path.is_some(), "Verified and staged PostgreSQL backup");
     Ok((dump_path, globals_path))
 }
 
@@ -722,12 +833,15 @@ pub fn generate_postgres_restore_script(
         ));
     }
     if allow_overwrite {
+        script.push_str(
+            "# Note: on PostgreSQL 13+, add --force if active client sessions block dropdb.\n",
+        );
         script.push_str(&format!("dropdb --if-exists -- {q_db}\n"));
     }
     // Fail fast if target DB already exists or `createdb` fails (never `|| true`, #38).
     script.push_str(&format!("createdb -- {q_db}\n"));
     script.push_str(&format!(
-        "pg_restore --exit-on-error --no-owner --dbname {q_db} -- {q_dump}\n"
+        "pg_restore --exit-on-error --no-owner --no-privileges --dbname {q_db} -- {q_dump}\n"
     ));
     Ok(script)
 }
@@ -758,6 +872,9 @@ pub fn generate_postgres_restore_powershell_script(
         ));
     }
     if allow_overwrite {
+        script.push_str(
+            "# Note: on PostgreSQL 13+, add --force if active client sessions block dropdb.exe.\n",
+        );
         script.push_str(&format!(
             "dropdb.exe --if-exists -- {q_db}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
         ));
@@ -766,7 +883,7 @@ pub fn generate_postgres_restore_powershell_script(
         "createdb.exe -- {q_db}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
     ));
     script.push_str(&format!(
-        "pg_restore.exe --exit-on-error --no-owner --dbname {q_db} -- {q_dump}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        "pg_restore.exe --exit-on-error --no-owner --no-privileges --dbname {q_db} -- {q_dump}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
     ));
     Ok(script)
 }

@@ -49,6 +49,13 @@ impl MsSqlClient {
         } else if let Some(ca_path) = &cfg.ca_cert_path {
             tcfg.trust_cert_ca(ca_path.to_string_lossy().as_ref());
         }
+        if let Some(ref cert_host) = cfg.hostname_in_certificate
+            && !cert_host.trim().is_empty()
+        {
+            tcfg.hostname_in_certificate(cert_host.trim());
+        }
+        // Always connect to `master` so RESTORE / DROP / CHECKDB never hold a lock on a target DB (#113).
+        tcfg.database("master");
         tcfg.application_name("DB2Worm");
 
         match &cfg.auth {
@@ -417,18 +424,24 @@ impl MsSqlClient {
             "Executing native SQL Server backup"
         );
         let b_timeout_secs = self.backup_timeout.as_secs();
-        tokio::time::timeout(self.backup_timeout, async {
+        let backup_res = tokio::time::timeout(self.backup_timeout, async {
             self.inner
                 .simple_query(&backup_sql)
                 .await?
                 .into_results()
                 .await
         })
-        .await
-        .map_err(|_| MsSqlError::Timeout {
-            operation: format!("BACKUP {database_name}"),
-            timeout_secs: b_timeout_secs,
-        })??;
+        .await;
+        match backup_res {
+            Ok(inner_res) => inner_res?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: format!("BACKUP {database_name}"),
+                    timeout_secs: b_timeout_secs,
+                });
+            }
+        };
 
         if opts.verify_after_backup {
             let verify_sql = if opts.checksum {
@@ -437,42 +450,60 @@ impl MsSqlClient {
                 format!("RESTORE VERIFYONLY FROM DISK = {quoted_path};")
             };
             info!(target = target_file_path, "Running RESTORE VERIFYONLY");
-            tokio::time::timeout(self.backup_timeout, async {
+            let verify_res = tokio::time::timeout(self.backup_timeout, async {
                 self.inner
                     .simple_query(&verify_sql)
                     .await?
                     .into_results()
                     .await
             })
-            .await
-            .map_err(|_| MsSqlError::Timeout {
-                operation: format!("RESTORE VERIFYONLY {database_name}"),
-                timeout_secs: b_timeout_secs,
-            })??;
+            .await;
+            match verify_res {
+                Ok(inner_res) => inner_res?,
+                Err(_) => {
+                    self.cancel_timed_out_query().await;
+                    return Err(MsSqlError::Timeout {
+                        operation: format!("RESTORE VERIFYONLY {database_name}"),
+                        timeout_secs: b_timeout_secs,
+                    });
+                }
+            };
         }
 
-        let offset_mins = self.server_utc_offset_minutes().await.unwrap_or(0);
+        let offset_mins = self.server_utc_offset_minutes().await?;
         let mut header = self
             .read_backup_header_with_offset(target_file_path, offset_mins)
             .await?;
-        if kind == BackupKind::Full {
-            header.logical_files = self.read_backup_filelist(target_file_path).await?;
-        }
+        // Capture logical filelist for FULL, DIFF, and LOG so newly added `.ndf`/`.ldf` files
+        // are always available for `WITH MOVE` relocation (#122).
+        header.logical_files = self.read_backup_filelist(target_file_path).await?;
         Ok(header)
+    }
+
+    async fn cancel_timed_out_query(&mut self) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.inner.cancel_query()).await;
     }
 
     /// Executes an operator-configured T-SQL script (custom Pre/Post hook or standby RESTORE batch).
     pub async fn execute_sql_batch(&mut self, sql: &str) -> Result<(), MsSqlError> {
         let timeout_secs = self.backup_timeout.as_secs();
-        tokio::time::timeout(self.backup_timeout, async {
+        let res = tokio::time::timeout(self.backup_timeout, async {
             self.inner.simple_query(sql).await?.into_results().await
         })
-        .await
-        .map_err(|_| MsSqlError::Timeout {
-            operation: "execute_sql_batch".to_string(),
-            timeout_secs,
-        })??;
-        Ok(())
+        .await;
+        match res {
+            Ok(inner_res) => {
+                inner_res?;
+                Ok(())
+            }
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                Err(MsSqlError::Timeout {
+                    operation: "execute_sql_batch".to_string(),
+                    timeout_secs,
+                })
+            }
+        }
     }
 
     /// Queries the live state (`NotFound`, `Online`, `Restoring`, `Standby`) of `database_name`.
@@ -561,36 +592,40 @@ impl MsSqlClient {
             db = database_name,
             "Running live DBCC CHECKDB WITH DATA_PURITY"
         );
-        let results = tokio::time::timeout(self.backup_timeout, async {
+        let results = match tokio::time::timeout(self.backup_timeout, async {
             self.inner.simple_query(&sql).await?.into_results().await
         })
         .await
-        .map_err(|_| MsSqlError::Timeout {
-            operation: format!("DBCC CHECKDB({database_name})"),
-            timeout_secs,
-        })??;
+        {
+            Ok(inner_res) => inner_res?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: format!("DBCC CHECKDB({database_name})"),
+                    timeout_secs,
+                });
+            }
+        };
 
         let mut issues = Vec::new();
         for set in results {
             for row in set {
-                let error = row.try_get::<i32, _>("Error").ok().flatten().unwrap_or(0);
-                let level = row.try_get::<i32, _>("Level").ok().flatten().unwrap_or(0);
-                let state = row.try_get::<i32, _>("State").ok().flatten().unwrap_or(0);
+                // SQL Server returns `Level`/`State` as `tinyint`/`smallint`/`int` depending on version;
+                // decode all integer widths fail-closed so corruption rows can never coerce to 0 (#122).
+                let error = extract_sql_int(&row, "Error", database_name)?;
+                let level = extract_sql_int(&row, "Level", database_name)?;
+                let state = extract_sql_int(&row, "State", database_name)?;
                 let message = row
-                    .try_get::<&str, _>("MessageText")
-                    .ok()
-                    .flatten()
+                    .try_get::<&str, _>("MessageText")?
                     .unwrap_or("")
                     .trim()
                     .to_string();
                 let repair_level = row
-                    .try_get::<&str, _>("RepairLevel")
-                    .ok()
-                    .flatten()
+                    .try_get::<&str, _>("RepairLevel")?
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                if error != 0 || level >= 11 || !message.is_empty() {
+                if error != 0 || level >= 11 || repair_level.is_some() || !message.is_empty() {
                     issues.push(CheckDbIssue {
                         error,
                         level,
@@ -625,7 +660,7 @@ impl MsSqlClient {
         &mut self,
         file_path: &str,
     ) -> Result<BackupHeaderInfo, MsSqlError> {
-        let offset_mins = self.server_utc_offset_minutes().await.unwrap_or(0);
+        let offset_mins = self.server_utc_offset_minutes().await?;
         self.read_backup_header_with_offset(file_path, offset_mins)
             .await
     }
@@ -746,7 +781,7 @@ impl MsSqlClient {
         let slice_secs = self.backup_timeout.as_secs();
         for slice_dt in &slices {
             let naive_param = slice_dt.naive_utc();
-            tokio::time::timeout(self.backup_timeout, async {
+            let slice_res = tokio::time::timeout(self.backup_timeout, async {
                 self.inner
                     .query(
                         "EXEC msdb.dbo.sp_delete_backuphistory @oldest_date = @P1;",
@@ -756,11 +791,18 @@ impl MsSqlClient {
                     .into_results()
                     .await
             })
-            .await
-            .map_err(|_| MsSqlError::Timeout {
-                operation: "cleanup_msdb_history_weekly.sp_delete_backuphistory".to_string(),
-                timeout_secs: slice_secs,
-            })??;
+            .await;
+            match slice_res {
+                Ok(inner_res) => inner_res?,
+                Err(_) => {
+                    self.cancel_timed_out_query().await;
+                    return Err(MsSqlError::Timeout {
+                        operation: "cleanup_msdb_history_weekly.sp_delete_backuphistory"
+                            .to_string(),
+                        timeout_secs: slice_secs,
+                    });
+                }
+            };
         }
         Ok(slices.len())
     }
@@ -833,6 +875,18 @@ fn parse_header_row(
         file_path,
     )?;
 
+    let has_backup_checksums = if let Ok(Some(b)) = row.try_get::<bool, _>("HasBackupChecksums") {
+        Some(b)
+    } else if let Ok(Some(v)) = row.try_get::<u8, _>("HasBackupChecksums") {
+        Some(v != 0)
+    } else if let Ok(Some(v)) = row.try_get::<i16, _>("HasBackupChecksums") {
+        Some(v != 0)
+    } else if let Ok(Some(v)) = row.try_get::<i32, _>("HasBackupChecksums") {
+        Some(v != 0)
+    } else {
+        None
+    };
+
     Ok(BackupHeaderInfo {
         file_path: file_path.to_string(),
         database_name,
@@ -850,7 +904,28 @@ fn parse_header_row(
         backup_finish_utc,
         server_utc_offset_minutes: Some(server_utc_offset_minutes),
         logical_files: Vec::new(),
+        has_backup_checksums,
     })
+}
+
+/// Fail-closed integer decoder supporting SQL Server `int`, `smallint`, `tinyint`, and `bigint`
+/// columns (`DBCC CHECKDB WITH TABLERESULTS` uses `int`/`smallint`/`tinyint` across versions, #122).
+fn extract_sql_int(row: &Row, col: &str, context: &str) -> Result<i32, MsSqlError> {
+    if let Ok(opt) = row.try_get::<i32, _>(col) {
+        return Ok(opt.unwrap_or(0));
+    }
+    if let Ok(opt) = row.try_get::<i16, _>(col) {
+        return Ok(opt.map(i32::from).unwrap_or(0));
+    }
+    if let Ok(opt) = row.try_get::<u8, _>(col) {
+        return Ok(opt.map(i32::from).unwrap_or(0));
+    }
+    if let Ok(opt) = row.try_get::<i64, _>(col) {
+        return Ok(opt.and_then(|v| i32::try_from(v).ok()).unwrap_or(i32::MAX));
+    }
+    Err(MsSqlError::MissingBackupHeader(format!(
+        "{context}: failed to decode integer column '{col}' from DBCC CHECKDB output"
+    )))
 }
 
 fn extract_lsn(row: &Row, col: &str, file_path: &str) -> Result<u128, MsSqlError> {
