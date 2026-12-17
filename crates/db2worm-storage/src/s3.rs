@@ -217,8 +217,96 @@ impl StorageBackend for S3ObjectLockBackend {
         Ok(())
     }
 
-    async fn list_dir(&self, _rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
-        Ok(Vec::new())
+    async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+        let base = self.object_key(rel_dir)?;
+        let prefix = if base.is_empty() {
+            String::new()
+        } else {
+            format!("{base}/")
+        };
+        let path = format!("/{}", self.config.bucket);
+        let empty_hash = sha256_hex(b"");
+
+        let mut all_entries = Vec::new();
+        let mut continuation: Option<String> = None;
+
+        for _ in 0..1_000 {
+            let mut params: Vec<(&str, &str)> = Vec::with_capacity(4);
+            if let Some(ref tok) = continuation {
+                params.push(("continuation-token", tok.as_str()));
+            }
+            params.push(("delimiter", "/"));
+            params.push(("list-type", "2"));
+            if !prefix.is_empty() {
+                params.push(("prefix", prefix.as_str()));
+            }
+            params.sort_by(|a, b| a.0.cmp(b.0));
+
+            let canonical_query = params
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        rfc3986_percent_encode(k),
+                        rfc3986_percent_encode(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+
+            let headers = build_sigv4_headers(
+                "GET",
+                &path,
+                &canonical_query,
+                &self.host_header,
+                &self.config.region,
+                &self.config.access_key_id,
+                self.config.secret_access_key.expose(),
+                &empty_hash,
+                &[],
+                Utc::now(),
+            )?;
+
+            let url = format!(
+                "{}{}?{}",
+                self.config.endpoint.trim_end_matches('/'),
+                path,
+                canonical_query
+            );
+            let resp = self
+                .http
+                .get(&url)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| StorageError::Smb(format!("S3 ListObjectsV2 failed: {e}")))?;
+
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            if !resp.status().is_success() {
+                return Err(StorageError::Smb(format!(
+                    "S3 ListObjectsV2 returned HTTP {}",
+                    resp.status()
+                )));
+            }
+
+            let xml = resp
+                .text()
+                .await
+                .map_err(|e| StorageError::Smb(format!("S3 list body read failed: {e}")))?;
+            let page = parse_list_objects_v2_xml(&xml, &prefix);
+            all_entries.extend(page.entries);
+
+            match page.next_continuation_token {
+                Some(next) if !next.is_empty() => continuation = Some(next),
+                _ => break,
+            }
+        }
+
+        all_entries.sort_by(|a, b| a.name.cmp(&b.name));
+        all_entries.dedup_by(|a, b| a.name == b.name && a.is_dir == b.is_dir);
+        Ok(all_entries)
     }
 
     async fn write_file_from_local(
@@ -299,6 +387,12 @@ impl StorageBackend for S3ObjectLockBackend {
             .map_err(|e| StorageError::Smb(format!("S3 HEAD failed: {e}")))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(StorageError::Smb(format!(
+                "S3 HEAD returned HTTP {}",
+                resp.status()
+            )));
         }
         let size = resp
             .headers()
@@ -464,4 +558,117 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, StorageError> {
         .map_err(|e| StorageError::Smb(format!("HMAC error: {e}")))?;
     mac.update(msg);
     Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// Parsed page from an S3 `ListObjectsV2` XML response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListObjectsPage {
+    pub entries: Vec<RemoteEntry>,
+    pub next_continuation_token: Option<String>,
+}
+
+/// RFC 3986 percent-encoding required by AWS Signature Version 4 canonical query strings.
+#[must_use]
+pub fn rfc3986_percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Parses an S3 `ListObjectsV2` XML response into direct child directories (`<CommonPrefixes>`)
+/// and files (`<Contents>`), stripping `expected_prefix`.
+#[must_use]
+pub fn parse_list_objects_v2_xml(xml: &str, expected_prefix: &str) -> ListObjectsPage {
+    let mut entries = Vec::new();
+
+    for block in extract_xml_blocks(xml, "CommonPrefixes") {
+        if let Some(raw_prefix) = extract_xml_tag(block, "Prefix") {
+            let unescaped = xml_unescape(raw_prefix);
+            let rel = unescaped
+                .strip_prefix(expected_prefix)
+                .unwrap_or(&unescaped)
+                .trim_end_matches('/');
+            if !rel.is_empty() && !rel.contains('/') {
+                entries.push(RemoteEntry {
+                    name: rel.to_string(),
+                    is_dir: true,
+                    size_bytes: 0,
+                });
+            }
+        }
+    }
+
+    for block in extract_xml_blocks(xml, "Contents") {
+        if let Some(raw_key) = extract_xml_tag(block, "Key") {
+            let unescaped = xml_unescape(raw_key);
+            let rel = unescaped
+                .strip_prefix(expected_prefix)
+                .unwrap_or(&unescaped);
+            if rel.is_empty() || rel.ends_with('/') || rel.contains('/') {
+                continue;
+            }
+            let size_bytes = extract_xml_tag(block, "Size")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            entries.push(RemoteEntry {
+                name: rel.to_string(),
+                is_dir: false,
+                size_bytes,
+            });
+        }
+    }
+
+    let is_truncated =
+        extract_xml_tag(xml, "IsTruncated").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let next_continuation_token = if is_truncated {
+        extract_xml_tag(xml, "NextContinuationToken")
+            .map(xml_unescape)
+            .filter(|t| !t.is_empty())
+    } else {
+        None
+    };
+
+    ListObjectsPage {
+        entries,
+        next_continuation_token,
+    }
+}
+
+fn extract_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut blocks = Vec::new();
+    let mut cursor = xml;
+    while let Some(start) = cursor.find(&open) {
+        let after_open = &cursor[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        blocks.push(&after_open[..end]);
+        cursor = &after_open[end + close.len()..];
+    }
+    blocks
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(&rest[..end])
+}
+
+fn xml_unescape(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
 }

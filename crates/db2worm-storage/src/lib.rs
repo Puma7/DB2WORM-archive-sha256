@@ -15,8 +15,9 @@ pub use protocol::{
     upload_backup_atomic,
 };
 pub use s3::{
-    ObjectLockStatus, S3Config, S3ObjectLockBackend, S3ObjectLockMode, build_sigv4_headers,
-    extract_host_from_endpoint, sha256_hex,
+    ListObjectsPage, ObjectLockStatus, S3Config, S3ObjectLockBackend, S3ObjectLockMode,
+    build_sigv4_headers, extract_host_from_endpoint, parse_list_objects_v2_xml,
+    rfc3986_percent_encode, sha256_hex,
 };
 pub use smb3::{Smb3Config, Smb3StorageBackend};
 
@@ -506,5 +507,266 @@ mod tests {
         assert!(auth.contains("x-amz-object-lock-mode"));
         assert!(auth.contains("Signature="));
         assert_eq!(S3ObjectLockMode::Governance.as_header_value(), "GOVERNANCE");
+
+        // RFC 3986 percent encoding & S3 ListObjectsV2 XML parsing
+        assert_eq!(
+            rfc3986_percent_encode("DB2WORM/eazy business/FULL/"),
+            "DB2WORM%2Feazy%20business%2FFULL%2F"
+        );
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok/2&amp;next</NextContinuationToken>
+  <CommonPrefixes><Prefix>DB2WORM/eazybusiness/</Prefix></CommonPrefixes>
+  <CommonPrefixes><Prefix>DB2WORM/nested/deep/</Prefix></CommonPrefixes>
+  <Contents><Key>DB2WORM/probe.txt</Key><Size>42</Size></Contents>
+  <Contents><Key>DB2WORM/eazybusiness/FULL/a.7z</Key><Size>999</Size></Contents>
+  <Contents><Key>DB2WORM/</Key><Size>0</Size></Contents>
+</ListBucketResult>"#;
+        let page = parse_list_objects_v2_xml(xml, "DB2WORM/");
+        assert_eq!(page.next_continuation_token.as_deref(), Some("tok/2&next"));
+        assert_eq!(page.entries.len(), 2);
+        assert!(page.entries[0].is_dir && page.entries[0].name == "eazybusiness");
+        assert!(
+            !page.entries[1].is_dir
+                && page.entries[1].name == "probe.txt"
+                && page.entries[1].size_bytes == 42
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_object_lock_backend_roundtrips_atomic_upload_listing_and_worm_head_against_mock_server()
+     {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct MockS3Object {
+            data: Vec<u8>,
+            lock_mode: Option<String>,
+            retain_until: Option<String>,
+        }
+
+        #[derive(Default)]
+        struct MockS3State {
+            objects: BTreeMap<String, MockS3Object>,
+        }
+
+        let state = Arc::new(Mutex::new(MockS3State::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_state = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&srv_state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("/");
+                    let mut content_len = 0usize;
+                    let mut lock_mode: Option<String> = None;
+                    let mut retain_until: Option<String> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vv = v.trim().to_string();
+                            if kl == "content-length" {
+                                content_len = vv.parse().unwrap_or(0);
+                            } else if kl == "x-amz-object-lock-mode" {
+                                lock_mode = Some(vv);
+                            } else if kl == "x-amz-object-lock-retain-until-date" {
+                                retain_until = Some(vv);
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_len].to_vec();
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let key = path.trim_start_matches("/test-bucket/").to_string();
+
+                    let resp: Vec<u8> = match method {
+                        "PUT" => {
+                            let mut guard = st.lock().unwrap();
+                            guard.objects.insert(
+                                key,
+                                MockS3Object {
+                                    data: body,
+                                    lock_mode,
+                                    retain_until,
+                                },
+                            );
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_vec()
+                        }
+                        "HEAD" => {
+                            let guard = st.lock().unwrap();
+                            if let Some(obj) = guard.objects.get(&key) {
+                                let mut extra = String::new();
+                                if let Some(m) = &obj.lock_mode {
+                                    extra.push_str(&format!("x-amz-object-lock-mode: {m}\r\n"));
+                                }
+                                if let Some(u) = &obj.retain_until {
+                                    extra.push_str(&format!(
+                                        "x-amz-object-lock-retain-until-date: {u}\r\n"
+                                    ));
+                                }
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                                    obj.data.len()
+                                )
+                                .into_bytes()
+                            } else {
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_vec()
+                            }
+                        }
+                        "GET" if path == "/test-bucket" => {
+                            let prefix = query
+                                .split('&')
+                                .find_map(|p| p.strip_prefix("prefix="))
+                                .unwrap_or("")
+                                .replace("%2F", "/");
+                            let guard = st.lock().unwrap();
+                            let mut dirs = BTreeSet::new();
+                            let mut files = Vec::new();
+                            for (k, obj) in &guard.objects {
+                                if let Some(rest) = k.strip_prefix(&prefix) {
+                                    if let Some((dir, _)) = rest.split_once('/') {
+                                        dirs.insert(format!("{prefix}{dir}/"));
+                                    } else if !rest.is_empty() {
+                                        files.push((k.clone(), obj.data.len()));
+                                    }
+                                }
+                            }
+                            let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                            for d in dirs {
+                                xml.push_str(&format!("<CommonPrefixes><Prefix>{d}</Prefix></CommonPrefixes>"));
+                            }
+                            for (k, len) in files {
+                                xml.push_str(&format!("<Contents><Key>{k}</Key><Size>{len}</Size></Contents>"));
+                            }
+                            xml.push_str("</ListBucketResult>");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                                xml.len()
+                            )
+                            .into_bytes()
+                        }
+                        "GET" => {
+                            let guard = st.lock().unwrap();
+                            if let Some(obj) = guard.objects.get(&key) {
+                                let mut out = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    obj.data.len()
+                                )
+                                .into_bytes();
+                                out.extend_from_slice(&obj.data);
+                                out
+                            } else {
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_vec()
+                            }
+                        }
+                        "DELETE" => {
+                            let mut guard = st.lock().unwrap();
+                            if guard
+                                .objects
+                                .get(&key)
+                                .is_some_and(|o| o.lock_mode.is_some())
+                            {
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_vec()
+                            } else {
+                                guard.objects.remove(&key);
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_vec()
+                            }
+                        }
+                        _ => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec(),
+                    };
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+
+        let staging = tempdir().unwrap();
+        let archive = staging.path().join("s3_test.7z");
+        std::fs::write(&archive, b"encrypted-s3-object-lock-payload").unwrap();
+        let manifest = sample_manifest(&archive, "eazybusiness_FULL_s3.7z");
+
+        let backend = S3ObjectLockBackend::new(S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "eu-central-1".to_string(),
+            bucket: "test-bucket".to_string(),
+            prefix: "backups".to_string(),
+            access_key_id: "AKIATEST".to_string(),
+            secret_access_key: db2worm_core::SecretString::new("super-secret".to_string()),
+            object_lock_mode: Some(S3ObjectLockMode::Compliance),
+            retention_days: 30,
+        })
+        .unwrap();
+
+        let outcome = upload_backup_atomic(&backend, "DB2WORM", &archive, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(outcome.stuck_part_files, 0);
+
+        // HEAD Object Lock verification MUST confirm WormProtectionLevel::Verified!
+        let lock_status = backend
+            .verify_object_lock(&outcome.archive_rel_path)
+            .await
+            .unwrap();
+        assert_eq!(lock_status.mode, Some(S3ObjectLockMode::Compliance));
+        assert_eq!(lock_status.level, WormProtectionLevel::Verified);
+
+        // DELETE on Compliance-locked object MUST return StorageError::AccessDenied!
+        assert!(matches!(
+            backend.delete_file(&outcome.archive_rel_path).await,
+            Err(StorageError::AccessDenied { .. })
+        ));
+
+        // ListObjectsV2 + zero-SQLite manifest reconstruction MUST find DB directory & manifest!
+        let dbs = backend.list_dir("DB2WORM").await.unwrap();
+        assert_eq!(dbs.len(), 1);
+        assert!(dbs[0].is_dir && dbs[0].name == "eazybusiness");
+
+        let rebuilt = reconstruct_manifests_in_dir(&backend, "DB2WORM/eazybusiness/FULL")
+            .await
+            .unwrap();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0], manifest);
+
+        server.abort();
     }
 }
