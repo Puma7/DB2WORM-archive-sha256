@@ -747,6 +747,8 @@ pub async fn execute_scheduled_action_with_job_options(
         }
     }
 
+    let _ = backend.close().await;
+
     finalize_with_notify_opts(
         cfg,
         op_id,

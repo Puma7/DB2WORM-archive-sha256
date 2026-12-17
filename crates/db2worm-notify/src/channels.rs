@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use db2worm_core::{OperationId, SecretString};
@@ -194,18 +195,26 @@ async fn validate_resolved_notification_target(
     Ok(())
 }
 
+fn shared_http_client() -> Result<&'static reqwest::Client, NotifyError> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(existing) = CLIENT.get() {
+        return Ok(existing);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 pub struct Notifier {
     config: NotifyConfig,
-    http: reqwest::Client,
 }
 
 impl Notifier {
     pub fn new(config: NotifyConfig) -> Result<Self, NotifyError> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self { config, http })
+        // Lazily reuse a single process-wide reqwest::Client only when HTTP webhooks/DMS are called (#105).
+        Ok(Self { config })
     }
 
     #[must_use]
@@ -242,7 +251,14 @@ impl Notifier {
                 "body": msg.body,
                 "operation_id": msg.operation_id.to_string(),
             });
-            match self.http.post(url).json(&payload).send().await {
+            let http = match shared_http_client() {
+                Ok(c) => c,
+                Err(err) => {
+                    report.errors.push(err);
+                    continue;
+                }
+            };
+            match http.post(url).json(&payload).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     report.delivered_count += 1;
                     info!(operation_id = %msg.operation_id, host = %safe_host, "Webhook alert delivered");
@@ -287,8 +303,8 @@ impl Notifier {
         let safe_host = redact_url_for_log(raw_url);
         let url = validate_notification_url(raw_url, self.config.allow_insecure_local_urls)?;
         validate_resolved_notification_target(&url, self.config.allow_insecure_local_urls).await?;
-        let resp = self
-            .http
+        let http = shared_http_client()?;
+        let resp = http
             .get(url)
             .send()
             .await

@@ -1,22 +1,26 @@
 pub mod chain;
+#[cfg(feature = "client")]
 pub mod client;
 pub mod config;
 pub mod error;
 pub mod maintenance;
+pub mod sql;
 
 pub use chain::{
     BackupHeaderInfo, BestReachablePlan, RestorePlan, resolve_best_reachable_chain,
     resolve_restore_chain,
 };
-pub use client::{
-    DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions, MsSqlClient, SqlCompressionArg,
-    SqlServiceInfo, build_sql_like_prefix_pattern, decode_backup_type_code,
-    naive_server_local_to_utc, quote_ident, quote_literal,
-};
+#[cfg(feature = "client")]
+pub use client::MsSqlClient;
 pub use config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 pub use error::MsSqlError;
 pub use maintenance::{
     MSDB_SLICE_DAYS, MsSqlReadinessIssue, evaluate_database_readiness, plan_msdb_weekly_slices,
+};
+pub use sql::{
+    DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions, SqlCompressionArg, SqlServiceInfo,
+    build_sql_like_prefix_pattern, decode_backup_type_code, naive_server_local_to_utc, quote_ident,
+    quote_literal,
 };
 
 #[cfg(test)]
@@ -106,6 +110,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "client")]
     #[tokio::test]
     async fn silent_tcp_listener_times_out_instead_of_hanging_scheduler() {
         // Regression test for #60: unresponsive SQL Server TCP peer MUST time out cleanly!

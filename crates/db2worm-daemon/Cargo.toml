@@ -22,7 +22,7 @@ clap.workspace = true
 db2worm-archiver.workspace = true
 db2worm-catalog.workspace = true
 db2worm-core.workspace = true
-db2worm-db-mssql.workspace = true
+db2worm-db-mssql = { workspace = true, features = ["client"] }
 db2worm-db-postgres.workspace = true
 db2worm-notify.workspace = true
 db2worm-restore.workspace = true

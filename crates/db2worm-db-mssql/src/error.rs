@@ -37,6 +37,7 @@ pub enum MsSqlError {
         timeout_secs: u64,
     },
 
+    #[cfg(feature = "client")]
     #[error("SQL Server TDS driver error: {0}")]
     Tiberius(#[from] tiberius::error::Error),
 

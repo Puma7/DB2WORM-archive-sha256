@@ -4,11 +4,14 @@ pub mod retention;
 pub mod store;
 
 pub use error::CatalogError;
-pub use forecast::{FORECAST_WINDOW_DAYS, StorageForecast, compute_storage_forecast};
+pub use forecast::{
+    FORECAST_WINDOW_DAYS, StorageForecast, compute_storage_forecast,
+    compute_storage_forecast_from_samples,
+};
 pub use retention::{DEFAULT_FRESH_FULL_MAX_HOURS, RetentionPlan, RetentionPolicy, plan_retention};
 pub use store::{
     CatalogBackupRow, CatalogStore, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED,
-    LIFECYCLE_PENDING_DELETE, RestoreTestRecord,
+    LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES, RestoreTestRecord,
 };
 
 #[cfg(test)]
@@ -776,7 +779,7 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
 
         let imported = store
             .reconstruct_from_storage("synology-1", &backend, "DB2WORM")
@@ -945,7 +948,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 2);
+                    assert_eq!(store.schema_version().unwrap(), 3);
                 }));
             }
             for h in handles {
@@ -1044,6 +1047,40 @@ mod tests {
                 .iter()
                 .any(|s| s.source_id.as_deref() == Some("mssql:srv-b:1433:-:eazybusiness"))
         );
+
+        // Lightweight SQL forecast samples, single-transaction batch insert & pruning (#104)
+        let samples = store
+            .list_forecast_samples_since((now - Duration::days(FORECAST_WINDOW_DAYS)).timestamp())
+            .unwrap();
+        assert_eq!(samples.len(), 42);
+        let f_sql = compute_storage_forecast_from_samples(&samples, 15 * GIB, 100 * GIB, 35, now);
+        assert!(f_sql.avg_daily_bytes > 0);
+        assert_eq!(f_sql.usage_percent, 15);
+
+        // Batch insert empty & non-empty + pruning old audit/deleted rows
+        assert_eq!(store.record_backups_batch(&[]).unwrap(), 0);
+        let old_m = mk_manifest_at(
+            "legacy_db",
+            BackupKind::Full,
+            now - Duration::days(120),
+            2 * GIB,
+            false,
+        );
+        assert_eq!(
+            store
+                .record_backups_batch(&[("nas", "DB2WORM/legacy/FULL/old.7z", &old_m)])
+                .unwrap(),
+            1
+        );
+        store
+            .mark_backup_lifecycle(old_m.backup_id, "nas", LIFECYCLE_DELETED)
+            .unwrap();
+        let mut old_ev = AuditEvent::success(OperationId::new(), "old.action", "stale");
+        old_ev.timestamp_utc = now - Duration::days(120);
+        store.record_audit_event(&old_ev).unwrap();
+        let (pruned_audit, pruned_deleted) = store.prune_old_records(90, 90, now).unwrap();
+        assert_eq!(pruned_audit, 1);
+        assert_eq!(pruned_deleted, 1);
     }
 
     trait TempHelper {

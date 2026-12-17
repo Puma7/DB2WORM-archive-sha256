@@ -24,11 +24,28 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="/usr/local/bin"
 ETC_DIR="/etc/db2worm"
+CONFIG_PATH="${ETC_DIR}/db2worm.toml"
 DATA_DIR="/var/lib/db2worm"
+BIND_ADDR="127.0.0.1:8742"
 UNIT_PATH="/etc/systemd/system/db2worm.service"
 DROPIN_DIR="/etc/systemd/system/db2worm.service.d"
 SERVICE_USER="db2worm"
 SERVICE_GROUP="db2worm"
+
+# Respect existing bind_addr & data_dir from /etc/db2worm/db2worm.toml on upgrades (#100)
+if [[ -f "${CONFIG_PATH}" ]]; then
+  CFG_DATA_DIR="$(sed -nE 's/^[[:space:]]*data_dir[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${CONFIG_PATH}" | head -n 1 || true)"
+  if [[ -n "${CFG_DATA_DIR}" && "${CFG_DATA_DIR}" == /* ]]; then
+    DATA_DIR="${CFG_DATA_DIR}"
+  fi
+  CFG_BIND_ADDR="$(sed -nE 's/^[[:space:]]*bind_addr[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${CONFIG_PATH}" | head -n 1 || true)"
+  if [[ -n "${CFG_BIND_ADDR}" ]]; then
+    BIND_ADDR="${CFG_BIND_ADDR}"
+  fi
+fi
+HEALTH_ADDR="${BIND_ADDR/#0.0.0.0:/127.0.0.1:}"
+HEALTH_ADDR="${HEALTH_ADDR/#\[::\]:/127.0.0.1:}"
+HEALTH_URL="http://${HEALTH_ADDR}/health"
 
 # 1. Ensure dedicated unprivileged service account exists (#23)
 if ! getent group "${SERVICE_GROUP}" >/dev/null 2>&1; then
@@ -49,7 +66,7 @@ if systemctl is-active --quiet db2worm.service 2>/dev/null; then
   if command -v curl >/dev/null 2>&1; then
     WAITED=0
     while true; do
-      HEALTH_JSON="$(curl -fsS --max-time 3 http://127.0.0.1:8742/health 2>/dev/null || true)"
+      HEALTH_JSON="$(curl -fsS --max-time 3 "${HEALTH_URL}" 2>/dev/null || true)"
       if [[ -z "${HEALTH_JSON}" ]] || [[ "${HEALTH_JSON}" == *'"running_jobs":0'* ]]; then
         break
       fi
@@ -122,22 +139,32 @@ else
   systemctl start db2worm.service
 fi
 
-# 6. Verify running version matches installed binary (#75)
+# 6. Verify service is active and running version matches installed binary (#75, #100)
+if ! systemctl is-active --quiet db2worm.service; then
+  echo "ERROR: db2worm.service failed to enter active state after start/restart!" >&2
+  journalctl -u db2worm.service -n 20 --no-pager >&2 || true
+  exit 1
+fi
 INSTALLED_VER="$("${BIN_DIR}/db2wormd" --version | awk '{print $2}')"
 if command -v curl >/dev/null 2>&1; then
   LIVE_HEALTH=""
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    LIVE_HEALTH="$(curl -fsS --max-time 2 http://127.0.0.1:8742/health 2>/dev/null || true)"
+    LIVE_HEALTH="$(curl -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null || true)"
     if [[ -n "${LIVE_HEALTH}" ]]; then
       break
     fi
     sleep 1
   done
-  if [[ -n "${LIVE_HEALTH}" && "${LIVE_HEALTH}" != *"\"version\":\"${INSTALLED_VER}\""* ]]; then
+  if [[ -z "${LIVE_HEALTH}" ]]; then
+    echo "ERROR: db2worm.service is active but ${HEALTH_URL} did not respond within 10s!" >&2
+    journalctl -u db2worm.service -n 20 --no-pager >&2 || true
+    exit 1
+  fi
+  if [[ "${LIVE_HEALTH}" != *"\"version\":\"${INSTALLED_VER}\""* ]]; then
     echo "ERROR: Version mismatch after upgrade! Installed=${INSTALLED_VER}, live /health=${LIVE_HEALTH}" >&2
     exit 1
   fi
 fi
 
 echo "DB2WORM ${INSTALLED_VER} installed and running. Put local unit overrides in ${DROPIN_DIR}/override.conf."
-echo "Open http://127.0.0.1:8742 (or check: systemctl status db2worm)"
+echo "Open http://${HEALTH_ADDR} (or check: systemctl status db2worm)"

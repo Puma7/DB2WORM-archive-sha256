@@ -120,7 +120,7 @@ jobs:
 
           # Portable restore prepare -> execute generated restore into fresh DB -> assert row survived!
           ./target/debug/db2worm-restore prepare \
-            --local-path "${WORKDIR}/nas" \
+            --local-dir "${WORKDIR}/nas" \
             --subdir DB2WORM \
             --database db2worm_test \
             --output-dir "${WORKDIR}/restore-out"
@@ -246,20 +246,20 @@ jobs:
           ./target/debug/db2worm-watch \
             --backup-root "${WORKDIR}/nas/DB2WORM" \
             --state-dir "${WORKDIR}/watch-state" \
-            --required-dbs "IntegrationDB:mssql:full,log" \
+            --required-dbs "IntegrationDB:mssql:full+log" \
             --interval-secs 0
 
           # Portable zero-SQLite prepare -> verify 3 native files extracted in isolated step dirs
           ./target/debug/db2worm-restore prepare \
-            --local-path "${WORKDIR}/nas" \
+            --local-dir "${WORKDIR}/nas" \
             --subdir DB2WORM \
             --database IntegrationDB \
             --output-dir "${WORKDIR}/restore-out" \
             --relocate-data-dir /var/opt/mssql/data
 
           # Rewrite host prefix to container mount path and execute real RESTORE + DBCC CHECKDB!
-          sed -i "s|${WORKDIR}/restore-out|/var/opt/mssql/restore|g" "${WORKDIR}/restore-out/restore_IntegrationDB.sql"
-          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -i /var/opt/mssql/restore/restore_IntegrationDB.sql
+          sed -i "s|${WORKDIR}/restore-out|/var/opt/mssql/restore|g" "${WORKDIR}/restore-out/restore.sql"
+          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -i /var/opt/mssql/restore/restore.sql
 
           COUNT="$(docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_RestoreTest.dbo.Items;")"
           test "${COUNT}" = "3"

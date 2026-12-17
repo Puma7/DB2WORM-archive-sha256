@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use db2worm_core::BackupKind;
 use thiserror::Error;
 
-use crate::client::DatabaseInfo;
+use crate::sql::DatabaseInfo;
 
 /// Weekly slice width for `msdb.dbo.sp_delete_backuphistory` to prevent table locks and log bloat.
 pub const MSDB_SLICE_DAYS: i64 = 7;

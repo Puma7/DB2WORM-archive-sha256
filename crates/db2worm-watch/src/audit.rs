@@ -16,6 +16,8 @@ use tracing::{info, warn};
 
 const MAX_SCAN_DEPTH: usize = 16;
 const SKIPPED_NAS_DIRS: &[&str] = &["#snapshot", "@eaDir", "#recycle"];
+/// Maximum `.manifest.json` size (4 MiB) to guard against OOM on corrupt/rogue files (#105).
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum WatchError {
@@ -98,6 +100,8 @@ struct CachedArchiveDigest {
     mtime_ns: u128,
     computed_sha256: String,
     verified_at_epoch: i64,
+    #[serde(default)]
+    is_immutable: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -290,7 +294,7 @@ pub fn run_nas_audit_planned(
             continue;
         }
 
-        if name.ends_with(".7z") {
+        if name.ends_with(".7z") || name.ends_with(".zip") {
             let mod_utc: DateTime<Utc> = meta
                 .modified()
                 .map(DateTime::<Utc>::from)
@@ -310,6 +314,15 @@ pub fn run_nas_audit_planned(
             .to_string_lossy()
             .replace('\\', "/");
         seen_manifest_keys.insert(rel_key.clone());
+
+        if meta.len() > MAX_MANIFEST_BYTES {
+            problems.push(format!(
+                "Manifest '{rel_key}' exceeds {} MiB safety limit ({} B)",
+                MAX_MANIFEST_BYTES / (1024 * 1024),
+                meta.len()
+            ));
+            continue;
+        }
 
         let raw_json = match std::fs::read_to_string(path) {
             Ok(s) => s,
@@ -357,7 +370,26 @@ pub fn run_nas_audit_planned(
         if is_readonly {
             worm_readonly_archives += 1;
         }
-        let is_immutable = detect_linux_immutable_flag(&archive_path);
+        let mtime_ns = arch_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+
+        // Avoid spawning `lsattr` on every manifest when `require_worm_locked` is off or immutability is already cached (#105).
+        let cached_entry = cache.entries.get(&rel_key).filter(|entry| {
+            entry.archive_file_name == manifest.archive_file_name
+                && entry.size_bytes == arch_meta.len()
+                && entry.mtime_ns == mtime_ns
+        });
+        let cached_immutable = cached_entry.is_some_and(|e| e.is_immutable);
+        let is_immutable = if cached_immutable {
+            true
+        } else if cfg.require_worm_locked {
+            detect_linux_immutable_flag(&archive_path)
+        } else {
+            false
+        };
         if is_immutable {
             worm_immutable_archives += 1;
         }
@@ -372,24 +404,17 @@ pub fn run_nas_audit_planned(
             ));
         }
 
-        let mtime_ns = arch_meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-
         // Compare cached computed digest against current manifest expected SHA-256 EVERY run (#18)!
-        let cached_digest = cache.entries.get(&rel_key).and_then(|entry| {
+        let cached_digest = cached_entry.and_then(|entry| {
             let still_fresh =
                 scrub_ttl_secs <= 0 || (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs;
-            (entry.archive_file_name == manifest.archive_file_name
-                && entry.size_bytes == arch_meta.len()
-                && entry.mtime_ns == mtime_ns
-                && still_fresh)
-                .then(|| entry.computed_sha256.clone())
+            still_fresh.then(|| entry.computed_sha256.clone())
         });
 
         let actual_sha = if let Some(sha) = cached_digest {
+            if is_immutable && let Some(entry) = cache.entries.get_mut(&rel_key) {
+                entry.is_immutable = true;
+            }
             sha
         } else {
             match sha256_file(&archive_path) {
@@ -403,6 +428,7 @@ pub fn run_nas_audit_planned(
                             mtime_ns,
                             computed_sha256: sha.clone(),
                             verified_at_epoch: now_epoch,
+                            is_immutable,
                         },
                     );
                     sha

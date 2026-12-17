@@ -16,6 +16,9 @@ use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
 use thiserror::Error;
 use tracing::{info, warn};
 
+/// Maximum allowed `.manifest.json` size (4 MiB) to guard against OOM on corrupt/rogue files (#105).
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum RestoreError {
     #[error(
@@ -143,7 +146,30 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                     continue;
                 }
                 let rel = join_rel(&tier_dir, &file.name);
+                if file.size_bytes > MAX_MANIFEST_BYTES as u64 {
+                    warn!(path = %rel, bytes = file.size_bytes, "Skipping oversized backup manifest during reconstruction (#105)");
+                    diagnostics.push(ManifestDiagnostic {
+                        rel_path: rel,
+                        reason: format!(
+                            "manifest exceeds {} MiB safety limit ({} B)",
+                            MAX_MANIFEST_BYTES / (1024 * 1024),
+                            file.size_bytes
+                        ),
+                    });
+                    continue;
+                }
                 match backend.read_bytes(&rel).await {
+                    Ok(raw) if raw.len() > MAX_MANIFEST_BYTES => {
+                        warn!(path = %rel, bytes = raw.len(), "Skipping oversized backup manifest payload during reconstruction (#105)");
+                        diagnostics.push(ManifestDiagnostic {
+                            rel_path: rel,
+                            reason: format!(
+                                "manifest payload exceeds {} MiB safety limit ({} B)",
+                                MAX_MANIFEST_BYTES / (1024 * 1024),
+                                raw.len()
+                            ),
+                        });
+                    }
                     Ok(raw) => {
                         let text = String::from_utf8_lossy(&raw);
                         match BackupManifest::from_json(&text) {

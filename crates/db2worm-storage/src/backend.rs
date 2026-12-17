@@ -113,6 +113,13 @@ pub trait StorageBackend: Send + Sync {
         false
     }
 
+    /// Returns `true` when the storage server already validated the full SHA-256 digest during upload
+    /// (e.g., S3 `x-amz-checksum-sha256` on PUT / UploadPart), allowing post-upload verification to
+    /// validate `HEAD` size + manifest integrity without re-downloading the entire archive (#105).
+    fn supports_server_side_sha256(&self) -> bool {
+        false
+    }
+
     /// Queries native per-artifact immutability when supported by the backend (e.g. S3 Object Lock
     /// `HEAD` retention check, #29). Returns `Ok(None)` when protection must come from target probes.
     async fn verify_artifact_protection(
@@ -120,5 +127,10 @@ pub trait StorageBackend: Send + Sync {
         _rel_path: &str,
     ) -> Result<Option<db2worm_core::WormProtectionLevel>, StorageError> {
         Ok(None)
+    }
+
+    /// Cleanly releases underlying network sessions (e.g., SMB3 tree disconnect/logoff, #105).
+    async fn close(&self) -> Result<(), StorageError> {
+        Ok(())
     }
 }

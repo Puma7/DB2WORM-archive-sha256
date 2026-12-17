@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn sha256_streaming_empty_valid_and_missing_file() {
-        assert_eq!(HASH_BUFFER_SIZE_BYTES, 4_194_304);
+        assert_eq!(HASH_BUFFER_SIZE_BYTES, 262_144);
         let dir = tempdir().unwrap();
 
         let empty_path = dir.path().join("empty.bin");
@@ -269,7 +269,7 @@ mod tests {
         // Saturation check (no overflow panic)
         assert!(required_staging_bytes(u64::MAX, BackupKind::Full, &cfg) > 0);
 
-        assert_eq!(HASH_BUFFER_SIZE_BYTES, 4_194_304);
+        assert_eq!(HASH_BUFFER_SIZE_BYTES, 262_144);
         let dir = tempdir().unwrap();
         let nested_uncreated = dir.path().join("not-yet-created").join("child");
         let res = check_available_space(&nested_uncreated, 1).unwrap();

@@ -368,7 +368,8 @@ impl SevenZipArchiver {
             vol1.push(".001");
             PathBuf::from(vol1)
         };
-        self.test_archive(&primary_path, valid_password).await?;
+        self.test_archive_verified(&primary_path, valid_password)
+            .await?;
 
         let hash_path = primary_path.clone();
         let (archive_sha256, archive_size_bytes) =
@@ -402,7 +403,15 @@ impl SevenZipArchiver {
     ) -> Result<(), ArchiverError> {
         let valid_password = validate_optional_password(password)?;
         self.verify_binary_async().await?;
+        self.test_archive_verified(archive_path, valid_password)
+            .await
+    }
 
+    async fn test_archive_verified(
+        &self,
+        archive_path: &Path,
+        valid_password: Option<&SecretString>,
+    ) -> Result<(), ArchiverError> {
         let mut cmd = self.build_base_command();
         cmd.arg("t")
             .arg("-bd")
@@ -431,7 +440,11 @@ impl SevenZipArchiver {
         password: Option<&SecretString>,
     ) -> Result<Vec<ArchiveMemberInfo>, ArchiverError> {
         let valid_password = validate_optional_password(password)?;
-        let listing = self.list_archive(archive_path, valid_password).await?;
+        // Hash-verify the 7-Zip binary once per operation instead of re-hashing on list + extract (#105).
+        self.verify_binary_async().await?;
+        let listing = self
+            .list_archive_verified(archive_path, valid_password)
+            .await?;
         let members = parse_slt_members(&listing);
         validate_archive_members(&members, self.config.max_extract_bytes)?;
 
@@ -486,7 +499,15 @@ impl SevenZipArchiver {
     ) -> Result<String, ArchiverError> {
         let valid_password = validate_optional_password(password)?;
         self.verify_binary_async().await?;
+        self.list_archive_verified(archive_path, valid_password)
+            .await
+    }
 
+    async fn list_archive_verified(
+        &self,
+        archive_path: &Path,
+        valid_password: Option<&SecretString>,
+    ) -> Result<String, ArchiverError> {
         let mut cmd = self.build_base_command();
         cmd.arg("l")
             .arg("-slt")

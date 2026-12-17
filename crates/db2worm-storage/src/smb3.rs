@@ -21,8 +21,9 @@ use tracing::debug;
 use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path};
 use crate::error::StorageError;
 
-/// Conservative SMB3 write/read block size (64 KiB fits every negotiated SMB3 max_write_size).
-const SMB_IO_CHUNK_BYTES: usize = 64 * 1024;
+/// SMB3 streaming block size (1 MiB, standard SMB 3.0+ large-MTU chunk for WAN/Tailscale throughput;
+/// `smb` negotiates/slices partial writes cleanly, #105).
+const SMB_IO_CHUNK_BYTES: usize = 1024 * 1024;
 const DEFAULT_SMB_TIMEOUT_SECS: u64 = 30;
 /// MS-ERREF `STATUS_CANNOT_DELETE` (0xC0000121) — frequently returned by WORM / immutable shares.
 const NTSTATUS_CANNOT_DELETE: u32 = 0xC000_0121;
@@ -595,12 +596,16 @@ impl StorageBackend for Smb3StorageBackend {
 
         match resource {
             Resource::File(file) => {
-                let r = file
+                let mark_res = file
                     .mark_for_deletion()
                     .await
                     .map_err(|err| map_smb_error(&win_rel, err));
-                let _ = file.close().await;
-                r
+                let close_res = file
+                    .close()
+                    .await
+                    .map_err(|err| map_smb_error(&win_rel, err));
+                // Propagate close() errors too because WORM enforcement can reject deletion on close (#105).
+                mark_res.and(close_res)
             }
             other => {
                 close_resource(other).await;
@@ -609,6 +614,10 @@ impl StorageBackend for Smb3StorageBackend {
                 )))
             }
         }
+    }
+
+    async fn close(&self) -> Result<(), StorageError> {
+        Smb3StorageBackend::close(self).await
     }
 }
 
