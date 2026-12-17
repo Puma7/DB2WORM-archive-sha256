@@ -31,6 +31,12 @@ pub enum MsSqlError {
     #[error("Backup header could not be read or parsed for '{0}'")]
     MissingBackupHeader(String),
 
+    #[error("SQL Server operation '{operation}' timed out after {timeout_secs}s")]
+    Timeout {
+        operation: String,
+        timeout_secs: u64,
+    },
+
     #[error("SQL Server TDS driver error: {0}")]
     Tiberius(#[from] tiberius::error::Error),
 

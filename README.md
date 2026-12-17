@@ -7,7 +7,7 @@
     <img src="https://github.com/Puma7/DB2WORM/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/license-MIT-10b981.svg" alt="MIT License" />
+    <img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-f59e0b.svg" alt="PolyForm Noncommercial 1.0.0 (Source Available)" />
   </a>
   <img src="https://img.shields.io/badge/rust-100%25%20safe%20(%23!%5Bforbid(unsafe__code)%5D)-ea580c.svg" alt="100% Safe Rust" />
   <img src="https://img.shields.io/badge/coverage-%E2%89%A595%25%20core%20%26%20logic-059669.svg" alt="Coverage >= 95%" />
@@ -30,9 +30,9 @@
 > ### Core Promise
 > **Always know — with automated proof — the exact point in time your databases can actually be restored to, stored immutably on your own hardware without cloud lock-in.**
 
-**DB2WORM** is a lightweight, hardened, open-source backup client written in **100 % safe Rust** for **Microsoft SQL Server** and **PostgreSQL**, designed to archive verified database backups onto **WORM-capable NAS and S3 storage** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi ENAS, TrueNAS, Generic SMB3, or Local/USB) over **Tailscale** or an air-gapped **Offline LAN**.
+**DB2WORM** is a lightweight, hardened, **source-available** backup client written in **100 % safe Rust** for **Microsoft SQL Server** and **PostgreSQL**, designed to archive verified database backups onto **WORM-capable NAS and S3 storage** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi ENAS, TrueNAS, Generic SMB3, or Local/USB) over **Tailscale** or an air-gapped **Offline LAN**.
 
-No SaaS subscription. No exposed OS network drive mounts. No proprietary backup container format. Just a small, fast background service you install once and trust in an emergency.
+No cloud lock-in. No exposed OS network drive mounts. No proprietary backup container format. Just a small, fast background service you install once and trust in an emergency.
 
 ---
 
@@ -252,6 +252,7 @@ All 7 roadmap phases from [docs/MASTERPLAN.md](docs/MASTERPLAN.md) are fully imp
 
 ## License & Contributing
 
-- **License:** [MIT License](LICENSE) (`Copyright (c) 2026 Puma7`).
+- **Source-Available License (Free for Private & Testing):** [PolyForm Noncommercial License 1.0.0](LICENSE) (`Copyright (c) 2026 Puma7`) — free for personal/private use, noncommercial testing, education, research, and qualifying noncommercial organizations.
+- **Commercial License (€5/month per company):** Commercial / business use requires a paid commercial license — see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
 - **Contributing:** External contributions are accepted **exclusively via GitHub Issues** (bug reports, feature requests, and architecture proposals) — see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Security:** Please report vulnerabilities privately via GitHub Security Advisories — see [SECURITY.md](SECURITY.md).

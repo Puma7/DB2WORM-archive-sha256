@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use db2worm_core::{PgGlobalsStatus, SecretString};
 use tokio::process::Command;
@@ -8,6 +9,7 @@ use tracing::{info, warn};
 use crate::error::PgError;
 
 pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
+pub const DEFAULT_PG_COMMAND_TIMEOUT_SECS: u64 = 14_400;
 
 const ALLOWED_SSL_MODES: &[&str] = &[
     "disable",
@@ -27,6 +29,8 @@ pub struct PgConfig {
     /// Defaults to `"require"` (blocks silent TLS downgrade, #48).
     pub ssl_mode: String,
     pub pg_bin_dir: Option<PathBuf>,
+    /// Upper timeout for PostgreSQL CLI commands before killing the child process (#60).
+    pub command_timeout_secs: u64,
 }
 
 impl PgConfig {
@@ -44,7 +48,14 @@ impl PgConfig {
             password,
             ssl_mode: "require".to_string(),
             pg_bin_dir: None,
+            command_timeout_secs: DEFAULT_PG_COMMAND_TIMEOUT_SECS,
         }
+    }
+
+    #[must_use]
+    pub fn with_command_timeout_secs(mut self, secs: u64) -> Self {
+        self.command_timeout_secs = secs.max(1);
+        self
     }
 
     pub fn validate(&self) -> Result<(), PgError> {
@@ -272,6 +283,41 @@ pub async fn run_basebackup_and_verify(cfg: &PgConfig, output_dir: &Path) -> Res
     Ok(())
 }
 
+/// Checks that a PostgreSQL client binary (e.g. `pg_dump`, `pg_restore`) is installed and returns its version line (#64).
+pub async fn check_pg_tool_version(cfg: &PgConfig, tool: &str) -> Result<String, PgError> {
+    let bin = cfg.resolve_tool(tool);
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new(&bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| PgError::Timeout {
+        tool: tool.to_string(),
+        timeout_secs: 10,
+    })?
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PgError::ToolNotFound(bin.display().to_string())
+        } else {
+            PgError::Io(err)
+        }
+    })?;
+    if !output.status.success() {
+        return Err(PgError::CommandFailed {
+            tool: tool.to_string(),
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 async fn run_pg_command(
     cfg: &PgConfig,
     tool: &str,
@@ -295,13 +341,20 @@ async fn run_pg_command(
         cmd.env("PGPASSWORD", secret.expose());
     }
 
-    let output = cmd.output().await.map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            PgError::ToolNotFound(bin.display().to_string())
-        } else {
-            PgError::Io(err)
-        }
-    })?;
+    let timeout_secs = cfg.command_timeout_secs.max(1);
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| PgError::Timeout {
+            tool: tool.to_string(),
+            timeout_secs,
+        })?
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                PgError::ToolNotFound(bin.display().to_string())
+            } else {
+                PgError::Io(err)
+            }
+        })?;
 
     if !output.status.success() {
         return Err(PgError::CommandFailed {

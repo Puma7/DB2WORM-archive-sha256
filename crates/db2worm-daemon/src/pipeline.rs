@@ -28,6 +28,7 @@ use db2worm_storage::{
     extract_host_from_endpoint, upload_backup_atomic,
 };
 use db2worm_tailscale::{PreflightReport, TailscaleConfig, run_preflight};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -357,6 +358,279 @@ pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, P
     Ok(report)
 }
 
+/// Durable journal entry persisted after a native regular `LOG` backup succeeds so an interrupted
+/// compression or upload can be retried before the next `LOG` is taken without losing transactions (#20).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingUploadRecord {
+    pub backup_id: BackupId,
+    pub database_name: String,
+    pub engine: DatabaseEngine,
+    pub backup_kind: BackupKind,
+    pub is_copy_only: bool,
+    pub staging_dir: PathBuf,
+    pub local_native_path: PathBuf,
+    pub original_file_name: String,
+    pub original_size_bytes: u64,
+    #[serde(default)]
+    pub sidecar_files: Vec<PathBuf>,
+    pub mssql_lsn: Option<MsSqlLsnMetadata>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub pg_globals_status: Option<PgGlobalsStatus>,
+    #[serde(default)]
+    pub local_archive_path: Option<PathBuf>,
+    #[serde(default)]
+    pub manifest: Option<BackupManifest>,
+    pub server_free_bytes: u64,
+    pub created_at_utc: chrono::DateTime<Utc>,
+}
+
+fn pending_uploads_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("pending_uploads")
+}
+
+fn pending_record_path(data_dir: &Path, backup_id: BackupId) -> PathBuf {
+    pending_uploads_dir(data_dir).join(format!("{backup_id}.json"))
+}
+
+fn save_pending_record(data_dir: &Path, rec: &PendingUploadRecord) -> Result<(), PipelineError> {
+    let dir = pending_uploads_dir(data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = pending_record_path(data_dir, rec.backup_id);
+    let tmp = dir.join(format!(".{}.tmp", OperationId::new()));
+    let json = serde_json::to_string_pretty(rec)
+        .map_err(|e| PipelineError::Producer(format!("pending journal serialize: {e}")))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(unix)]
+    std::fs::rename(&tmp, &path)?;
+    #[cfg(not(unix))]
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(())
+}
+
+/// Lists all persisted pending uploads (oldest first) for a specific database (or all DBs when `None`, #20).
+pub fn list_pending_uploads(
+    data_dir: &Path,
+    database_name: Option<&str>,
+) -> Vec<PendingUploadRecord> {
+    let dir = pending_uploads_dir(data_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(rec) = serde_json::from_str::<PendingUploadRecord>(&raw)
+            && database_name.is_none_or(|db| rec.database_name.eq_ignore_ascii_case(db))
+        {
+            records.push(rec);
+        }
+    }
+    records.sort_by_key(|r| r.created_at_utc);
+    records
+}
+
+/// Replays any pending regular `LOG` uploads whose compression, upload, or manifest publication was
+/// interrupted previously, ensuring zero LSN gaps before taking the next `LOG` (#20).
+pub async fn replay_pending_uploads(
+    cfg: &DaemonConfig,
+    archiver: &SevenZipArchiver,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: Option<&str>,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+) -> Result<usize, PipelineError> {
+    let pending = list_pending_uploads(&cfg.data_dir, database_name);
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    if cfg.encrypt_archives && archive_password.is_none_or(|p| p.expose().trim().is_empty()) {
+        return Err(PipelineError::MissingArchivePassword);
+    }
+
+    let mut replayed = 0usize;
+    let honest_worm = cfg.storage.vendor_profile.clamp_level(observed_worm_level);
+
+    for mut rec in pending {
+        let op_id = OperationId::new();
+        // 1) Ensure encrypted/compressed archive + manifest exist locally.
+        let (local_archive_path, manifest) = match (
+            rec.local_archive_path.clone(),
+            rec.manifest.clone(),
+        ) {
+            (Some(arch), Some(m)) if arch.is_file() => (arch, m),
+            _ => {
+                if !rec.local_native_path.is_file() {
+                    return Err(PipelineError::Producer(format!(
+                        "Pending {} segment '{}' is missing its native file '{}' on disk — manual investigation required before continuing log chain",
+                        rec.backup_kind.as_str(),
+                        rec.backup_id,
+                        rec.local_native_path.display()
+                    )));
+                }
+                let archive_file_name = format!(
+                    "{}_{}_{}_{}.7z",
+                    sanitize_identifier(&rec.database_name),
+                    rec.backup_kind.as_str(),
+                    rec.created_at_utc.format("%Y%m%dT%H%M%SZ"),
+                    rec.backup_id
+                );
+                let arch_path = rec.staging_dir.join(&archive_file_name);
+                let _ = std::fs::remove_file(&arch_path);
+                let packed = archiver
+                    .compress_files(
+                        &rec.local_native_path,
+                        &rec.sidecar_files,
+                        &arch_path,
+                        archive_password,
+                    )
+                    .await?;
+                if cfg.encrypt_archives && !packed.encrypted {
+                    return Err(PipelineError::UnencryptedArchiveRejected);
+                }
+                let manifest = BackupManifest {
+                    schema_version: MANIFEST_SCHEMA_VERSION,
+                    backup_id: rec.backup_id,
+                    engine: rec.engine,
+                    database_name: rec.database_name.clone(),
+                    backup_kind: rec.backup_kind,
+                    is_copy_only: rec.is_copy_only,
+                    created_at_utc: rec.created_at_utc,
+                    created_at_epoch: rec.created_at_utc.timestamp(),
+                    archive_file_name,
+                    archive_size_bytes: packed.archive_size_bytes,
+                    archive_sha256: packed.archive_sha256,
+                    original_file_name: rec.original_file_name.clone(),
+                    original_size_bytes: rec.original_size_bytes,
+                    encrypted: packed.encrypted,
+                    header_encrypted: packed.header_encrypted,
+                    compression_level: packed.compression_level,
+                    server_free_bytes: rec.server_free_bytes,
+                    worm_level_at_upload: honest_worm,
+                    mssql_lsn: rec.mssql_lsn.clone(),
+                    tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                    source_id: rec.source_id.clone(),
+                    pg_globals_status: rec.pg_globals_status.clone(),
+                };
+                rec.local_archive_path = Some(arch_path.clone());
+                rec.manifest = Some(manifest.clone());
+                save_pending_record(&cfg.data_dir, &rec)?;
+                (arch_path, manifest)
+            }
+        };
+
+        // 2) Publish idempotently: if the final `.7z` already landed before a prior manifest crash (#20),
+        // verify remote SHA-256 and publish only the missing `.manifest.json`; otherwise run atomic upload!
+        let clean_base = db2worm_storage::normalize_rel_path(&cfg.storage.subdir)?;
+        let target_dir = db2worm_storage::join_rel(
+            &db2worm_storage::join_rel(&clean_base, &sanitize_identifier(&manifest.database_name)),
+            manifest.backup_kind.as_str(),
+        );
+        let archive_rel = db2worm_storage::join_rel(&target_dir, &manifest.archive_file_name);
+        let manifest_rel = db2worm_storage::join_rel(&target_dir, &manifest.manifest_file_name());
+
+        if backend.file_size(&archive_rel).await? == Some(manifest.archive_size_bytes) {
+            let (remote_sha, _) = backend.compute_remote_sha256(&archive_rel).await?;
+            if !remote_sha.eq_ignore_ascii_case(&manifest.archive_sha256) {
+                return Err(PipelineError::Storage(
+                    StorageError::RemoteChecksumMismatch {
+                        path: archive_rel,
+                        expected: manifest.archive_sha256,
+                        actual: remote_sha,
+                    },
+                ));
+            }
+            if backend.file_size(&manifest_rel).await?.unwrap_or(0) == 0 {
+                let manifest_json = manifest.to_pretty_json()?;
+                match backend
+                    .write_bytes(&manifest_rel, manifest_json.as_bytes())
+                    .await
+                {
+                    Ok(()) | Err(StorageError::AlreadyExists(_)) => {}
+                    Err(err) => return Err(PipelineError::Storage(err)),
+                }
+            }
+        } else {
+            let _ =
+                upload_backup_atomic(backend, &cfg.storage.subdir, &local_archive_path, &manifest)
+                    .await?;
+        }
+
+        // 3) Dual-check remote presence before deleting staging & pending journal record!
+        if backend.file_size(&archive_rel).await? != Some(manifest.archive_size_bytes)
+            || backend.file_size(&manifest_rel).await?.unwrap_or(0) == 0
+        {
+            return Err(PipelineError::RemoteVerificationFailed(archive_rel));
+        }
+
+        if let Ok(cat) = catalog.lock() {
+            cat.record_backup(&cfg.storage.target_id, &archive_rel, &manifest)?;
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "backup.pending_replayed",
+                format!(
+                    "Replayed interrupted {} segment '{}' ({})",
+                    manifest.backup_kind.as_str(),
+                    manifest.database_name,
+                    manifest.archive_file_name
+                ),
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&rec.staging_dir);
+        let _ = std::fs::remove_file(pending_record_path(&cfg.data_dir, rec.backup_id));
+        info!(
+            operation_id = %op_id,
+            db = %manifest.database_name,
+            backup_id = %manifest.backup_id,
+            "Successfully replayed pending upload segment"
+        );
+        replayed += 1;
+    }
+
+    Ok(replayed)
+}
+
+/// Optional RAII guard that removes a staging directory on error ONLY while armed.
+/// Armed during native backup (cleans failed partial `.bak`/`.trn`) and for re-takeable FULL/DIFF/COPY_ONLY;
+/// disarmed immediately after a regular native `LOG` succeeds so the only copy of those transactions is never deleted (#20).
+struct ConditionalStagingGuard {
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl ConditionalStagingGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConditionalStagingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 /// Runs the complete end-to-end DB2WORM backup pipeline:
 /// Network Gate -> Dynamic DiskGuard -> DB Backup -> Hash-Verified 7-Zip AES-256 (-mhe=on) ->
 /// Atomic WORM Upload -> Dual-Check Staging Cleanup -> SQLite Catalog -> Chain/WORM-Aware Retention.
@@ -385,9 +659,24 @@ pub async fn execute_backup_pipeline(
         return Err(PipelineError::MissingArchivePassword);
     }
 
+    // 1c. Before taking a new regular LOG, replay any previously interrupted LOG segment for this DB (#20)!
+    if backup_kind == BackupKind::Log && !copy_only {
+        replay_pending_uploads(
+            cfg,
+            archiver,
+            backend,
+            catalog,
+            Some(database_name),
+            archive_password,
+            observed_worm_level,
+        )
+        .await?;
+    }
+
     // 2. Dynamic DiskGuard check on local staging directory
     let staging_dir = cfg.data_dir.join("staging").join(op_id.to_string());
     std::fs::create_dir_all(&staging_dir)?;
+    let mut staging_guard = ConditionalStagingGuard::new(staging_dir.clone());
     let required = required_staging_bytes(estimated_db_bytes, backup_kind, disk_guard);
     let disk = match check_available_space(&staging_dir, required) {
         Ok(d) => d,
@@ -396,7 +685,6 @@ pub async fn execute_backup_pipeline(
             available_bytes,
             required_bytes,
         }) => {
-            let _ = std::fs::remove_dir_all(&staging_dir);
             return Err(PipelineError::InsufficientStagingDisk {
                 mount,
                 available: available_bytes,
@@ -404,19 +692,48 @@ pub async fn execute_backup_pipeline(
             });
         }
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&staging_dir);
             return Err(PipelineError::Core(err));
         }
     };
 
-    // 3. Native Database Backup
+    // 3. Native Database Backup (if this fails, `staging_guard` cleans up any partial `.bak`/`.trn`!)
     let produced = producer
         .produce_backup(database_name, backup_kind, copy_only, &staging_dir)
         .await?;
 
-    // 4. Hash-verified 7-Zip AES-256 (-mhe=on) compression & self-test
     let backup_id = BackupId::new();
     let now = Utc::now();
+    let is_irreplaceable_log = produced.backup_kind == BackupKind::Log && !produced.is_copy_only;
+    let mut pending_rec = if is_irreplaceable_log {
+        // CRITICAL (#20): SQL Server has already truncated/marked this LOG range reusable.
+        // Disarm auto-cleanup and journal durably so compression/upload failure NEVER deletes the `.trn`!
+        staging_guard.disarm();
+        let rec = PendingUploadRecord {
+            backup_id,
+            database_name: produced.database_name.clone(),
+            engine: produced.engine,
+            backup_kind: produced.backup_kind,
+            is_copy_only: produced.is_copy_only,
+            staging_dir: staging_dir.clone(),
+            local_native_path: produced.local_file_path.clone(),
+            original_file_name: produced.original_file_name.clone(),
+            original_size_bytes: produced.original_size_bytes,
+            sidecar_files: produced.sidecar_files.clone(),
+            mssql_lsn: produced.mssql_lsn.clone(),
+            source_id: produced.source_id.clone(),
+            pg_globals_status: produced.pg_globals_status.clone(),
+            local_archive_path: None,
+            manifest: None,
+            server_free_bytes: disk.available_bytes,
+            created_at_utc: now,
+        };
+        save_pending_record(&cfg.data_dir, &rec)?;
+        Some(rec)
+    } else {
+        None
+    };
+
+    // 4. Hash-verified 7-Zip AES-256 (-mhe=on) compression & self-test
     let archive_file_name = format!(
         "{}_{}_{}_{}.7z",
         sanitize_identifier(&produced.database_name),
@@ -465,6 +782,12 @@ pub async fn execute_backup_pipeline(
         pg_globals_status: produced.pg_globals_status,
     };
 
+    if let Some(ref mut rec) = pending_rec {
+        rec.local_archive_path = Some(local_archive_path.clone());
+        rec.manifest = Some(manifest.clone());
+        save_pending_record(&cfg.data_dir, rec)?;
+    }
+
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
     let uploaded =
         upload_backup_atomic(backend, &cfg.storage.subdir, &local_archive_path, &manifest).await?;
@@ -479,7 +802,20 @@ pub async fn execute_backup_pipeline(
             uploaded.archive_rel_path,
         ));
     }
+    staging_guard.disarm();
     let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
+    if pending_rec.is_some() {
+        let _ = std::fs::remove_file(pending_record_path(&cfg.data_dir, backup_id));
+    }
+
+    // 6b. Per-artifact immutability verification (e.g., S3 Object Lock HEAD check, #29)
+    let verified_worm = match backend
+        .verify_artifact_protection(&uploaded.archive_rel_path)
+        .await
+    {
+        Ok(Some(level)) => cfg.storage.vendor_profile.clamp_level(level),
+        Ok(None) | Err(_) => honest_worm,
+    };
 
     // 7. Record backup & audit event in reconstructible SQLite catalog (never hold Mutex across `.await`)
     let (existing, all_manifests, pending_rows) = {
@@ -491,6 +827,10 @@ pub async fn execute_backup_pipeline(
             &uploaded.archive_rel_path,
             &manifest,
         )?;
+        if verified_worm != honest_worm {
+            let _ =
+                cat.update_worm_level(manifest.backup_id, &cfg.storage.target_id, verified_worm);
+        }
         cat.record_audit_event(&AuditEvent::success(
             op_id,
             "backup.complete",
@@ -499,7 +839,7 @@ pub async fn execute_backup_pipeline(
                 manifest.database_name,
                 manifest.backup_kind.as_str(),
                 manifest.archive_size_bytes,
-                honest_worm
+                verified_worm
             ),
         ))?;
         // Read ALL active/pending_delete rows for this DB+target without a 10k row cap (#30)!
@@ -1358,6 +1698,18 @@ mod tests {
             enabled: true,
         }];
         let pg_cat = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        // Regression test for #25: Test mode MUST reject manual/scheduled LOG before touching DBs!
+        let test_log_blocked = crate::executor::execute_scheduled_action(
+            &pg_cfg,
+            &pg_cat,
+            crate::scheduler::ScheduledAction::Log,
+        )
+        .await;
+        assert!(!test_log_blocked.failed_dbs.is_empty());
+        assert!(test_log_blocked.failed_dbs[0].1.contains("Test mode"));
+
+        // Switch to Production mode to verify #17: PostgreSQL-only RestoreTest incident is NOT cleared when Log runs!
+        pg_cfg.mode = crate::config::OperatingMode::Production;
         let rt_res = crate::executor::execute_scheduled_action(
             &pg_cfg,
             &pg_cat,

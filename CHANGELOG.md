@@ -5,6 +5,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Licensing
+- Switched DB2WORM to a **Source-Available** dual-licensing model: [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`, free for personal/private use, testing, research, education, and noncommercial organizations) paired with a commercial license draft (**€5/month per company / legal entity**, see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
+
+### Security & Fixes (Block 5 — Daemon, Scheduler, Cutover, Web UI Security, Packaging & Native Integration)
+- **Web UI Security, CSRF, Auth & Atomic Config Writes (`#47`, `#32`, `#33`, `#61`):**
+  - Enforced `Sec-Fetch-Site` / `Origin` checks and per-session `csrf_token` validation on all 8 mutating POST routes, plus constant-time `DB2WORM_ADMIN_TOKEN` bearer/header authentication (mandatory when binding any non-loopback address), and made `DaemonConfig::save` atomic (`temp` + `sync_all` + `rename`).
+  - Preserved multi-webhook configurations on unrelated Web UI saves (multiline `webhook_urls` editor + legacy single-entry index-0 preservation without truncating webhooks 2..N).
+  - Replaced raw CSV formatting with RFC 4180 quoting + spreadsheet formula-injection neutralization (`csv_escape_field`), removed the 10,000-row export cap, and returned HTTP `500` on catalog read errors.
+  - Moved `POST /actions/backup-now` and `/actions/restore-test` onto a daemon-owned `JobCoordinator` (`/jobs/{id}` status API) so closing the browser tab never aborts a running backup or restore test.
+- **Safe Cutover, Test-Mode Invariants & Interrupted LOG Replay (`#7`, `#20`, `#25`, `#29`, `#31`):**
+  - Wired `POST /actions/cutover` to execute real Step 2 (`FullRegular`) and Step 3 (`Log` for MS SQL) backups before activating `Production` mode with automatic rollback to `Test` on failure, and blocked direct `Test -> Production` jumps via `POST /settings/save`.
+  - Enforced `validate_action_for_mode` across `db2wormd run-once`, the background scheduler, and `execute_scheduled_action` so `Test` mode never executes regular `FULL`, `DIFF`, or `LOG` backups.
+  - Added durable `PendingUploadRecord` journaling (`<data_dir>/pending_uploads/`) and idempotent `replay_pending_uploads` with a conditional staging guard that cleans failed native/FULL/DIFF/COPY_ONLY files while NEVER deleting a completed regular `LOG` `.trn` segment on compression/upload failure.
+  - Wired per-artifact immutability verification (`StorageBackend::verify_artifact_protection` -> S3 Object Lock `HEAD`), persisted target WORM probe results (`worm_probe_state.json`, defaulting honestly to `Standard` until observed, with async delayed grace probes), computed weakest WORM level across the active recovery chain in `CatalogStore::database_summaries`, and estimated staging space from catalog history instead of passing `0`.
+- **Scheduler, Timeouts, Fail-Closed Startup, SIGTERM & Live Doctor (`#13`, `#60`, `#62`, `#63`, `#64`, `#68`):**
+  - Switched `LOG` schedule evaluation to minute-of-day arithmetic (fixing 45/90-min intervals), supported overnight `DIFF` windows across midnight, added `due_actions_in_range` coalesced catch-up + `next_due_action_after`, and validated every schedule hour/minute/interval, non-zero quota/retention, and duplicate database names.
+  - Added explicit connect/metadata/backup timeouts (`MsSqlError::Timeout`, `PgError::Timeout` with `kill_on_drop`), exposed `running_jobs` & `last_scheduler_tick_age_secs` on `GET /health`, added Unix `SIGTERM` handling with in-flight job draining + `daemon.stop` audit logging, failed closed on missing config files in `serve`/`run-service`, recovered from poisoned config/catalog mutexes instead of falling back to empty defaults, and routed 0-enabled-DB runs through alerts & a dashboard warning banner.
+  - Upgraded `db2wormd doctor` with live database connectivity/readiness/privilege/tool checks, staging writability checks, non-polluting `_worm_probes` storage write/read-back tests, schedule next-run output, and `Fail` status for missing required secrets.
+- **Linux/Windows Packaging, CLI, Docker, CodeQL & Native CI Gate (`#23`, `#39`, `#46`, `#56`, `#75`):**
+  - Updated `packaging/linux/install.sh` and `render_systemd_unit` with a dedicated `db2worm` user/group, `--data-dir /var/lib/db2worm`, `EnvironmentFile=-/etc/db2worm/db2worm.env`, `TimeoutStopSec=120`, drop-in directory preservation, active-job drain before `systemctl restart`, and post-upgrade `/health` version verification.
+  - Updated `installer/wix/db2worm.wxs` and `release.yml` with `AllowSameVersionUpgrades="yes"`, `Start="install"`, strict `Administrators`+`SYSTEM` ACLs on `C:\ProgramData\DB2WORM`, and a bundled non-overwriting starter `db2worm.toml` anchored to `C:\ProgramData\DB2WORM\data`.
+  - Fixed `db2worm-cli` (`--copy-only` `ArgAction::Set`, `test-smb` under `_worm_probes`, error return instead of `assert_eq!`, canonicalized & cleaned `test-mssql` staging `.bak`, and classified `service_account` output fixing CodeQL `rust/cleartext-logging` alert #4).
+  - Added root `.dockerignore`, pinned container image tags in `docker/docker-compose.test.yml`, fixed `docker/README.md`, and added `.github/workflows/integration.yml` executing native PostgreSQL 17 and MS SQL 2022 (`FULL` + 2x `LOG`) backup-to-restore round-trips.
+
 ### Security & Fixes (Block 4 — Retention, Catalog Lifecycle, Watcher, Notify & Tailscale)
 - **Chain-Preserving Retention & Catalog Lifecycle (`#8`, `#30`, `#67`):**
   - Updated `plan_retention` to protect the entire dependency chain crossing the retention cutoff — including intervening bridge `LOG`s (and quiet-night/overlapping logs), exact `differential_base_guid` matching, same `recovery_fork_id`, and fail-closed deferral when a base `FULL` cannot be established.

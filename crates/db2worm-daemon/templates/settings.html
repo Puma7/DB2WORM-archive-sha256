@@ -9,6 +9,7 @@
 <div class="card">
   <h2>{{ heading_settings }}</h2>
   <form method="post" action="/settings/save">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="grid">
       <div>
         <label>Language<br>
@@ -126,8 +127,8 @@
         </label>
       </div>
       <div>
-        <label>Alert Webhook URL (optional)<br>
-          <input type="text" name="webhook_url" value="{{ cfg_webhook_url }}" placeholder="https://hooks.example.com/...">
+        <label>Alert Webhook URLs (one per line, optional)<br>
+          <textarea name="webhook_urls" rows="2" placeholder="https://hooks.example.com/...">{{ cfg_webhook_urls }}</textarea>
         </label>
       </div>
       <div>
@@ -170,6 +171,7 @@
         <td>{{ db.auth }}</td>
         <td>
           <form method="post" action="/settings/databases/remove" style="margin:0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="name" value="{{ db.name }}">
             <button type="submit">{{ btn_remove }}</button>
           </form>
@@ -181,6 +183,7 @@
   {% endif %}
 
   <form method="post" action="/settings/databases/add" style="margin-top:1rem;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="grid">
       <div>
         <label>Database Name<br><input type="text" name="name" placeholder="eazybusiness" required></label>
@@ -220,15 +223,19 @@
   <h3>{{ heading_actions }}</h3>
   <div style="display:flex; gap:0.75rem; flex-wrap:wrap;">
     <form method="post" action="/actions/backup-now">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit">{{ btn_backup_now }}</button>
     </form>
     <form method="post" action="/actions/restore-test">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit">{{ btn_restore_test }}</button>
     </form>
     <form method="post" action="/actions/reconstruct">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit">{{ btn_reconstruct }}</button>
     </form>
     <form method="post" action="/actions/worm-probe">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button type="submit">{{ btn_worm_probe }}</button>
     </form>
   </div>
@@ -237,6 +244,7 @@
 <div class="card">
   <h3>{{ heading_cutover }}</h3>
   <form method="post" action="/actions/cutover">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <p><label><input type="checkbox" name="nas_restore_verified" value="true"> NAS restore test verified</label></p>
     <p><label><input type="checkbox" name="foreign_tool_disabled" value="true"> Competing backup tool (e.g., SqlBak) disabled</label></p>
     <p><label>Minutes since last foreign backup: <input type="number" name="minutes_since_foreign" min="0" value="15" style="width:6rem;"></label></p>

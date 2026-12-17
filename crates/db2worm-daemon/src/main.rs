@@ -6,7 +6,7 @@ use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, execute_scheduled_action,
     render_systemd_unit, render_windows_service_commands, run_daemon_server, run_doctor,
-    service::start_windows_service,
+    service::start_windows_service, validate_action_for_mode,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -28,6 +28,9 @@ enum Commands {
     InitConfig {
         #[arg(long, default_value = "db2worm.toml")]
         output: PathBuf,
+        /// Optional explicit state/catalog directory (defaults to `<config_dir>/data`, #23, #46).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
     /// Runs the background scheduler + embedded local Web UI (`127.0.0.1:8742`).
     Serve {
@@ -114,17 +117,22 @@ fn main() -> ExitCode {
 
 async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn std::error::Error>> {
     match command {
-        Commands::InitConfig { output } => {
-            let cfg = DaemonConfig::default();
+        Commands::InitConfig { output, data_dir } => {
+            let cfg = DaemonConfig::for_config_path(&output, data_dir);
             cfg.save(&output)?;
-            info!(operation_id = %op_id, path = %output.display(), "Starter db2worm.toml written");
+            info!(
+                operation_id = %op_id,
+                path = %output.display(),
+                data_dir = %cfg.data_dir.display(),
+                "Starter db2worm.toml written"
+            );
             println!("Wrote default configuration to {}", output.display());
             Ok(())
         }
         Commands::Serve { config: cfg_path } => {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                wait_for_shutdown_signal().await;
                 let _ = shutdown_tx.send(true);
             });
             run_daemon_server(cfg_path, op_id, shutdown_rx).await
@@ -150,6 +158,14 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                     .into());
                 }
             };
+            // Enforce OperatingMode invariant before opening catalog or storage (#25).
+            if let Err(reason) = validate_action_for_mode(cfg.mode, sched_action) {
+                return Err(format!(
+                    "Action '{action}' is not permitted in {:?} mode: {reason}",
+                    cfg.mode
+                )
+                .into());
+            }
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
@@ -210,10 +226,33 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
     }
 }
 
+/// Waits for either `SIGINT` (Ctrl-C) or Unix `SIGTERM` (`systemctl stop`, #62).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use chrono::{TimeZone, Utc};
     use db2worm_catalog::CatalogStore;
@@ -224,7 +263,8 @@ mod tests {
     use db2worm_daemon::{
         AppState, ConfigError, CutoverError, CutoverPhase, CutoverPreconditions,
         CutoverStateMachine, DatabaseTargetConfig, ScheduleConfig, Theme, build_router,
-        due_actions_at,
+        csv_escape_field, due_actions_at, due_actions_in_range, is_loopback_bind,
+        next_due_action_after, validate_action_for_mode,
     };
     use tempfile::tempdir;
     use tokio::net::TcpListener;
@@ -403,7 +443,7 @@ mod tests {
         s3_valid.storage.s3_bucket = Some("db2worm-immutable".to_string());
         s3_valid.validate().unwrap();
 
-        // Bare relative filename guard (#57)
+        // Bare relative filename guard (#57) & for_config_path anchoring (#23, #46)
         assert_eq!(
             db2worm_daemon::config::non_empty_parent(std::path::Path::new("db2worm.toml")),
             None
@@ -412,6 +452,161 @@ mod tests {
             db2worm_daemon::config::non_empty_parent(std::path::Path::new("etc/db2worm.toml")),
             Some(std::path::Path::new("etc"))
         );
+        let anchored_explicit = DaemonConfig::for_config_path(
+            std::path::Path::new("/etc/db2worm/db2worm.toml"),
+            Some(std::path::PathBuf::from("/var/lib/db2worm")),
+        );
+        assert_eq!(
+            anchored_explicit.data_dir,
+            std::path::PathBuf::from("/var/lib/db2worm")
+        );
+        let anchored_parent =
+            DaemonConfig::for_config_path(std::path::Path::new("/etc/db2worm/db2worm.toml"), None);
+        assert_eq!(
+            anchored_parent.data_dir,
+            std::path::PathBuf::from("/etc/db2worm/data")
+        );
+        let anchored_bare =
+            DaemonConfig::for_config_path(std::path::Path::new("db2worm.toml"), None);
+        assert_eq!(
+            anchored_bare.data_dir,
+            std::path::PathBuf::from("./db2worm-data")
+        );
+
+        // Full schedule, quota, retention & duplicate DB name boundary validation (#68)
+        let mut b = cfg.clone();
+        b.schedule.diff_start_hour_utc = 23;
+        b.schedule.diff_end_hour_utc = 23;
+        b.schedule.diff_minute_utc = 59;
+        b.schedule.log_offset_minute = 59;
+        b.schedule.restore_test_hour_utc = 23;
+        b.schedule.restore_test_minute_utc = 59;
+        b.schedule.diff_interval_hours = 24;
+        b.schedule.log_interval_minutes = 1440;
+        b.storage.quota_gb = 1;
+        b.storage.retention_days = 1;
+        b.validate().unwrap();
+
+        let mut bad_sched = b.clone();
+        bad_sched.schedule.diff_start_hour_utc = 24;
+        assert!(matches!(
+            bad_sched.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_sched = b.clone();
+        bad_sched.schedule.diff_end_hour_utc = 24;
+        assert!(matches!(
+            bad_sched.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_sched = b.clone();
+        bad_sched.schedule.diff_minute_utc = 60;
+        assert!(matches!(
+            bad_sched.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_sched = b.clone();
+        bad_sched.schedule.log_offset_minute = 60;
+        assert!(matches!(
+            bad_sched.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_sched = b.clone();
+        bad_sched.schedule.restore_test_hour_utc = 24;
+        assert!(matches!(
+            bad_sched.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_sched = b.clone();
+        bad_sched.schedule.restore_test_minute_utc = 60;
+        assert!(matches!(
+            bad_sched.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_sched = b.clone();
+        bad_sched.schedule.diff_interval_hours = 25;
+        assert!(matches!(
+            bad_sched.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_sched = b.clone();
+        bad_sched.schedule.log_interval_minutes = 1441;
+        assert!(matches!(
+            bad_sched.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_quota = b.clone();
+        bad_quota.storage.quota_gb = 0;
+        assert!(matches!(
+            bad_quota.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut bad_ret = b.clone();
+        bad_ret.storage.retention_days = 0;
+        assert!(matches!(
+            bad_ret.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut dup_db = b;
+        dup_db.databases = vec![
+            DatabaseTargetConfig {
+                name: "ShopDB".to_string(),
+                engine: DatabaseEngine::MsSql,
+                host: "127.0.0.1".to_string(),
+                port: None,
+                instance_name: None,
+                username: None,
+                password_env: None,
+                windows_auth: true,
+                trust_server_certificate: false,
+                ca_cert_path: None,
+                sql_server_staging_dir: None,
+                msdb_cleanup_retention_days: None,
+                require_pg_globals: false,
+                sql_compress: false,
+                enabled: true,
+            },
+            DatabaseTargetConfig {
+                name: "shopdb".to_string(),
+                engine: DatabaseEngine::MsSql,
+                host: "127.0.0.2".to_string(),
+                port: None,
+                instance_name: None,
+                username: None,
+                password_env: None,
+                windows_auth: true,
+                trust_server_certificate: false,
+                ca_cert_path: None,
+                sql_server_staging_dir: None,
+                msdb_cleanup_retention_days: None,
+                require_pg_globals: false,
+                sql_compress: false,
+                enabled: true,
+            },
+        ];
+        assert!(matches!(dup_db.validate(), Err(ConfigError::Validation(_))));
+
+        // Loopback bind guard (#47)
+        assert!(is_loopback_bind("127.0.0.1:8742"));
+        assert!(is_loopback_bind("[::1]:8742"));
+        assert!(is_loopback_bind("localhost:8742"));
+        assert!(is_loopback_bind("LOCALHOST:8742"));
+        assert!(is_loopback_bind("[::1]"));
+        assert!(is_loopback_bind("127.0.0.1"));
+        assert!(!is_loopback_bind("0.0.0.0:8742"));
+        assert!(!is_loopback_bind("100.64.0.10:8742"));
+        assert!(!is_loopback_bind("[fe80::1]"));
+        assert!(!is_loopback_bind("example.com:8742"));
     }
 
     #[test]
@@ -486,6 +681,217 @@ mod tests {
                 Utc.with_ymd_and_hms(2026, 12, 19, 9, 17, 0).unwrap(),
             )
             .is_empty()
+        );
+
+        // OperatingMode invariant guard (#25)
+        assert!(
+            validate_action_for_mode(OperatingMode::Test, ScheduledAction::FullCopyOnly).is_ok()
+        );
+        assert!(
+            validate_action_for_mode(OperatingMode::Test, ScheduledAction::RestoreTest).is_ok()
+        );
+        assert!(
+            validate_action_for_mode(OperatingMode::Test, ScheduledAction::FullRegular).is_err()
+        );
+        assert!(validate_action_for_mode(OperatingMode::Test, ScheduledAction::Diff).is_err());
+        assert!(validate_action_for_mode(OperatingMode::Test, ScheduledAction::Log).is_err());
+        assert!(
+            validate_action_for_mode(OperatingMode::Production, ScheduledAction::FullRegular)
+                .is_ok()
+        );
+        assert!(validate_action_for_mode(OperatingMode::Production, ScheduledAction::Diff).is_ok());
+        assert!(validate_action_for_mode(OperatingMode::Production, ScheduledAction::Log).is_ok());
+
+        // 45-minute & 90-minute LOG intervals must NOT reset hourly (#13)
+        let log45 = ScheduleConfig {
+            log_interval_minutes: 45,
+            log_offset_minute: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            due_actions_at(
+                &log45,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 0, 5, 0).unwrap(),
+            ),
+            vec![ScheduledAction::Log]
+        );
+        assert_eq!(
+            due_actions_at(
+                &log45,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 0, 50, 0).unwrap(),
+            ),
+            vec![ScheduledAction::Log]
+        );
+        assert!(
+            !due_actions_at(
+                &log45,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 1, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Log),
+            "45-min interval must NOT fire again at 01:05 (60 min elapsed)"
+        );
+        assert_eq!(
+            due_actions_at(
+                &log45,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 1, 35, 0).unwrap(),
+            ),
+            vec![ScheduledAction::Log]
+        );
+        // Minute-of-day < offset must NOT underflow or fire (#13)
+        assert!(
+            due_actions_at(
+                &log45,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 0, 4, 0).unwrap(),
+            )
+            .is_empty()
+        );
+
+        // Overnight DIFF window across midnight (`start = 22, end = 4, interval = 3`, #68)
+        let overnight = ScheduleConfig {
+            diff_start_hour_utc: 22,
+            diff_end_hour_utc: 4,
+            diff_interval_hours: 3,
+            diff_minute_utc: 5,
+            log_interval_minutes: 60,
+            log_offset_minute: 30,
+            ..Default::default()
+        };
+        assert!(
+            due_actions_at(
+                &overnight,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 22, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Diff)
+        );
+        assert!(
+            due_actions_at(
+                &overnight,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 20, 1, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Diff)
+        );
+        assert!(
+            due_actions_at(
+                &overnight,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 20, 4, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Diff)
+        );
+        assert!(
+            !due_actions_at(
+                &overnight,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 20, 2, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Diff)
+        );
+        assert!(
+            !due_actions_at(
+                &overnight,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 20, 5, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Diff)
+        );
+        assert!(
+            !due_actions_at(
+                &overnight,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 21, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Diff)
+        );
+
+        // Coalesced catch-up range evaluator (#13)
+        let r_start = Utc.with_ymd_and_hms(2026, 12, 19, 1, 4, 0).unwrap();
+        let r_end = Utc.with_ymd_and_hms(2026, 12, 19, 1, 27, 0).unwrap();
+        assert!(due_actions_in_range(&sched, OperatingMode::Production, r_end, r_start).is_empty());
+        assert!(due_actions_in_range(&sched, OperatingMode::Production, r_end, r_end).is_empty());
+        // `after_exclusive_utc` MUST be strictly exclusive (kills `+ 1` -> `- 1` and `* 1` mutants!)
+        let r_exact_due = Utc.with_ymd_and_hms(2026, 12, 19, 1, 5, 0).unwrap();
+        let r_next_quiet = Utc.with_ymd_and_hms(2026, 12, 19, 1, 6, 0).unwrap();
+        assert!(
+            due_actions_in_range(&sched, OperatingMode::Production, r_exact_due, r_next_quiet)
+                .is_empty()
+        );
+        // Non-divisor DIFF interval (5 does not divide 24) kills `% 24` -> `+ 24` mutant!
+        let diff5 = ScheduleConfig {
+            diff_start_hour_utc: 5,
+            diff_end_hour_utc: 21,
+            diff_interval_hours: 5,
+            diff_minute_utc: 5,
+            ..Default::default()
+        };
+        assert!(
+            due_actions_at(
+                &diff5,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 5, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Diff)
+        );
+        // Zero intervals must NEVER fire DIFF or LOG even when offset delta is 0 (kills `> 0` -> `>= 0` mutants!)
+        let zero_intervals = ScheduleConfig {
+            diff_interval_hours: 0,
+            log_interval_minutes: 0,
+            ..Default::default()
+        };
+        assert!(
+            due_actions_at(
+                &zero_intervals,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 5, 5, 0).unwrap(),
+            )
+            .is_empty()
+        );
+        assert!(
+            due_actions_at(
+                &zero_intervals,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 0, 5, 0).unwrap(),
+            )
+            .is_empty()
+        );
+        let caught = due_actions_in_range(&sched, OperatingMode::Production, r_start, r_end);
+        assert_eq!(
+            caught,
+            vec![ScheduledAction::FullRegular, ScheduledAction::Log]
+        );
+        // 24-hour cap excludes Sunday RestoreTest when querying through Wednesday (#13)
+        let sun_before = Utc.with_ymd_and_hms(2026, 12, 20, 5, 0, 0).unwrap();
+        let wed_noon = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+        let capped = due_actions_in_range(&sched, OperatingMode::Test, sun_before, wed_noon);
+        assert_eq!(capped, vec![ScheduledAction::FullCopyOnly]);
+
+        // Next scheduled run lookup (#68)
+        let sun_after_test = Utc.with_ymd_and_hms(2026, 12, 20, 6, 5, 0).unwrap();
+        let next_restore = next_due_action_after(
+            &sched,
+            OperatingMode::Test,
+            ScheduledAction::RestoreTest,
+            sun_after_test,
+        )
+        .unwrap();
+        assert_eq!(
+            next_restore,
+            Utc.with_ymd_and_hms(2026, 12, 27, 6, 5, 0).unwrap()
+        );
+        assert_eq!(
+            next_due_action_after(
+                &sched,
+                OperatingMode::Test,
+                ScheduledAction::Log,
+                sun_after_test
+            ),
+            None
         );
     }
 
@@ -655,15 +1061,17 @@ mod tests {
 
         let mut cfg = DaemonConfig {
             network_profile: db2worm_core::NetworkProfile::OfflineLan,
+            data_dir: dir.path().join("data"),
             ..Default::default()
         };
         cfg.storage.local_path = Some(dir.path().join("nas"));
         cfg.storage.smb_unc = None;
-        let state = Arc::new(AppState {
-            config: Mutex::new(cfg),
-            catalog: Mutex::new(store),
-            config_path: dir.path().join("db2worm.toml"),
-        });
+        cfg.notify.webhook_urls = vec![
+            "https://hooks.example.com/first".to_string(),
+            "https://hooks.example.com/second".to_string(),
+        ];
+        let state = Arc::new(AppState::new(cfg, store, dir.path().join("db2worm.toml")));
+        let csrf = state.csrf_token.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -686,6 +1094,9 @@ mod tests {
         assert!(en_html.contains(r#"lang="en" data-theme="light""#));
         assert!(en_html.contains("Recoverable Until"));
         assert!(en_html.contains("eazybusiness"));
+        // Zero enabled databases warning banner & next-run summary (#63, #68)
+        assert!(en_html.contains("Zero enabled databases configured"));
+        assert!(en_html.contains("Next runs"));
 
         let de_html = client
             .get(format!("{base}/?lang=de&theme=dark"))
@@ -817,11 +1228,39 @@ mod tests {
             .await
             .unwrap();
         assert!(health.contains(r#""status":"ok""#));
+        assert!(health.contains(r#""running_jobs":0"#));
 
-        // POST /settings/save MUST reject Production mode without recovery_key_confirmed!
+        // CSRF & Cross-Site protection on mutating POST endpoints (#47)
+        let no_csrf = client
+            .post(format!("{base}/actions/worm-probe"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let cross_site = client
+            .post(format!("{base}/actions/worm-probe"))
+            .header("x-db2worm-csrf", &csrf)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let bad_origin = client
+            .post(format!("{base}/actions/worm-probe"))
+            .header("x-db2worm-csrf", &csrf)
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // POST /settings/save MUST block direct Test -> Production jump (#7)!
         let rejected = client
             .post(format!("{base}/settings/save"))
             .form(&[
+                ("csrf_token", csrf.as_str()),
                 ("locale", "en"),
                 ("theme", "light"),
                 ("mode", "production"),
@@ -831,6 +1270,7 @@ mod tests {
                 ("full_hour_utc", "1"),
                 ("full_minute_utc", "5"),
                 ("log_interval_minutes", "10"),
+                ("recovery_key_confirmed", "true"),
             ])
             .send()
             .await
@@ -839,21 +1279,23 @@ mod tests {
             .await
             .unwrap();
         assert!(rejected.contains("Rejected:"));
-        assert!(rejected.contains("recovery_key_confirmed"));
+        assert!(rejected.contains("Guided Cutover"));
 
-        // POST /settings/save succeeds with recovery_key_confirmed=true and persists to TOML!
+        // Saving unrelated locale/theme with legacy single `webhook_url` MUST preserve webhook #2 (#32)!
         let saved = client
             .post(format!("{base}/settings/save"))
             .form(&[
+                ("csrf_token", csrf.as_str()),
                 ("locale", "de"),
                 ("theme", "dark"),
-                ("mode", "production"),
+                ("mode", "test"),
                 ("quota_gb", "2048"),
                 ("retention_days", "40"),
                 ("worm_lock_days", "30"),
                 ("full_hour_utc", "2"),
                 ("full_minute_utc", "15"),
                 ("log_interval_minutes", "10"),
+                ("webhook_url", "https://hooks.example.com/first"),
                 ("recovery_key_confirmed", "true"),
             ])
             .send()
@@ -865,12 +1307,18 @@ mod tests {
         assert!(saved.contains("Einstellungen gespeichert"));
         assert!(saved.contains(r#"lang="de" data-theme="dark""#));
         let reloaded = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
-        assert_eq!(reloaded.mode, OperatingMode::Production);
+        assert_eq!(reloaded.mode, OperatingMode::Test);
         assert_eq!(reloaded.storage.retention_days, 40);
+        assert_eq!(
+            reloaded.notify.webhook_urls.len(),
+            2,
+            "second webhook MUST NOT be silently dropped on unrelated settings save (#32)"
+        );
 
-        // POST /actions/reconstruct & /actions/worm-probe run against configured storage
+        // POST /actions/reconstruct & /actions/worm-probe run against configured storage with CSRF
         let recon = client
             .post(format!("{base}/actions/reconstruct"))
+            .header("x-db2worm-csrf", &csrf)
             .send()
             .await
             .unwrap()
@@ -881,6 +1329,7 @@ mod tests {
 
         let probe = client
             .post(format!("{base}/actions/worm-probe"))
+            .header("x-db2worm-csrf", &csrf)
             .send()
             .await
             .unwrap()
@@ -889,31 +1338,43 @@ mod tests {
             .unwrap();
         assert!(probe.contains("WORM Probe Result:"));
 
-        // POST /actions/backup-now & /actions/restore-test report clean error when no databases configured
+        // POST /actions/backup-now & /actions/restore-test dispatch asynchronously via JobCoordinator (#61)
         let backup_now = client
             .post(format!("{base}/actions/backup-now"))
+            .header("x-db2worm-csrf", &csrf)
             .send()
             .await
             .unwrap()
             .text()
             .await
             .unwrap();
+        assert!(backup_now.contains("/jobs/"));
         assert!(backup_now.contains("No enabled databases configured"));
 
         let restore_test = client
             .post(format!("{base}/actions/restore-test"))
+            .header("x-db2worm-csrf", &csrf)
             .send()
             .await
             .unwrap()
             .text()
             .await
             .unwrap();
-        assert!(restore_test.contains("No enabled databases configured"));
+        assert!(restore_test.contains("/jobs/"));
 
-        // POST /actions/cutover blocks when preconditions fail, and succeeds when all preconditions pass!
+        // Unknown job ID returns 404
+        let missing_job = client
+            .get(format!("{base}/jobs/nonexistent"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_job.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // POST /actions/cutover blocks when preconditions fail OR when zero databases are configured (#7)!
         let cutover_blocked = client
             .post(format!("{base}/actions/cutover"))
             .form(&[
+                ("csrf_token", csrf.as_str()),
                 ("nas_restore_verified", "true"),
                 ("foreign_tool_disabled", "true"),
                 ("minutes_since_foreign", "5"),
@@ -926,9 +1387,10 @@ mod tests {
             .unwrap();
         assert!(cutover_blocked.contains("Cutover blocked"));
 
-        let cutover_ok = client
+        let cutover_no_dbs = client
             .post(format!("{base}/actions/cutover"))
             .form(&[
+                ("csrf_token", csrf.as_str()),
                 ("nas_restore_verified", "true"),
                 ("foreign_tool_disabled", "true"),
                 ("minutes_since_foreign", "15"),
@@ -939,12 +1401,19 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(cutover_ok.contains("Production mode activated cleanly"));
+        assert!(cutover_no_dbs.contains("Cutover blocked"));
+        assert_eq!(
+            DaemonConfig::load(&dir.path().join("db2worm.toml"))
+                .unwrap()
+                .mode,
+            OperatingMode::Test
+        );
 
         // POST /settings/databases/add & /remove persist database targets cleanly!
         let add_bad_pg = client
             .post(format!("{base}/settings/databases/add"))
             .form(&[
+                ("csrf_token", csrf.as_str()),
                 ("name", "shop_pg"),
                 ("engine", "postgresql"),
                 ("host", "127.0.0.1"),
@@ -961,6 +1430,7 @@ mod tests {
         let add_ok = client
             .post(format!("{base}/settings/databases/add"))
             .form(&[
+                ("csrf_token", csrf.as_str()),
                 ("name", "eazybusiness"),
                 ("engine", "mssql"),
                 ("host", "127.0.0.1"),
@@ -979,7 +1449,7 @@ mod tests {
 
         let removed = client
             .post(format!("{base}/settings/databases/remove"))
-            .form(&[("name", "eazybusiness")])
+            .form(&[("csrf_token", csrf.as_str()), ("name", "eazybusiness")])
             .send()
             .await
             .unwrap()
@@ -988,10 +1458,11 @@ mod tests {
             .unwrap();
         assert!(removed.contains("Removed database target"));
 
-        // POST /settings/save updates network profile, S3 Object Lock storage & alerting URLs!
+        // POST /settings/save updates network profile, S3 Object Lock storage & multiline webhooks!
         let saved_ext = client
             .post(format!("{base}/settings/save"))
             .form(&[
+                ("csrf_token", csrf.as_str()),
                 ("locale", "en"),
                 ("theme", "light"),
                 ("mode", "test"),
@@ -1007,7 +1478,10 @@ mod tests {
                 ("s3_region", "eu-central-1"),
                 ("s3_bucket", "db2worm-immutable"),
                 ("subdir", "DB2WORM"),
-                ("webhook_url", "https://hooks.example.com/db2worm"),
+                (
+                    "webhook_urls",
+                    "https://hooks.example.com/db2worm\nhttps://hooks.example.com/pager",
+                ),
                 ("dead_man_switch_url", "https://hc-ping.example.com/uuid"),
             ])
             .send()
@@ -1022,10 +1496,18 @@ mod tests {
             reloaded_ext.storage.s3_bucket.as_deref(),
             Some("db2worm-immutable")
         );
+        assert_eq!(reloaded_ext.notify.webhook_urls.len(), 2);
         assert_eq!(
             reloaded_ext.notify.dead_man_switch_url.as_deref(),
             Some("https://hc-ping.example.com/uuid")
         );
+
+        // RFC 4180 CSV quoting & spreadsheet formula neutralization (#33)
+        assert_eq!(csv_escape_field("plain"), "plain");
+        assert_eq!(csv_escape_field("Sales,EU"), "\"Sales,EU\"");
+        assert_eq!(csv_escape_field("A\"B\nC"), "\"A\"\"B\nC\"");
+        assert_eq!(csv_escape_field("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(csv_escape_field("+1,2"), "\"'+1,2\"");
 
         let unit = render_systemd_unit(
             std::path::Path::new("/usr/local/bin/db2wormd"),
@@ -1033,6 +1515,9 @@ mod tests {
             std::path::Path::new("/var/lib/db2worm"),
         );
         assert!(unit.contains("NoNewPrivileges=true"));
+        assert!(unit.contains("User=db2worm"));
+        assert!(unit.contains("TimeoutStopSec=120"));
+        assert!(unit.contains("ReadWritePaths=/var/lib/db2worm /etc/db2worm"));
 
         let win_cmds = render_windows_service_commands(
             std::path::Path::new(r"C:\Program Files\DB2WORM\db2wormd.exe"),

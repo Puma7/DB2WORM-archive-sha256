@@ -8,6 +8,9 @@ pub enum PgError {
     #[error("Invalid PostgreSQL configuration: {0}")]
     InvalidConfig(String),
 
+    #[error("PostgreSQL command '{tool}' timed out after {timeout_secs}s and was terminated")]
+    Timeout { tool: String, timeout_secs: u64 },
+
     #[error("PostgreSQL command '{tool}' exited with code {code:?}: {stderr}")]
     CommandFailed {
         tool: String,

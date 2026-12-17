@@ -883,6 +883,13 @@ mod tests {
         std::fs::write(&local_archive, b"much-longer-archive-content").unwrap();
 
         let backend = TruncatingBackend(LocalStorageBackend::new(nas_dir.path()).unwrap());
+        assert_eq!(
+            backend
+                .verify_artifact_protection("DB2WORM/eazybusiness/FULL/any.7z")
+                .await
+                .unwrap(),
+            None
+        );
         let manifest = sample_manifest(&local_archive, "truncated.7z");
         let err = upload_backup_atomic(&backend, "DB2WORM", &local_archive, &manifest)
             .await

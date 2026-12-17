@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use db2worm_core::{BackupKind, MsSqlLogicalFile};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,28 @@ pub struct SqlServiceInfo {
     pub startup_type: String,
 }
 
+impl SqlServiceInfo {
+    /// Returns a non-sensitive static classification of the SQL Server service account so logs
+    /// and diagnostics never emit raw identity names (satisfies CodeQL `rust/cleartext-logging`).
+    #[must_use]
+    pub fn account_class(&self) -> &'static str {
+        let lower = self.service_account.trim().to_ascii_lowercase();
+        if lower.starts_with(r"nt service\") {
+            "NT Service (virtual account)"
+        } else if lower.contains("localsystem") || lower == "system" {
+            "LocalSystem"
+        } else if lower.contains("networkservice") || lower.contains("network service") {
+            "NetworkService"
+        } else if lower.contains("localservice") || lower.contains("local service") {
+            "LocalService"
+        } else if lower.is_empty() {
+            "unspecified"
+        } else {
+            "custom domain/local account"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignBackupRecord {
     pub database_name: String,
@@ -40,10 +64,14 @@ pub struct ForeignBackupRecord {
 
 pub struct MsSqlClient {
     inner: Client<Compat<TcpStream>>,
+    metadata_timeout: Duration,
+    backup_timeout: Duration,
 }
 
 impl MsSqlClient {
     pub async fn connect(cfg: &MsSqlConfig) -> Result<Self, MsSqlError> {
+        let connect_timeout_secs = cfg.connect_timeout_secs.max(1);
+        let connect_timeout = Duration::from_secs(connect_timeout_secs);
         let mut tcfg = Config::new();
         tcfg.host(&cfg.host);
         if let Some(port) = cfg.port {
@@ -94,25 +122,66 @@ impl MsSqlClient {
             }
         }
 
-        let tcp = connect_tcp(&tcfg, cfg.instance_name.is_some()).await?;
-        tcp.set_nodelay(true)?;
-        let inner = Client::connect(tcfg, tcp.compat_write()).await?;
-        Ok(Self { inner })
+        let inner = tokio::time::timeout(connect_timeout, async {
+            let tcp = connect_tcp(&tcfg, cfg.instance_name.is_some()).await?;
+            tcp.set_nodelay(true)?;
+            let client = Client::connect(tcfg, tcp.compat_write()).await?;
+            Ok::<_, MsSqlError>(client)
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: format!("connect({})", cfg.host),
+            timeout_secs: connect_timeout_secs,
+        })??;
+
+        Ok(Self {
+            inner,
+            metadata_timeout: Duration::from_secs(cfg.metadata_timeout_secs.max(1)),
+            backup_timeout: Duration::from_secs(cfg.backup_timeout_secs.max(1)),
+        })
+    }
+
+    /// Checks whether the connected login has backup permissions on `db_name` (used by `doctor`, #64).
+    pub async fn check_backup_privileges(&mut self, db_name: &str) -> Result<bool, MsSqlError> {
+        let q_db = quote_literal(db_name)?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let sql = format!(
+            "SELECT CAST(CASE WHEN ISNULL(IS_SRVROLEMEMBER('sysadmin'), 0) = 1 \
+             OR ISNULL(HAS_PERMS_BY_NAME({q_db}, 'DATABASE', 'BACKUP DATABASE'), 0) = 1 \
+             THEN 1 ELSE 0 END AS int) AS can_backup;"
+        );
+        let row = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner.simple_query(sql).await?.into_row().await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "check_backup_privileges".to_string(),
+            timeout_secs,
+        })??
+        .ok_or_else(|| MsSqlError::MissingBackupHeader("check_backup_privileges".to_string()))?;
+        Ok(row.try_get::<i32, _>("can_backup")?.unwrap_or(0) == 1)
     }
 
     /// Queries SQL Server version string and current login info.
     pub async fn server_banner(&mut self) -> Result<(String, String, bool), MsSqlError> {
-        let row = self
-            .inner
-            .simple_query(
-                "SELECT CAST(@@VERSION AS nvarchar(4000)) AS ver, \
-                 CAST(SUSER_SNAME() AS nvarchar(256)) AS login_name, \
-                 CAST(ISNULL(IS_SRVROLEMEMBER('sysadmin'), 0) AS int) AS is_sysadmin;",
-            )
-            .await?
-            .into_row()
-            .await?
-            .ok_or_else(|| MsSqlError::MissingBackupHeader("server_banner".to_string()))?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let row = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(
+                    "SELECT CAST(@@VERSION AS nvarchar(4000)) AS ver, \
+                     CAST(SUSER_SNAME() AS nvarchar(256)) AS login_name, \
+                     CAST(ISNULL(IS_SRVROLEMEMBER('sysadmin'), 0) AS int) AS is_sysadmin;",
+                )
+                .await?
+                .into_row()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "server_banner".to_string(),
+            timeout_secs,
+        })??
+        .ok_or_else(|| MsSqlError::MissingBackupHeader("server_banner".to_string()))?;
 
         let ver = row
             .try_get::<&str, _>("ver")?
@@ -128,37 +197,53 @@ impl MsSqlClient {
 
     /// Queries the SQL Server instance's current local UTC offset in minutes (`DATEDIFF(MINUTE, GETUTCDATE(), GETDATE())`, #22/#41).
     pub async fn server_utc_offset_minutes(&mut self) -> Result<i32, MsSqlError> {
-        let row = self
-            .inner
-            .simple_query("SELECT CAST(DATEDIFF(MINUTE, GETUTCDATE(), GETDATE()) AS int) AS off;")
-            .await?
-            .into_row()
-            .await?
-            .ok_or_else(|| MsSqlError::MissingBackupHeader("server_utc_offset".to_string()))?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let row = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(
+                    "SELECT CAST(DATEDIFF(MINUTE, GETUTCDATE(), GETDATE()) AS int) AS off;",
+                )
+                .await?
+                .into_row()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "server_utc_offset_minutes".to_string(),
+            timeout_secs,
+        })??
+        .ok_or_else(|| MsSqlError::MissingBackupHeader("server_utc_offset".to_string()))?;
         Ok(row.try_get::<i32, _>("off")?.unwrap_or(0))
     }
 
     /// Lists online databases with their recovery model, data size, and pseudo-simple detection
     /// across both `FULL` (1) and `BULK_LOGGED` (2), avoiding non-sysadmin NULL false positives (#40).
     pub async fn discover_databases(&mut self) -> Result<Vec<DatabaseInfo>, MsSqlError> {
-        let rows = self
-            .inner
-            .simple_query(
-                "SELECT d.name, d.recovery_model_desc, d.state_desc, \
-                 ISNULL((SELECT SUM(CAST(mf.size AS bigint)) * 8192 \
-                         FROM sys.master_files AS mf \
-                         WHERE mf.database_id = d.database_id AND mf.type = 0), 0) AS data_bytes, \
-                 CASE WHEN d.recovery_model IN (1, 2) \
-                           AND r.database_id IS NOT NULL \
-                           AND r.last_log_backup_lsn IS NULL THEN 1 ELSE 0 END AS pseudo_simple \
-                 FROM sys.databases AS d \
-                 LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id \
-                 WHERE d.name <> N'tempdb' AND d.source_database_id IS NULL \
-                 ORDER BY d.name;",
-            )
-            .await?
-            .into_first_result()
-            .await?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let rows = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(
+                    "SELECT d.name, d.recovery_model_desc, d.state_desc, \
+                     ISNULL((SELECT SUM(CAST(mf.size AS bigint)) * 8192 \
+                             FROM sys.master_files AS mf \
+                             WHERE mf.database_id = d.database_id AND mf.type = 0), 0) AS data_bytes, \
+                     CASE WHEN d.recovery_model IN (1, 2) \
+                               AND r.database_id IS NOT NULL \
+                               AND r.last_log_backup_lsn IS NULL THEN 1 ELSE 0 END AS pseudo_simple \
+                     FROM sys.databases AS d \
+                     LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id \
+                     WHERE d.name <> N'tempdb' AND d.source_database_id IS NULL \
+                     ORDER BY d.name;",
+                )
+                .await?
+                .into_first_result()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "discover_databases".to_string(),
+            timeout_secs,
+        })??;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -188,15 +273,22 @@ impl MsSqlClient {
 
     /// Reads actual Windows service accounts from `sys.dm_server_services` (eliminates hardcoded `NT SERVICE\...` bugs).
     pub async fn inspect_server_services(&mut self) -> Result<Vec<SqlServiceInfo>, MsSqlError> {
-        let rows = self
-            .inner
-            .simple_query(
-                "SELECT servicename, service_account, status_desc, startup_type_desc \
-                 FROM sys.dm_server_services;",
-            )
-            .await?
-            .into_first_result()
-            .await?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let rows = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(
+                    "SELECT servicename, service_account, status_desc, startup_type_desc \
+                     FROM sys.dm_server_services;",
+                )
+                .await?
+                .into_first_result()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "inspect_server_services".to_string(),
+            timeout_secs,
+        })??;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -232,24 +324,31 @@ impl MsSqlClient {
     ) -> Result<Vec<ForeignBackupRecord>, MsSqlError> {
         let like_pattern = build_sql_like_prefix_pattern(own_staging_root);
         let db_filter = database_name.unwrap_or("");
-        let rows = self
-            .inner
-            .query(
-                "SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
-                 CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
-                 CAST(b.is_copy_only AS bit) AS is_copy_only \
-                 FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
-                 JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
-                 WHERE b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()) \
-                   AND b.is_copy_only = 0 \
-                   AND (@P3 = N'' OR b.database_name = @P3) \
-                   AND m.physical_device_name NOT LIKE @P2 ESCAPE N'!' \
-                 ORDER BY b.backup_finish_date DESC;",
-                &[&lookback_hours, &like_pattern.as_str(), &db_filter],
-            )
-            .await?
-            .into_first_result()
-            .await?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let rows = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .query(
+                    "SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
+                     CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
+                     CAST(b.is_copy_only AS bit) AS is_copy_only \
+                     FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
+                     JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
+                     WHERE b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()) \
+                       AND b.is_copy_only = 0 \
+                       AND (@P3 = N'' OR b.database_name = @P3) \
+                       AND m.physical_device_name NOT LIKE @P2 ESCAPE N'!' \
+                     ORDER BY b.backup_finish_date DESC;",
+                    &[&lookback_hours, &like_pattern.as_str(), &db_filter],
+                )
+                .await?
+                .into_first_result()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "check_foreign_backups".to_string(),
+            timeout_secs,
+        })??;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -320,19 +419,34 @@ impl MsSqlClient {
             compress,
             "Executing native SQL Server backup"
         );
-        self.inner
-            .simple_query(&backup_sql)
-            .await?
-            .into_results()
-            .await?;
+        let b_timeout_secs = self.backup_timeout.as_secs();
+        tokio::time::timeout(self.backup_timeout, async {
+            self.inner
+                .simple_query(&backup_sql)
+                .await?
+                .into_results()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: format!("BACKUP {database_name}"),
+            timeout_secs: b_timeout_secs,
+        })??;
 
         let verify_sql = format!("RESTORE VERIFYONLY FROM DISK = {quoted_path} WITH CHECKSUM;");
         info!(target = target_file_path, "Running RESTORE VERIFYONLY");
-        self.inner
-            .simple_query(&verify_sql)
-            .await?
-            .into_results()
-            .await?;
+        tokio::time::timeout(self.backup_timeout, async {
+            self.inner
+                .simple_query(&verify_sql)
+                .await?
+                .into_results()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: format!("RESTORE VERIFYONLY {database_name}"),
+            timeout_secs: b_timeout_secs,
+        })??;
 
         let offset_mins = self.server_utc_offset_minutes().await.unwrap_or(0);
         let mut header = self
@@ -362,12 +476,19 @@ impl MsSqlClient {
     ) -> Result<BackupHeaderInfo, MsSqlError> {
         let quoted_path = quote_literal(file_path)?;
         let sql = format!("RESTORE HEADERONLY FROM DISK = {quoted_path};");
-        let rows = self
-            .inner
-            .simple_query(&sql)
-            .await?
-            .into_first_result()
-            .await?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let rows = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(&sql)
+                .await?
+                .into_first_result()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "RESTORE HEADERONLY".to_string(),
+            timeout_secs,
+        })??;
 
         if rows.len() != 1 {
             return Err(MsSqlError::MissingBackupHeader(format!(
@@ -386,12 +507,19 @@ impl MsSqlClient {
     ) -> Result<Vec<MsSqlLogicalFile>, MsSqlError> {
         let quoted_path = quote_literal(file_path)?;
         let sql = format!("RESTORE FILELISTONLY FROM DISK = {quoted_path};");
-        let rows = self
-            .inner
-            .simple_query(&sql)
-            .await?
-            .into_first_result()
-            .await?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let rows = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(&sql)
+                .await?
+                .into_first_result()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "RESTORE FILELISTONLY".to_string(),
+            timeout_secs,
+        })??;
 
         let mut files = Vec::with_capacity(rows.len());
         for row in rows {

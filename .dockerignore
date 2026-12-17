@@ -1,0 +1,9 @@
+.git/
+target/
+dist-*/
+tmp-*/
+docs/images/
+*.msi
+*.zip
+*.tar.gz
+*.log

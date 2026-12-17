@@ -1091,6 +1091,14 @@ impl StorageBackend for S3ObjectLockBackend {
     fn supports_atomic_direct_put(&self) -> bool {
         true
     }
+
+    async fn verify_artifact_protection(
+        &self,
+        rel_path: &str,
+    ) -> Result<Option<WormProtectionLevel>, StorageError> {
+        let status = self.verify_object_lock(rel_path).await?;
+        Ok(Some(status.level))
+    }
 }
 
 #[must_use]

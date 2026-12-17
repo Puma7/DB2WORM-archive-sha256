@@ -373,12 +373,12 @@ impl CatalogStore {
         let rows = self.list_backups(None, usize::MAX)?;
         let mut grouped: std::collections::BTreeMap<
             String,
-            (DatabaseSummary, Vec<BackupManifest>),
+            (DatabaseSummary, Vec<(BackupManifest, WormProtectionLevel)>),
         > = std::collections::BTreeMap::new();
 
         for row in rows {
             let m = &row.manifest;
-            let (entry, manifests) = grouped.entry(m.database_name.clone()).or_insert_with(|| {
+            let (entry, items) = grouped.entry(m.database_name.clone()).or_insert_with(|| {
                 (
                     DatabaseSummary {
                         database_name: m.database_name.clone(),
@@ -413,13 +413,17 @@ impl CatalogStore {
                 }
             }
             update_max_time(&mut entry.latest_uploaded_utc, m.created_at_utc);
-            entry.worm_level = strongest_worm_rank(entry.worm_level, row.verified_worm_level);
-            manifests.push(row.manifest);
+            entry.worm_level = weakest_worm_level(entry.worm_level, row.verified_worm_level);
+            items.push((row.manifest, row.verified_worm_level));
         }
 
         let mut summaries = Vec::with_capacity(grouped.len());
-        for (_, (mut summary, manifests)) in grouped {
-            summary.recoverable_until_utc = compute_honest_recoverable_until(&summary, &manifests);
+        for (_, (mut summary, items)) in grouped {
+            let (rec_until, chain_worm) = compute_honest_recoverable_until(&summary, &items);
+            summary.recoverable_until_utc = rec_until;
+            if let Some(level) = chain_worm {
+                summary.worm_level = level;
+            }
             summaries.push(summary);
         }
         Ok(summaries)
@@ -679,20 +683,32 @@ fn update_max_time(slot: &mut Option<DateTime<Utc>>, candidate: DateTime<Utc>) {
     }
 }
 
-/// Computes an honest `recoverable_until_utc` using real chain/FULL-anchor rules (#9):
-/// - MS SQL with LSN metadata: resolves the best reachable intact FULL[+DIFF+LOG] chain.
+/// Computes an honest `(recoverable_until_utc, chain_weakest_worm)` using real chain/FULL-anchor rules (#9, #29):
+/// - MS SQL with LSN metadata: resolves the best reachable intact FULL[+DIFF+LOG] chain and reports the
+///   weakest WORM protection level among the members of that active recovery chain.
 /// - MS SQL without LSN metadata (legacy): requires at least one FULL backup anchor.
-/// - PostgreSQL: latest FULL dump snapshot timestamp (never non-FULL).
+/// - PostgreSQL: latest FULL dump snapshot timestamp and its WORM level.
 fn compute_honest_recoverable_until(
     summary: &DatabaseSummary,
-    manifests: &[BackupManifest],
-) -> Option<DateTime<Utc>> {
+    items: &[(BackupManifest, WormProtectionLevel)],
+) -> (Option<DateTime<Utc>>, Option<WormProtectionLevel>) {
     match summary.engine {
-        DatabaseEngine::PostgreSql => summary.latest_full_utc,
+        DatabaseEngine::PostgreSql => {
+            let latest = items
+                .iter()
+                .filter(|(m, _)| m.backup_kind == BackupKind::Full)
+                .max_by_key(|(m, _)| m.created_at_utc);
+            match latest {
+                Some((m, worm)) => (Some(m.created_at_utc), Some(*worm)),
+                None => (None, None),
+            }
+        }
         DatabaseEngine::MsSql => {
             let mut headers = Vec::new();
             let mut has_any_lsn = false;
-            for m in manifests {
+            let mut worm_by_archive = std::collections::HashMap::new();
+            for (m, worm) in items {
+                worm_by_archive.insert(m.archive_file_name.as_str(), *worm);
                 if let Some(lsn) = &m.mssql_lsn {
                     has_any_lsn = true;
                     if let (Ok(first), Ok(last), Ok(cp), Ok(db_lsn)) = (
@@ -723,22 +739,32 @@ fn compute_honest_recoverable_until(
                 }
             }
             if has_any_lsn {
-                resolve_best_reachable_chain(&headers, None)
-                    .ok()
-                    .map(|best| best.plan.covered_until_utc)
+                match resolve_best_reachable_chain(&headers, None) {
+                    Ok(best) => {
+                        let chain_worm = best
+                            .plan
+                            .steps
+                            .iter()
+                            .filter_map(|s| worm_by_archive.get(s.file_path.as_str()).copied())
+                            .reduce(weakest_worm_level);
+                        (Some(best.plan.covered_until_utc), chain_worm)
+                    }
+                    Err(_) => (None, None),
+                }
             } else {
                 // Without LSN headers, never claim a LOG-only database is recoverable!
-                summary.latest_full_utc.map(|full_ts| {
+                let rec = summary.latest_full_utc.map(|full_ts| {
                     summary
                         .latest_uploaded_utc
                         .map_or(full_ts, |up| up.max(full_ts))
-                })
+                });
+                (rec, None)
             }
         }
     }
 }
 
-fn strongest_worm_rank(a: WormProtectionLevel, b: WormProtectionLevel) -> WormProtectionLevel {
+fn weakest_worm_level(a: WormProtectionLevel, b: WormProtectionLevel) -> WormProtectionLevel {
     fn rank(level: WormProtectionLevel) -> u8 {
         match level {
             WormProtectionLevel::Standard => 0,
@@ -747,7 +773,7 @@ fn strongest_worm_rank(a: WormProtectionLevel, b: WormProtectionLevel) -> WormPr
             WormProtectionLevel::Verified => 3,
         }
     }
-    // Report the most conservative (lowest) protection level across backups for honest UX.
+    // Report the most conservative (lowest) protection level across backups for honest UX (#29).
     if rank(a) <= rank(b) { a } else { b }
 }
 

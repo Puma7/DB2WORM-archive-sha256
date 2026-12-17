@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use db2worm_core::SecretString;
 
 pub const DEFAULT_MSSQL_PORT: u16 = 1433;
+pub const DEFAULT_MSSQL_CONNECT_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_MSSQL_METADATA_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_MSSQL_BACKUP_TIMEOUT_SECS: u64 = 14_400;
 
 #[derive(Debug, Clone)]
 pub enum MsSqlAuth {
@@ -32,6 +35,12 @@ pub struct MsSqlConfig {
     pub ca_cert_path: Option<PathBuf>,
     /// Optional expected server hostname in the SQL Server TLS certificate (#48).
     pub hostname_in_certificate: Option<String>,
+    /// Connect + login timeout in seconds (#60).
+    pub connect_timeout_secs: u64,
+    /// Short metadata query timeout in seconds (#60).
+    pub metadata_timeout_secs: u64,
+    /// Upper timeout bound for long BACKUP/VERIFYONLY statements in seconds (#60).
+    pub backup_timeout_secs: u64,
 }
 
 impl MsSqlConfig {
@@ -54,6 +63,9 @@ impl MsSqlConfig {
             trust_server_certificate: false,
             ca_cert_path: None,
             hostname_in_certificate: None,
+            connect_timeout_secs: DEFAULT_MSSQL_CONNECT_TIMEOUT_SECS,
+            metadata_timeout_secs: DEFAULT_MSSQL_METADATA_TIMEOUT_SECS,
+            backup_timeout_secs: DEFAULT_MSSQL_BACKUP_TIMEOUT_SECS,
         }
     }
 
@@ -71,6 +83,9 @@ impl MsSqlConfig {
             trust_server_certificate: false,
             ca_cert_path: None,
             hostname_in_certificate: None,
+            connect_timeout_secs: DEFAULT_MSSQL_CONNECT_TIMEOUT_SECS,
+            metadata_timeout_secs: DEFAULT_MSSQL_METADATA_TIMEOUT_SECS,
+            backup_timeout_secs: DEFAULT_MSSQL_BACKUP_TIMEOUT_SECS,
         }
     }
 
@@ -83,6 +98,12 @@ impl MsSqlConfig {
     #[must_use]
     pub fn with_ca_cert_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.ca_cert_path = Some(path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_connect_timeout_secs(mut self, secs: u64) -> Self {
+        self.connect_timeout_secs = secs.max(1);
         self
     }
 }

@@ -1,0 +1,260 @@
+name: Native Integration Gate
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GIT_DEFAULT_HASH: sha256
+  DB2WORM_7Z_PASSWORD: "CI-Integration-Secret-2026!"
+  DB2WORM_PG_PASSWORD: "Db2Worm_Pg!2026"
+  DB2WORM_MSSQL_PASSWORD: "Db2Worm_Test!2026"
+
+jobs:
+  postgres-native-roundtrip:
+    name: Native PostgreSQL 17 Dump -> WORM -> Restore Gate
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.2-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: Db2Worm_Pg!2026
+          POSTGRES_DB: db2worm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d db2worm_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install PostgreSQL 17 client tools & 7-Zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full postgresql-client curl gnupg
+          pg_dump --version
+          7z i | head -n 5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build daemon & restore binaries
+        run: cargo build --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+
+      - name: Seed test rows, run db2wormd full backup, SQLite-free reconstruct & pg_restore verification
+        run: |
+          set -euo pipefail
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test \
+            -c "CREATE TABLE integration_check (id INT PRIMARY KEY, marker TEXT NOT NULL); INSERT INTO integration_check VALUES (1, 'db2worm-verified-row');"
+
+          WORKDIR="$(mktemp -d)"
+          cat > "${WORKDIR}/db2worm.toml" <<EOF
+          bind_addr = "127.0.0.1:8742"
+          locale = "en"
+          theme = "light"
+          data_dir = "${WORKDIR}/data"
+          mode = "production"
+          encrypt_archives = true
+          recovery_key_confirmed = true
+          network_profile = "offline_lan"
+
+          [storage]
+          target_id = "ci-local"
+          vendor_profile = "local_usb_offline"
+          local_path = "${WORKDIR}/nas"
+          subdir = "DB2WORM"
+          quota_gb = 100
+          retention_days = 35
+          worm_lock_days = 0
+
+          [[databases]]
+          name = "db2worm_test"
+          engine = "postgresql"
+          host = "127.0.0.1"
+          port = 5432
+          username = "postgres"
+          password_env = "DB2WORM_PG_PASSWORD"
+          enabled = true
+
+          [schedule]
+          full_hour_utc = 1
+          full_minute_utc = 5
+          diff_start_hour_utc = 5
+          diff_end_hour_utc = 21
+          diff_interval_hours = 4
+          diff_minute_utc = 5
+          log_interval_minutes = 10
+          log_offset_minute = 5
+          restore_test_weekday = 7
+          restore_test_hour_utc = 6
+          restore_test_minute_utc = 5
+
+          [notify]
+          reminder_hours = 6
+          EOF
+
+          ./target/debug/db2wormd doctor --config "${WORKDIR}/db2worm.toml"
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action full
+
+          # Independent watcher audit against NAS directory (zero SQLite!)
+          ./target/debug/db2worm-watch \
+            --backup-root "${WORKDIR}/nas/DB2WORM" \
+            --state-dir "${WORKDIR}/watch-state" \
+            --required-dbs "db2worm_test:postgresql:full" \
+            --interval-secs 0
+
+          # Portable restore prepare -> execute generated restore into fresh DB -> assert row survived!
+          ./target/debug/db2worm-restore prepare \
+            --local-path "${WORKDIR}/nas" \
+            --subdir DB2WORM \
+            --database db2worm_test \
+            --output-dir "${WORKDIR}/restore-out"
+
+          DUMP_FILE="$(find "${WORKDIR}/restore-out" -name '*.dump' | head -n 1)"
+          test -n "${DUMP_FILE}"
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" createdb -h 127.0.0.1 -p 5432 -U postgres db2worm_test_RestoreTest
+          PGPASSWORD="${DB2WORM_PG_PASSWORD}" pg_restore --exit-on-error --no-owner \
+            -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest "${DUMP_FILE}"
+          ROW="$(PGPASSWORD="${DB2WORM_PG_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U postgres -d db2worm_test_RestoreTest -tAc "SELECT marker FROM integration_check WHERE id = 1;")"
+          test "${ROW}" = "db2worm-verified-row"
+          echo "PostgreSQL native backup + SQLite-free restore + row assertion PASSED"
+
+  mssql-native-roundtrip:
+    name: Native MS SQL 2022 FULL+2xLOG -> WORM -> Restore Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install 7-Zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build daemon, CLI, restore & watch binaries
+        run: cargo build --locked -p db2worm-daemon -p db2worm-cli -p db2worm-restore -p db2worm-watch
+
+      - name: Boot MS SQL 2022 container with shared staging volume and execute FULL + 2 LOG round-trip
+        run: |
+          set -euo pipefail
+          WORKDIR="$(mktemp -d)"
+          mkdir -p "${WORKDIR}/data/staging" "${WORKDIR}/nas" "${WORKDIR}/restore-out"
+          chmod -R 0777 "${WORKDIR}"
+
+          docker run -d --name db2worm-ci-mssql \
+            -e ACCEPT_EULA=Y \
+            -e MSSQL_PID=Developer \
+            -e MSSQL_SA_PASSWORD="${DB2WORM_MSSQL_PASSWORD}" \
+            -p 127.0.0.1:1433:1433 \
+            -v "${WORKDIR}/data/staging:/var/opt/mssql/staging" \
+            -v "${WORKDIR}/restore-out:/var/opt/mssql/restore" \
+            mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04
+
+          trap 'docker rm -f db2worm-ci-mssql || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q "SELECT 1" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+
+          # Create FULL-recovery DB with baseline row
+          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \
+            "CREATE DATABASE IntegrationDB; ALTER DATABASE IntegrationDB SET RECOVERY FULL; CREATE TABLE IntegrationDB.dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64)); INSERT INTO IntegrationDB.dbo.Items VALUES (1, N'full-row');"
+
+          cat > "${WORKDIR}/db2worm.toml" <<EOF
+          bind_addr = "127.0.0.1:8742"
+          locale = "en"
+          theme = "light"
+          data_dir = "${WORKDIR}/data"
+          mode = "production"
+          encrypt_archives = true
+          recovery_key_confirmed = true
+          network_profile = "offline_lan"
+
+          [storage]
+          target_id = "ci-local"
+          vendor_profile = "local_usb_offline"
+          local_path = "${WORKDIR}/nas"
+          subdir = "DB2WORM"
+          quota_gb = 100
+          retention_days = 35
+          worm_lock_days = 0
+
+          [[databases]]
+          name = "IntegrationDB"
+          engine = "mssql"
+          host = "127.0.0.1"
+          port = 1433
+          username = "sa"
+          password_env = "DB2WORM_MSSQL_PASSWORD"
+          trust_server_certificate = true
+          sql_server_staging_dir = "/var/opt/mssql/staging"
+          enabled = true
+
+          [schedule]
+          full_hour_utc = 1
+          full_minute_utc = 5
+          diff_start_hour_utc = 5
+          diff_end_hour_utc = 21
+          diff_interval_hours = 4
+          diff_minute_utc = 5
+          log_interval_minutes = 10
+          log_offset_minute = 5
+          restore_test_weekday = 7
+          restore_test_hour_utc = 6
+          restore_test_minute_utc = 5
+
+          [notify]
+          reminder_hours = 6
+          EOF
+
+          ./target/debug/db2wormd doctor --config "${WORKDIR}/db2worm.toml"
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action full
+
+          # Row 2 -> LOG 1
+          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \
+            "INSERT INTO IntegrationDB.dbo.Items VALUES (2, N'log1-row');"
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action log
+
+          # Row 3 -> LOG 2
+          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \
+            "INSERT INTO IntegrationDB.dbo.Items VALUES (3, N'log2-row');"
+          ./target/debug/db2wormd run-once --config "${WORKDIR}/db2worm.toml" --action log
+
+          # Independent NAS audit (verifies SHA-256 + unbroken FULL -> LOG1 -> LOG2 LSN chain!)
+          ./target/debug/db2worm-watch \
+            --backup-root "${WORKDIR}/nas/DB2WORM" \
+            --state-dir "${WORKDIR}/watch-state" \
+            --required-dbs "IntegrationDB:mssql:full,log" \
+            --interval-secs 0
+
+          # Portable zero-SQLite prepare -> verify 3 native files extracted in isolated step dirs
+          ./target/debug/db2worm-restore prepare \
+            --local-path "${WORKDIR}/nas" \
+            --subdir DB2WORM \
+            --database IntegrationDB \
+            --output-dir "${WORKDIR}/restore-out" \
+            --relocate-data-dir /var/opt/mssql/data
+
+          # Rewrite host prefix to container mount path and execute real RESTORE + DBCC CHECKDB!
+          sed -i "s|${WORKDIR}/restore-out|/var/opt/mssql/restore|g" "${WORKDIR}/restore-out/restore_IntegrationDB.sql"
+          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -i /var/opt/mssql/restore/restore_IntegrationDB.sql
+
+          COUNT="$(docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM IntegrationDB_RestoreTest.dbo.Items;")"
+          test "${COUNT}" = "3"
+          echo "MS SQL 2022 FULL + 2xLOG + SQLite-free restore + DBCC CHECKDB + 3-row assertion PASSED"

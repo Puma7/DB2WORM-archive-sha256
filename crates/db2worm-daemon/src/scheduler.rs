@@ -17,7 +17,29 @@ pub enum ScheduledAction {
     RestoreTest,
 }
 
+/// Enforces the OperatingMode invariant across CLI `run-once`, scheduler, and Web UI (#25):
+/// in `Test` mode, ONLY `FullCopyOnly` and `RestoreTest` are permitted (never regular FULL/DIFF/LOG!).
+pub const fn validate_action_for_mode(
+    mode: OperatingMode,
+    action: ScheduledAction,
+) -> Result<(), &'static str> {
+    match (mode, action) {
+        (OperatingMode::Test, ScheduledAction::FullRegular) => {
+            Err("Regular FULL backups are blocked in Test mode (use COPY_ONLY or run cutover)")
+        }
+        (OperatingMode::Test, ScheduledAction::Diff) => {
+            Err("DIFF backups are blocked in Test mode to protect competing backup tools")
+        }
+        (OperatingMode::Test, ScheduledAction::Log) => Err(
+            "LOG backups are blocked in Test mode to avoid breaking a competing backup tool's log chain",
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Pure, deterministic UTC schedule evaluator (immune to DST jumps).
+/// Uses full minute-of-day arithmetic so 45-min / 90-min LOG intervals never reset hourly (#13),
+/// and supports overnight DIFF windows across midnight (`start > end`, #68).
 #[must_use]
 pub fn due_actions_at(
     cfg: &ScheduleConfig,
@@ -37,16 +59,24 @@ pub fn due_actions_at(
     }
 
     if mode == OperatingMode::Production {
-        if hour >= cfg.diff_start_hour_utc
-            && hour <= cfg.diff_end_hour_utc
-            && (hour - cfg.diff_start_hour_utc).is_multiple_of(cfg.diff_interval_hours)
+        let in_diff_window = if cfg.diff_start_hour_utc <= cfg.diff_end_hour_utc {
+            hour >= cfg.diff_start_hour_utc && hour <= cfg.diff_end_hour_utc
+        } else {
+            hour >= cfg.diff_start_hour_utc || hour <= cfg.diff_end_hour_utc
+        };
+        let hours_since_start = (hour + 24 - cfg.diff_start_hour_utc) % 24;
+        if in_diff_window
+            && cfg.diff_interval_hours > 0
+            && hours_since_start.is_multiple_of(cfg.diff_interval_hours)
             && minute == cfg.diff_minute_utc
         {
             actions.push(ScheduledAction::Diff);
         }
 
-        if minute >= cfg.log_offset_minute
-            && (minute - cfg.log_offset_minute).is_multiple_of(cfg.log_interval_minutes)
+        let minute_of_day = hour * 60 + minute;
+        if cfg.log_interval_minutes > 0
+            && minute_of_day >= cfg.log_offset_minute
+            && (minute_of_day - cfg.log_offset_minute).is_multiple_of(cfg.log_interval_minutes)
         {
             actions.push(ScheduledAction::Log);
         }
@@ -60,6 +90,53 @@ pub fn due_actions_at(
     }
 
     actions
+}
+
+/// Evaluates all coalesced scheduled slots across `(after_exclusive_utc, through_inclusive_utc]`
+/// at 1-minute resolution (capped at 24h) so long backups never silently drop intervening LOG slots (#13).
+#[must_use]
+pub fn due_actions_in_range(
+    cfg: &ScheduleConfig,
+    mode: OperatingMode,
+    after_exclusive_utc: DateTime<Utc>,
+    through_inclusive_utc: DateTime<Utc>,
+) -> Vec<ScheduledAction> {
+    if through_inclusive_utc <= after_exclusive_utc {
+        return Vec::new();
+    }
+    let start_min = after_exclusive_utc.timestamp().div_euclid(60) + 1;
+    let end_min = through_inclusive_utc.timestamp().div_euclid(60);
+    let capped_start = start_min.max(end_min - 1439);
+    let mut actions = Vec::new();
+    for m in capped_start..=end_min {
+        if let Some(ts) = DateTime::<Utc>::from_timestamp(m * 60, 0) {
+            for act in due_actions_at(cfg, mode, ts) {
+                if !actions.contains(&act) {
+                    actions.push(act);
+                }
+            }
+        }
+    }
+    actions
+}
+
+/// Computes the next scheduled UTC timestamp strictly after `after_utc` for `target` (#68).
+#[must_use]
+pub fn next_due_action_after(
+    cfg: &ScheduleConfig,
+    mode: OperatingMode,
+    target: ScheduledAction,
+    after_utc: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let start_min = after_utc.timestamp().div_euclid(60) + 1;
+    for offset in 0..(8 * 1440) {
+        if let Some(ts) = DateTime::<Utc>::from_timestamp((start_min + offset) * 60, 0)
+            && due_actions_at(cfg, mode, ts).contains(&target)
+        {
+            return Some(ts);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

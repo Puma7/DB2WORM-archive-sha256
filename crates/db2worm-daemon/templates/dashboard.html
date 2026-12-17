@@ -1,5 +1,10 @@
 {% extends "base.html" %}
 {% block content %}
+{% if !zero_db_warning.is_empty() %}
+<div class="card" style="border-left: 4px solid #b91c1c;">
+  <strong>{{ zero_db_warning }}</strong>
+</div>
+{% endif %}
 <div class="grid">
   <div class="card">
     <div class="kpi-label">{{ kpi_recoverable }}</div>
@@ -54,5 +59,8 @@
 <div class="card">
   <h3>{{ heading_nas_guidance }}</h3>
   <p>{{ nas_guidance }}</p>
+  {% if !next_runs_summary.is_empty() %}
+  <p class="muted" style="margin-top:0.5rem;">{{ next_runs_summary }}</p>
+  {% endif %}
 </div>
 {% endblock %}

@@ -823,8 +823,266 @@ async fn daemon_live_server_graceful_shutdown_and_health_check() {
     let exit = handle.await.unwrap();
     assert!(exit.is_ok(), "daemon exited with error: {exit:?}");
 
-    // Verify SQLite audit log recorded `daemon.start`
+    // Verify SQLite audit log recorded both `daemon.start` and `daemon.stop` (#62)
     let cat = CatalogStore::open(&cfg.data_dir.join("catalog.db")).unwrap();
     let events = cat.list_audit_events(Some("daemon.start"), 10).unwrap();
     assert_eq!(events.len(), 1);
+    let stops = cat.list_audit_events(Some("daemon.stop"), 10).unwrap();
+    assert_eq!(stops.len(), 1);
+
+    // Missing config file MUST fail closed instead of starting an empty silent daemon (#63)
+    let missing_cfg = dir.path().join("does-not-exist.toml");
+    let (_, missing_rx) = watch::channel(false);
+    let err = run_daemon_server(missing_cfg.clone(), OperationId::new(), missing_rx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not found"));
+    assert!(
+        !missing_cfg.exists(),
+        "missing config path must never be auto-created by serve"
+    );
+
+    // Non-loopback bind without DB2WORM_ADMIN_TOKEN MUST fail closed (#47)
+    let non_loopback_cfg_path = dir.path().join("public.toml");
+    let pub_cfg = DaemonConfig {
+        bind_addr: "0.0.0.0:8742".to_string(),
+        ..Default::default()
+    };
+    pub_cfg.save(&non_loopback_cfg_path).unwrap();
+    if std::env::var_os("DB2WORM_ADMIN_TOKEN").is_none() {
+        let (_, pub_rx) = watch::channel(false);
+        let pub_err = run_daemon_server(non_loopback_cfg_path, OperationId::new(), pub_rx)
+            .await
+            .unwrap_err();
+        assert!(pub_err.to_string().contains("DB2WORM_ADMIN_TOKEN"));
+    }
+}
+
+/// Regression drill for #20: failing an upload AFTER a native regular `BACKUP LOG` completes
+/// MUST preserve the `.trn` in staging + durable pending journal, and the next run MUST
+/// replay the pending segment idempotently before taking the next LOG so no LSN gap occurs!
+#[tokio::test]
+async fn chaos_interrupted_log_upload_persists_and_replays_without_lsn_gap() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use db2worm_core::{DiskGuardConfig, NetworkProfile};
+    use db2worm_daemon::{
+        BackupProducer, PipelineError, ProducedBackup, execute_backup_pipeline,
+        list_pending_uploads,
+    };
+    use db2worm_storage::{RemoteEntry, StorageBackend};
+
+    let Ok(sz_cfg) = SevenZipConfig::discover() else {
+        if std::env::var_os("CI").is_some() {
+            panic!("7-Zip binary must be installed in CI");
+        }
+        return;
+    };
+    let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+
+    struct FlakyBackend {
+        inner: LocalStorageBackend,
+        fail_writes: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for FlakyBackend {
+        async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+            self.inner.ensure_dir(rel_dir).await
+        }
+        async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+            self.inner.list_dir(rel_dir).await
+        }
+        async fn write_file_from_local(
+            &self,
+            local_path: &Path,
+            rel_dest: &str,
+        ) -> Result<u64, StorageError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(StorageError::Smb("simulated NAS disconnect".to_string()));
+            }
+            self.inner.write_file_from_local(local_path, rel_dest).await
+        }
+        async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(StorageError::Smb("simulated NAS disconnect".to_string()));
+            }
+            self.inner.write_bytes(rel_dest, data).await
+        }
+        async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+            self.inner.read_bytes(rel_path).await
+        }
+        async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+            self.inner.file_size(rel_path).await
+        }
+        async fn rename_no_replace(
+            &self,
+            from_rel: &str,
+            to_rel: &str,
+        ) -> Result<(), StorageError> {
+            self.inner.rename_no_replace(from_rel, to_rel).await
+        }
+        async fn overwrite_existing(
+            &self,
+            rel_path: &str,
+            data: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.overwrite_existing(rel_path, data).await
+        }
+        async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+            self.inner.delete_file(rel_path).await
+        }
+    }
+
+    struct SequentialLsnProducer {
+        seq: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BackupProducer for SequentialLsnProducer {
+        async fn produce_backup(
+            &self,
+            database_name: &str,
+            kind: BackupKind,
+            copy_only: bool,
+            staging_dir: &Path,
+        ) -> Result<ProducedBackup, PipelineError> {
+            let idx = self.seq.fetch_add(1, Ordering::SeqCst);
+            let now = Utc::now();
+            let (name, first, last, cp, db_lsn) = match (kind, idx) {
+                (BackupKind::Full, _) => ("db_full.bak", "100", "120", "100", "100"),
+                (BackupKind::Log, 1) => ("db_log1.trn", "120", "140", "100", "100"),
+                _ => ("db_log2.trn", "140", "160", "100", "100"),
+            };
+            let p = staging_dir.join(name);
+            let bytes = format!("PAYLOAD-{idx}-{first}-{last}").into_bytes();
+            fs::write(&p, &bytes)?;
+            Ok(ProducedBackup {
+                engine: DatabaseEngine::MsSql,
+                database_name: database_name.to_string(),
+                backup_kind: kind,
+                is_copy_only: copy_only,
+                local_file_path: p,
+                original_file_name: name.to_string(),
+                original_size_bytes: bytes.len() as u64,
+                sidecar_files: Vec::new(),
+                mssql_lsn: Some(MsSqlLsnMetadata {
+                    first_lsn: first.to_string(),
+                    last_lsn: last.to_string(),
+                    checkpoint_lsn: cp.to_string(),
+                    database_backup_lsn: db_lsn.to_string(),
+                    backup_set_guid: format!("guid-{idx}"),
+                    differential_base_guid: None,
+                    recovery_fork_id: "fork-1".to_string(),
+                    is_damaged: false,
+                    backup_start_utc: Some(now),
+                    backup_finish_utc: Some(now),
+                    server_utc_offset_minutes: Some(0),
+                    logical_files: Vec::new(),
+                }),
+                source_id: None,
+                pg_globals_status: None,
+            })
+        }
+    }
+
+    let work = tempdir().unwrap();
+    let nas_dir = work.path().join("nas");
+    let data_dir = work.path().join("data");
+    let backend = FlakyBackend {
+        inner: LocalStorageBackend::new(&nas_dir).unwrap(),
+        fail_writes: AtomicBool::new(false),
+    };
+    let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+    let producer = SequentialLsnProducer {
+        seq: AtomicUsize::new(0),
+    };
+    let pw = SecretString::new("Replay-Test-Secret-2026!".to_string());
+    let mut cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        network_profile: NetworkProfile::OfflineLan,
+        mode: OperatingMode::Production,
+        recovery_key_confirmed: true,
+        ..Default::default()
+    };
+    cfg.storage.local_path = Some(nas_dir.clone());
+    cfg.storage.smb_unc = None;
+    let dg = DiskGuardConfig {
+        full_reserve_bytes: 1024,
+        log_reserve_bytes: 1024,
+        ..Default::default()
+    };
+
+    // 1. Baseline FULL succeeds
+    execute_backup_pipeline(
+        &cfg,
+        &producer,
+        &archiver,
+        &backend,
+        &catalog,
+        "OrderDB",
+        BackupKind::Full,
+        false,
+        1024,
+        Some(&pw),
+        WormProtectionLevel::Configured,
+        &dg,
+    )
+    .await
+    .unwrap();
+
+    // 2. First regular LOG (LSN 120..140) succeeds natively, then upload FAILS!
+    backend.fail_writes.store(true, Ordering::SeqCst);
+    let err = execute_backup_pipeline(
+        &cfg,
+        &producer,
+        &archiver,
+        &backend,
+        &catalog,
+        "OrderDB",
+        BackupKind::Log,
+        false,
+        1024,
+        Some(&pw),
+        WormProtectionLevel::Configured,
+        &dg,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, PipelineError::Storage(_)));
+
+    // CRITICAL (#20): The `.trn` and pending record MUST still exist on disk!
+    let pending = list_pending_uploads(&data_dir, Some("OrderDB"));
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].local_native_path.is_file());
+
+    // 3. Connectivity returns -> next LOG run (LSN 140..160) MUST replay LOG1 first, then upload LOG2!
+    backend.fail_writes.store(false, Ordering::SeqCst);
+    execute_backup_pipeline(
+        &cfg,
+        &producer,
+        &archiver,
+        &backend,
+        &catalog,
+        "OrderDB",
+        BackupKind::Log,
+        false,
+        1024,
+        Some(&pw),
+        WormProtectionLevel::Configured,
+        &dg,
+    )
+    .await
+    .unwrap();
+    assert!(list_pending_uploads(&data_dir, Some("OrderDB")).is_empty());
+
+    // 4. Reconstruct from NAS -> FULL (100..120) + LOG1 (120..140) + LOG2 (140..160) form an unbroken chain!
+    let timelines = reconstruct_all_timelines(&backend, "DB2WORM")
+        .await
+        .unwrap();
+    assert_eq!(timelines.len(), 1);
+    assert_eq!(timelines[0].manifests.len(), 3);
+    let plan = build_mssql_plan_from_manifests(&timelines[0].manifests, None).unwrap();
+    assert_eq!(plan.steps.len(), 3);
 }

@@ -85,7 +85,7 @@ enum Commands {
         password_file: Option<PathBuf>,
         #[arg(long, default_value = "db2worm-poc")]
         subdir: String,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         require_encryption: bool,
         /// Optional wait time in seconds before running the active WORM overwrite/delete probe (omit to skip probe).
         #[arg(long)]
@@ -116,7 +116,7 @@ enum Commands {
         backup_db: Option<String>,
         #[arg(long)]
         staging_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         copy_only: bool,
     },
 
@@ -377,11 +377,13 @@ async fn run_test_smb(
         pg_globals_status: None,
     };
 
-    let outcome = upload_backup_atomic(&backend, &subdir, &local_file, &manifest).await?;
+    // Stage PoC probe strictly under `<subdir>/_worm_probes` so it never pollutes production DB directories (#56).
+    let probe_root = format!("{subdir}/_worm_probes");
+    let outcome = upload_backup_atomic(&backend, &probe_root, &local_file, &manifest).await?;
     info!(operation_id = %op_id, ?outcome, "Atomic SMB3 upload succeeded");
 
     let manifests =
-        reconstruct_manifests_in_dir(&backend, &format!("{subdir}/poc_db/FULL")).await?;
+        reconstruct_manifests_in_dir(&backend, &format!("{probe_root}/poc_db/FULL")).await?;
     info!(
         operation_id = %op_id,
         count = manifests.len(),
@@ -428,19 +430,22 @@ async fn run_test_mssql(
     .with_trust_server_certificate(trust_server_certificate);
 
     let mut client = MsSqlClient::connect(&cfg).await?;
-    let (banner, login, is_sysadmin) = client.server_banner().await?;
-    info!(operation_id = %op_id, login = %login, is_sysadmin, "Connected to SQL Server");
+    let (banner, _login, is_sysadmin) = client.server_banner().await?;
+    info!(operation_id = %op_id, is_sysadmin, "Connected to SQL Server");
     println!(
         "SQL Server:\n{}\n",
         banner.lines().next().unwrap_or(&banner)
     );
 
     let services = client.inspect_server_services().await?;
-    println!("SQL Services (actual service accounts):");
+    println!("SQL Services (account class):");
     for svc in &services {
         println!(
-            "  - {} | account={} | status={} | startup={}",
-            svc.service_name, svc.service_account, svc.status, svc.startup_type
+            "  - {} | account_class={} | status={} | startup={}",
+            svc.service_name,
+            svc.account_class(),
+            svc.status,
+            svc.startup_type
         );
     }
 
@@ -480,12 +485,13 @@ async fn run_test_mssql(
     if let Some(db_name) = backup_db {
         let dir = staging_dir.ok_or("--staging-dir is required when --backup-db is set")?;
         std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!(
+        let canonical_dir = std::fs::canonicalize(&dir)?;
+        let file = canonical_dir.join(format!(
             "{}_FULL_{}.bak",
             db2worm_core::sanitize_identifier(&db_name),
             BackupId::new()
         ));
-        let header = client
+        let res = client
             .backup_and_verify(
                 &db_name,
                 BackupKind::Full,
@@ -493,7 +499,10 @@ async fn run_test_mssql(
                 copy_only,
                 true,
             )
-            .await?;
+            .await;
+        // Always remove the temporary PoC staging `.bak` file after verification (#56).
+        let _ = std::fs::remove_file(&file);
+        let header = res?;
         println!("\nBackup + RESTORE VERIFYONLY + HEADERONLY OK:");
         println!("{}", serde_json::to_string_pretty(&header)?);
     }
@@ -556,7 +565,13 @@ async fn run_self_test(
     // 3. Atomic WORM-safe upload + active WORM probe
     let backend = LocalStorageBackend::new_simulated_worm(&nas)?;
     let probe = run_worm_probe(&backend, "DB2WORM", Duration::ZERO).await?;
-    assert_eq!(probe.detected_level, WormProtectionLevel::Configured);
+    if probe.detected_level != WormProtectionLevel::Configured {
+        return Err(format!(
+            "Simulated WORM probe failed: expected Configured, got {:?}",
+            probe.detected_level
+        )
+        .into());
+    }
 
     let manifest = BackupManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
