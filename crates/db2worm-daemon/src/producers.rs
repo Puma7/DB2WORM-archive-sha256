@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use db2worm_core::{
-    BackupKind, DatabaseEngine, MsSqlLogicalFile, PgGlobalsStatus, SecretString,
-    sanitize_identifier,
+    BackupKind, DatabaseEngine, DiskGuardConfig, MsSqlLogicalFile, PgGlobalsStatus, SecretString,
+    check_available_space, required_staging_bytes, sanitize_identifier,
 };
 use db2worm_db_mssql::{
     CheckDbReport, MsSqlBackupOptions, MsSqlClient, MsSqlConfig, MsSqlStepRecovery,
-    SqlCompressionArg, TargetDbState, build_mssql_restore_step_sql, evaluate_database_readiness,
+    SqlCompressionArg, TargetDbState, build_mssql_restore_step_sql_with_checksum,
+    evaluate_database_readiness,
 };
 use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, dump_database_and_verify, dump_globals_with_fallback,
@@ -34,6 +35,8 @@ pub struct ProducerExecutionOptions {
     pub before_backup_sql: Option<String>,
     pub after_backup_sql: Option<String>,
     pub secrets_data_dir: Option<PathBuf>,
+    pub estimated_db_bytes: u64,
+    pub disk_guard: DiskGuardConfig,
 }
 
 impl ProducerExecutionOptions {
@@ -53,6 +56,8 @@ impl ProducerExecutionOptions {
             before_backup_sql: None,
             after_backup_sql: None,
             secrets_data_dir: None,
+            estimated_db_bytes: 0,
+            disk_guard: DiskGuardConfig::default(),
         }
     }
 }
@@ -90,7 +95,20 @@ fn join_remote_server_path(base: &Path, child: &str) -> PathBuf {
         let trimmed = base_str.trim_end_matches('/');
         PathBuf::from(format!("{trimmed}/{child}"))
     } else {
-        base.join(child)
+        // Always emit Windows `\` separator for non-POSIX targets even when daemon runs on Linux (#114).
+        let trimmed = base_str.trim_end_matches(['\\', '/']);
+        PathBuf::from(format!(r"{trimmed}\{child}"))
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(local)
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -199,6 +217,7 @@ impl BackupProducer for MsSqlBackupProducer {
             PipelineError::Producer(format!("MS SQL discover_databases failed: {e}"))
         })?;
         let mut effective_kind = backup_kind;
+        let mut effective_copy_only = copy_only;
         if let Some(db_info) = dbs
             .iter()
             .find(|d| d.name.eq_ignore_ascii_case(database_name))
@@ -257,9 +276,31 @@ impl BackupProducer for MsSqlBackupProducer {
                         warn!(
                             database = database_name,
                             foreign_count = foreign.len(),
-                            "Broken backup chain detected; auto-upgrading backup tier to FULL per broken_chain_behavior = make_full_backup (#89)"
+                            "Broken backup chain detected; auto-upgrading backup tier to regular FULL per broken_chain_behavior = make_full_backup (#89, #114)"
                         );
                         effective_kind = BackupKind::Full;
+                        // Upgraded FULL MUST be a real base anchor, not COPY_ONLY (#114)!
+                        effective_copy_only = false;
+                        // Re-check DiskGuard for full-database staging space BEFORE taking the upgraded FULL (#114)!
+                        let full_required = required_staging_bytes(
+                            self.options.estimated_db_bytes,
+                            BackupKind::Full,
+                            &self.options.disk_guard,
+                        );
+                        if let Err(err) = check_available_space(&daemon_dir, full_required) {
+                            return match err {
+                                db2worm_core::CoreError::InsufficientDiskSpace {
+                                    mount,
+                                    available_bytes,
+                                    required_bytes,
+                                } => Err(PipelineError::InsufficientStagingDisk {
+                                    mount,
+                                    available: available_bytes,
+                                    required: required_bytes,
+                                }),
+                                other => Err(PipelineError::Core(other)),
+                            };
+                        }
                     }
                 },
                 Ok(_) => {}
@@ -310,7 +351,7 @@ impl BackupProducer for MsSqlBackupProducer {
                 effective_kind,
                 &server_out_str,
                 MsSqlBackupOptions {
-                    copy_only,
+                    copy_only: effective_copy_only,
                     compression: sql_comp,
                     checksum: self.options.checksum,
                     verify_after_backup: self.options.verify_after_backup,
@@ -318,22 +359,6 @@ impl BackupProducer for MsSqlBackupProducer {
             )
             .await
             .map_err(|e| PipelineError::Producer(format!("MS SQL backup/verify failed: {e}")))?;
-
-        // Optional After-Backup SQL script (#89)
-        if let Some(ref post_sql) = self.options.after_backup_sql
-            && !post_sql.trim().is_empty()
-        {
-            let scoped_sql = format!(
-                "USE {};\n{}",
-                db2worm_db_mssql::quote_ident(database_name)
-                    .map_err(|e| PipelineError::Producer(e.to_string()))?,
-                post_sql
-            );
-            client
-                .execute_sql_batch(&scoped_sql)
-                .await
-                .map_err(|e| PipelineError::Producer(format!("After-backup SQL failed: {e}")))?;
-        }
 
         let original_size_bytes = std::fs::metadata(&daemon_file_path)
             .map_err(|e| {
@@ -358,6 +383,31 @@ impl BackupProducer for MsSqlBackupProducer {
             source_id: Some(build_source_id(&self.target, database_name)),
             pg_globals_status: None,
         })
+    }
+
+    /// Executes optional After-Backup SQL ONLY after the native backup is durably published/journaled
+    /// so a post-backup SQL error can NEVER delete an already-truncated regular `.trn` (#114)!
+    async fn run_after_backup_hook(&self, database_name: &str) -> Result<(), PipelineError> {
+        let Some(ref post_sql) = self.options.after_backup_sql else {
+            return Ok(());
+        };
+        if post_sql.trim().is_empty() {
+            return Ok(());
+        }
+        let cfg = self.build_client_config()?;
+        let mut client = MsSqlClient::connect(&cfg).await.map_err(|e| {
+            PipelineError::Producer(format!("MS SQL connect for after-backup SQL failed: {e}"))
+        })?;
+        let scoped_sql = format!(
+            "USE {};\n{}",
+            db2worm_db_mssql::quote_ident(database_name)
+                .map_err(|e| PipelineError::Producer(e.to_string()))?,
+            post_sql
+        );
+        client
+            .execute_sql_batch(&scoped_sql)
+            .await
+            .map_err(|e| PipelineError::Producer(format!("After-backup SQL failed: {e}")))
     }
 }
 
@@ -550,15 +600,21 @@ pub fn build_producer_with_options(
 
 /// Live MS SQL / PostgreSQL executor powering automated Warm-Standby mirroring,
 /// isolated `DBCC CHECKDB` verification, and Emergency Failover (`WITH RECOVERY`).
+/// Pools a single reused `MsSqlClient` across all steps of a cycle to avoid opening 50+ TCP/TLS sessions (#113).
 pub struct LiveStandbyExecutor {
     conn: DbmsConnectionConfig,
     data_dir: PathBuf,
+    mssql_pool: tokio::sync::Mutex<Option<MsSqlClient>>,
 }
 
 impl LiveStandbyExecutor {
     #[must_use]
     pub fn new(conn: DbmsConnectionConfig, data_dir: PathBuf) -> Self {
-        Self { conn, data_dir }
+        Self {
+            conn,
+            data_dir,
+            mssql_pool: tokio::sync::Mutex::new(None),
+        }
     }
 
     fn build_mssql_config(&self) -> Result<MsSqlConfig, String> {
@@ -595,110 +651,187 @@ impl LiveStandbyExecutor {
             .await
             .map_err(|e| format!("MS SQL standby connect to '{}' failed: {e}", self.conn.name))
     }
+
+    async fn take_or_connect_mssql(&self) -> Result<(MsSqlClient, bool), String> {
+        let existing = self.mssql_pool.lock().await.take();
+        if let Some(client) = existing {
+            return Ok((client, true));
+        }
+        Ok((self.connect_mssql().await?, false))
+    }
+
+    async fn return_mssql(&self, client: MsSqlClient) {
+        *self.mssql_pool.lock().await = Some(client);
+    }
 }
 
 #[async_trait]
 impl StandbyTargetExecutor for LiveStandbyExecutor {
     async fn query_mssql_db_state(&self, db_name: &str) -> Result<TargetDbState, String> {
-        let mut client = self.connect_mssql().await?;
-        client
-            .query_database_state(db_name)
-            .await
-            .map_err(|e| e.to_string())
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.query_database_state(db_name).await {
+            Ok(state) => {
+                self.return_mssql(client).await;
+                Ok(state)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .query_database_state(db_name)
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
-        let mut client = self.connect_mssql().await?;
-        client
-            .query_default_data_paths()
-            .await
-            .map_err(|e| e.to_string())
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.query_default_data_paths().await {
+            Ok(dirs) => {
+                self.return_mssql(client).await;
+                Ok(dirs)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .query_default_data_paths()
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     async fn read_mssql_filelist(
         &self,
         server_backup_path: &str,
     ) -> Result<Vec<MsSqlLogicalFile>, String> {
-        let mut client = self.connect_mssql().await?;
-        client
-            .read_backup_filelist(server_backup_path)
-            .await
-            .map_err(|e| e.to_string())
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        match client.read_backup_filelist(server_backup_path).await {
+            Ok(files) => {
+                self.return_mssql(client).await;
+                Ok(files)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect_mssql().await?;
+                let res = fresh
+                    .read_backup_filelist(server_backup_path)
+                    .await
+                    .map_err(|e| e.to_string());
+                if res.is_ok() {
+                    self.return_mssql(fresh).await;
+                }
+                res
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
-        let mut client = self.connect_mssql().await?;
-        client
+        let (mut client, _) = self.take_or_connect_mssql().await?;
+        let res = client
             .disconnect_database_sessions(db_name)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        if res.is_ok() {
+            self.return_mssql(client).await;
+        }
+        res
     }
 
     async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
-        let mut client = self.connect_mssql().await?;
-        client
+        let (mut client, _) = self.take_or_connect_mssql().await?;
+        let res = client
             .execute_sql_batch(sql)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        if res.is_ok() {
+            self.return_mssql(client).await;
+        }
+        res
     }
 
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
-        let mut client = self.connect_mssql().await?;
-        client.run_checkdb(db_name).await.map_err(|e| e.to_string())
+        let (mut client, _) = self.take_or_connect_mssql().await?;
+        let res = client.run_checkdb(db_name).await.map_err(|e| e.to_string());
+        if res.is_ok() {
+            self.return_mssql(client).await;
+        }
+        res
     }
 
     async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String> {
-        let mut client = self.connect_mssql().await?;
-        client
+        let (mut client, _) = self.take_or_connect_mssql().await?;
+        let res = client
             .drop_database_if_exists(db_name)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        if res.is_ok() {
+            self.return_mssql(client).await;
+        }
+        res
     }
 
     async fn promote_mssql_database(&self, db_name: &str) -> Result<(), String> {
-        let mut client = self.connect_mssql().await?;
-        client
+        let (mut client, _) = self.take_or_connect_mssql().await?;
+        let res = client
             .promote_standby_database(db_name)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        if res.is_ok() {
+            self.return_mssql(client).await;
+        }
+        res
     }
 
     fn translate_mssql_backup_path(&self, daemon_local_path: &Path, work_dir: &Path) -> String {
-        let abs_local = if daemon_local_path.is_absolute() {
+        let abs_local = strip_verbatim_prefix(&if daemon_local_path.is_absolute() {
             daemon_local_path.to_path_buf()
         } else {
             std::env::current_dir()
                 .map(|c| c.join(daemon_local_path))
                 .unwrap_or_else(|_| daemon_local_path.to_path_buf())
-        };
+        });
         let Some(ref server_root) = self.conn.sql_server_staging_dir else {
             return abs_local.to_string_lossy().into_owned();
         };
-        let abs_work = if work_dir.is_absolute() {
+        let abs_work = strip_verbatim_prefix(&if work_dir.is_absolute() {
             work_dir.to_path_buf()
         } else {
             std::env::current_dir()
                 .map(|c| c.join(work_dir))
                 .unwrap_or_else(|_| work_dir.to_path_buf())
-        };
+        });
         let op_leaf = abs_work
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("standby");
-        let rel = abs_local
-            .strip_prefix(&abs_work)
-            .unwrap_or(&abs_local)
-            .to_string_lossy();
+        let rel_cow = match abs_local.strip_prefix(&abs_work) {
+            Ok(stripped) => stripped.to_string_lossy().into_owned(),
+            Err(_) => abs_local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "backup.bak".to_string()),
+        };
         let root_str = server_root.to_string_lossy();
         if root_str.starts_with('/') {
-            let clean_rel = rel.replace('\\', "/");
+            let clean_rel = rel_cow.replace('\\', "/");
             format!(
                 "{}/{op_leaf}/{}",
                 root_str.trim_end_matches('/'),
                 clean_rel.trim_start_matches('/')
             )
         } else {
-            let clean_rel = rel.replace('/', "\\");
+            let clean_rel = rel_cow.replace('/', "\\");
             format!(
                 "{}\\{op_leaf}\\{}",
                 root_str.trim_end_matches(['\\', '/']),
@@ -750,11 +883,19 @@ impl LiveDbRestoreVerifier {
 
 #[async_trait]
 impl LiveRestoreVerifier for LiveDbRestoreVerifier {
+    fn staging_work_parent(&self, data_dir: &Path) -> PathBuf {
+        if self.executor.conn.sql_server_staging_dir.is_some() {
+            data_dir.join("staging")
+        } else {
+            data_dir.join("restore_tests")
+        }
+    }
+
     async fn verify_mssql_restore(
         &self,
         target_db: &str,
         steps: &[(BackupKind, String)],
-        _script_sql: &str,
+        script_sql: &str,
     ) -> Result<String, PipelineError> {
         if steps.is_empty() {
             return Err(PipelineError::Producer(
@@ -765,14 +906,34 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
             .parent()
             .and_then(Path::parent)
             .unwrap_or_else(|| Path::new("."));
-        let (data_dir, log_dir) = if let Some(ref reloc) = self.relocate_data_dir {
+        let (data_dir, log_dir) = if let Some(ref reloc) = self.relocate_data_dir
+            && !reloc.to_string_lossy().trim().is_empty()
+        {
             let s = reloc.to_string_lossy().trim().to_string();
             (s.clone(), s)
         } else {
-            self.executor
+            let (d, l) = self
+                .executor
                 .query_mssql_default_dirs()
                 .await
-                .unwrap_or_else(|_| (r"C:\SQLRestore".to_string(), r"C:\SQLRestore".to_string()))
+                .map_err(|e| {
+                    PipelineError::Producer(format!(
+                        "Cannot run live MS SQL restore test: failed querying InstanceDefaultDataPath (configure relocate_data_dir): {e}"
+                    ))
+                })?;
+            let d_clean = d.trim().to_string();
+            if d_clean.is_empty() {
+                return Err(PipelineError::Producer(
+                    "Cannot run live MS SQL restore test: target SQL Server InstanceDefaultDataPath is empty and relocate_data_dir is not configured — refusing restore without WITH MOVE (#114)"
+                        .to_string(),
+                ));
+            }
+            let l_clean = if l.trim().is_empty() {
+                d_clean.clone()
+            } else {
+                l.trim().to_string()
+            };
+            (d_clean, l_clean)
         };
         let first_server = self
             .executor
@@ -782,17 +943,29 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
             .read_mssql_filelist(&first_server)
             .await
             .map_err(PipelineError::Producer)?;
+        crate::standby::validate_mssql_relocated_moves(
+            target_db,
+            &logical_files,
+            &data_dir,
+            &log_dir,
+        )
+        .map_err(PipelineError::Producer)?;
 
+        // Drop any stale test DB before restoring (propagating errors) and pass `allow_replace = false` (#114).
         if self
             .executor
             .query_mssql_db_state(target_db)
             .await
-            .unwrap_or(TargetDbState::NotFound)
+            .map_err(PipelineError::Producer)?
             != TargetDbState::NotFound
         {
-            let _ = self.executor.drop_mssql_database(target_db).await;
+            self.executor
+                .drop_mssql_database(target_db)
+                .await
+                .map_err(PipelineError::Producer)?;
         }
 
+        let use_checksum = script_sql.contains("CHECKSUM");
         let inner = async {
             for (idx, (kind, local_path)) in steps.iter().enumerate() {
                 let is_first = idx == 0;
@@ -805,12 +978,13 @@ impl LiveRestoreVerifier for LiveDbRestoreVerifier {
                 let server_path = self
                     .executor
                     .translate_mssql_backup_path(Path::new(local_path), work_root);
-                let sql = build_mssql_restore_step_sql(
+                let sql = build_mssql_restore_step_sql_with_checksum(
                     target_db,
                     *kind,
                     &server_path,
                     &recovery,
-                    is_first,
+                    false,
+                    use_checksum,
                     if is_first {
                         logical_files.as_slice()
                     } else {

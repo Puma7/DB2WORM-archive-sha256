@@ -129,6 +129,10 @@ pub struct MsSqlRestoreScriptOptions<'a> {
     /// Emit `CHECKSUM` on `RESTORE` statements (`true` by default; set `false` for backups taken
     /// with `checksum = false` to avoid SQL Server Msg 3187, #122).
     pub use_checksum: bool,
+    /// When `true` (used for dedicated standby preview scripts where `overwrite_existing = false`
+    /// means "restore only if target DB does not exist yet"), allow non-`_RestoreTest` names without
+    /// emitting `WITH REPLACE` (#113).
+    pub skip_restore_test_suffix_guard: bool,
 }
 
 impl Default for MsSqlRestoreScriptOptions<'_> {
@@ -141,6 +145,7 @@ impl Default for MsSqlRestoreScriptOptions<'_> {
             relocate_data_dir: None,
             recovery_clause: MsSqlRecoveryClause::Recovery,
             use_checksum: true,
+            skip_restore_test_suffix_guard: false,
         }
     }
 }
@@ -548,7 +553,10 @@ pub fn generate_mssql_restore_script_with_options(
     if steps.is_empty() {
         return Err(RestoreError::NoManifestsFound(target_db_name.to_string()));
     }
-    if !opts.allow_overwrite && !target_db_name.ends_with("_RestoreTest") {
+    if !opts.allow_overwrite
+        && !opts.skip_restore_test_suffix_guard
+        && !target_db_name.ends_with("_RestoreTest")
+    {
         return Err(RestoreError::UnsafeTargetName(target_db_name.to_string()));
     }
 
@@ -792,7 +800,11 @@ pub async fn stage_and_decrypt_postgres_dump_with_options(
 }
 
 /// Validates a PostgreSQL restore target DB name (rejects leading `-`, control chars, unsafe chars, #48).
-fn validate_pg_target_db(target_db_name: &str, allow_overwrite: bool) -> Result<(), RestoreError> {
+fn validate_pg_target_db(
+    target_db_name: &str,
+    allow_overwrite: bool,
+    skip_restore_test_suffix_guard: bool,
+) -> Result<(), RestoreError> {
     if target_db_name.is_empty()
         || target_db_name.starts_with('-')
         || !target_db_name
@@ -801,7 +813,10 @@ fn validate_pg_target_db(target_db_name: &str, allow_overwrite: bool) -> Result<
     {
         return Err(RestoreError::InvalidTargetName(target_db_name.to_string()));
     }
-    if !allow_overwrite && !target_db_name.ends_with("_RestoreTest") {
+    if !allow_overwrite
+        && !skip_restore_test_suffix_guard
+        && !target_db_name.ends_with("_RestoreTest")
+    {
         return Err(RestoreError::UnsafeTargetName(target_db_name.to_string()));
     }
     Ok(())
@@ -815,7 +830,29 @@ pub fn generate_postgres_restore_script(
     dump_path: &str,
     globals_path: Option<&str>,
 ) -> Result<String, RestoreError> {
-    validate_pg_target_db(target_db_name, allow_overwrite)?;
+    generate_postgres_restore_script_with_options(
+        target_db_name,
+        allow_overwrite,
+        false,
+        dump_path,
+        globals_path,
+    )
+}
+
+/// Extended PostgreSQL restore script generator allowing non-`_RestoreTest` standby target previews
+/// without emitting `dropdb` when `allow_overwrite = false` (#113).
+pub fn generate_postgres_restore_script_with_options(
+    target_db_name: &str,
+    allow_overwrite: bool,
+    skip_restore_test_suffix_guard: bool,
+    dump_path: &str,
+    globals_path: Option<&str>,
+) -> Result<String, RestoreError> {
+    validate_pg_target_db(
+        target_db_name,
+        allow_overwrite,
+        skip_restore_test_suffix_guard,
+    )?;
     let q_db = shell_quote_safe(target_db_name)?;
     let q_dump = shell_quote_safe(dump_path)?;
 
@@ -853,7 +890,7 @@ pub fn generate_postgres_restore_powershell_script(
     dump_path: &str,
     globals_path: Option<&str>,
 ) -> Result<String, RestoreError> {
-    validate_pg_target_db(target_db_name, allow_overwrite)?;
+    validate_pg_target_db(target_db_name, allow_overwrite, false)?;
     let q_db = ps_quote_safe(target_db_name)?;
     let q_dump = ps_quote_safe(dump_path)?;
 

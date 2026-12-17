@@ -446,6 +446,35 @@ impl DaemonConfig {
                 )));
             }
         }
+        if let Some(ref smtp) = self.notify.smtp {
+            if smtp.host.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.host must not be empty".to_string(),
+                ));
+            }
+            if smtp.port == 0 {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.port must be 1..=65535".to_string(),
+                ));
+            }
+            if smtp.from.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.from must not be empty".to_string(),
+                ));
+            }
+            if !smtp.to.iter().any(|r| !r.trim().is_empty()) {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.to must contain at least one non-empty recipient".to_string(),
+                ));
+            }
+            if smtp.tls_mode == db2worm_notify::SmtpTlsMode::None
+                && !smtp.username.trim().is_empty()
+            {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.tls_mode = none cannot be combined with SMTP authentication username (use start_tls or implicit_tls)".to_string(),
+                ));
+            }
+        }
         validate_multi_server_config(
             &self.server,
             &self.connections,

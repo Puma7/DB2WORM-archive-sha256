@@ -7,8 +7,8 @@ pub use channels::{
     redact_url_for_log, resolve_smtp_tls_mode, validate_notification_url,
 };
 pub use dedup::{
-    AlertDecision, AlertState, DEFAULT_REMINDER_HOURS, ProblemKey, ScopedIncident,
-    diff_max_age_minutes, diff_max_age_minutes_in_window, evaluate_alert_state,
+    AlertDecision, AlertState, DEFAULT_REMINDER_HOURS, MAX_REMINDER_HOURS, ProblemKey,
+    ScopedIncident, diff_max_age_minutes, diff_max_age_minutes_in_window, evaluate_alert_state,
     fingerprint_problem_keys, fingerprint_problems, non_empty_parent, plan_alert_transition,
     plan_scoped_alert_transition,
 };
@@ -41,18 +41,35 @@ mod tests {
         let second = evaluate_alert_state(&mut state, &p2, 6, t0 + Duration::hours(1));
         assert_eq!(second, AlertDecision::SuppressDuplicate);
 
-        // ULID staging paths, compact timestamps & 20-char RFC3339 timestamps MUST deduplicate cleanly (#69)!
+        // ULID staging paths, compact timestamps & full RFC3339 (+00:00 / fractional) timestamps MUST deduplicate cleanly (#69, #118)!
         let u1 = db2worm_core::OperationId::new();
         let u2 = db2worm_core::OperationId::new();
         let ulid_msg1 = vec![format!(
-            "Cannot open backup device 'C:\\data\\staging\\{u1}\\eazy_LOG_20261217T101500Z_{u1}.trn' at 2026-12-17T10:15:00Z"
+            "Cannot open backup device 'C:\\data\\staging\\{u1}\\eazy_LOG_20261217T101500Z_{u1}.trn' at 2026-12-17T10:15:00+00:00 and 2026-12-17T10:15:00.123456Z"
         )];
         let ulid_msg2 = vec![format!(
-            "Cannot open backup device 'C:\\data\\staging\\{u2}\\eazy_LOG_20261217T102500Z_{u2}.trn' at 2026-12-17T10:25:00Z"
+            "Cannot open backup device 'C:\\data\\staging\\{u2}\\eazy_LOG_20261217T102500Z_{u2}.trn' at 2026-12-17T10:25:00+02:00 and 2026-12-17T10:25:00.999999Z"
         )];
         assert_eq!(
             fingerprint_problems(&ulid_msg1),
             fingerprint_problems(&ulid_msg2)
+        );
+        // Duplicate normalized problem lines MUST collapse via dedup (#118)
+        assert_eq!(
+            fingerprint_problems(&[
+                "Timeout after 10 sec".to_string(),
+                "Timeout after 25 sec".to_string(),
+            ]),
+            fingerprint_problems(&["Timeout after 99 sec".to_string()])
+        );
+        // Malformed compact-length timestamps with letters MUST NOT collapse with valid compact timestamps
+        assert_ne!(
+            fingerprint_problems(&["2026121aT101500Z".to_string()]),
+            fingerprint_problems(&["2026121bT101500Z".to_string()])
+        );
+        assert_ne!(
+            fingerprint_problems(&["20261217T10150aZ".to_string()]),
+            fingerprint_problems(&["20261217T10150bZ".to_string()])
         );
         // Non-ULID 26-char tokens (no digit, no uppercase, non-alnum) & 25-char tokens must NOT collapse with ULIDs
         for non_ulid in [
@@ -161,6 +178,22 @@ mod tests {
             ),
             AlertDecision::SuppressDuplicate
         );
+        // Huge reminder_hours clamps to MAX_REMINDER_HOURS without panicking (#118)
+        assert_eq!(
+            evaluate_alert_state(&mut state, &p2, i64::MAX, t0 + Duration::hours(1)),
+            AlertDecision::SuppressDuplicate
+        );
+        // Backward clock skew within reminder window suppresses; huge backward jump fires reminder (#118)
+        assert_eq!(
+            evaluate_alert_state(&mut state, &p2, 6, t0 - Duration::minutes(30)),
+            AlertDecision::SuppressDuplicate
+        );
+        assert!(matches!(
+            evaluate_alert_state(&mut state, &p2, 6, t0 - Duration::hours(7)),
+            AlertDecision::SendReminder { .. }
+        ));
+        // Restore last_notified_utc back to t0 for the forward boundary check
+        state.last_notified_utc = Some(t0);
         // After 6 hours -> send reminder!
         let third = evaluate_alert_state(&mut state, &p2, 6, t0 + Duration::hours(6));
         assert!(matches!(third, AlertDecision::SendReminder { .. }));
@@ -254,13 +287,28 @@ mod tests {
         assert!(
             validate_notification_url("https://169.254.169.254/latest/meta-data", true).is_err()
         );
-        // IPv4-mapped IPv6 metadata & loopback bypasses MUST be rejected (#92)!
-        assert!(
-            validate_notification_url("https://[::ffff:169.254.169.254]/latest/meta-data", true)
-                .is_err()
-        );
+        // IPv4-mapped, IPv4-compatible, NAT64, AWS IPv6 IMDS, Alibaba IMDS, 0.0.0.0/8, multicast & broadcast MUST be rejected (#92, #118)!
+        for forbidden_url in [
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://[::169.254.169.254]/latest/meta-data",
+            "https://[64:ff9b::169.254.169.254]/latest/meta-data",
+            "https://[64:ff9b:1::169.254.169.254]/latest/meta-data",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://100.100.100.200/latest/meta-data",
+            "https://0.0.0.1/hook",
+            "https://224.0.0.1/hook",
+            "https://255.255.255.255/hook",
+            "https://[ff02::1]/hook",
+            "https://[fe80::1]/hook",
+        ] {
+            assert!(
+                validate_notification_url(forbidden_url, true).is_err(),
+                "expected SSRF block for {forbidden_url}"
+            );
+        }
         assert!(validate_notification_url("https://[::ffff:127.0.0.1]/hook", false).is_err());
         assert!(validate_notification_url("http://[::ffff:127.0.0.1]:8080/hook", true).is_ok());
+        assert!(validate_notification_url("https://[64:ff9b::127.0.0.1]/hook", false).is_err());
         assert!(validate_notification_url("https://localhost./hook", false).is_err());
         assert!(validate_notification_url("https://sub.localhost/hook", false).is_err());
         assert!(
@@ -347,6 +395,77 @@ mod tests {
         let r2 = wh_notifier.dispatch_report(&msg).await;
         assert!(r2.all_succeeded());
         assert_eq!(r2.delivered_count, 1);
+
+        // SMTP hardening regressions (#118): empty `to` reports has_alert_channels=false & errors on dispatch,
+        // cleartext SmtpTlsMode::None rejects auth credentials, and metadata SMTP host is blocked!
+        let empty_to_smtp = Notifier::new(NotifyConfig {
+            smtp: Some(SmtpConfig {
+                host: "127.0.0.1".to_string(),
+                port: 25,
+                username: String::new(),
+                password: None,
+                from: "ops@example.com".to_string(),
+                to: vec!["  ".to_string()],
+                tls_mode: SmtpTlsMode::None,
+            }),
+            allow_insecure_local_urls: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!empty_to_smtp.has_alert_channels());
+        let r_empty = empty_to_smtp.dispatch_report(&msg).await;
+        assert!(!r_empty.all_succeeded());
+        assert!(
+            r_empty.errors[0]
+                .to_string()
+                .contains("no non-empty recipient")
+        );
+
+        let cleartext_auth_smtp = Notifier::new(NotifyConfig {
+            smtp: Some(SmtpConfig {
+                host: "127.0.0.1".to_string(),
+                port: 25,
+                username: "mailer".to_string(),
+                password: Some(db2worm_core::SecretString::new("super-secret")),
+                from: "ops@example.com".to_string(),
+                to: vec!["admin@example.com".to_string()],
+                tls_mode: SmtpTlsMode::None,
+            }),
+            allow_insecure_local_urls: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cleartext_auth_smtp.has_alert_channels());
+        let r_clear = cleartext_auth_smtp.dispatch_report(&msg).await;
+        assert!(!r_clear.all_succeeded());
+        assert!(r_clear.errors[0].to_string().contains("cleartext"));
+
+        let ssrf_smtp = Notifier::new(NotifyConfig {
+            smtp: Some(SmtpConfig {
+                host: "169.254.169.254".to_string(),
+                port: 25,
+                username: String::new(),
+                password: None,
+                from: "ops@example.com".to_string(),
+                to: vec!["admin@example.com".to_string()],
+                tls_mode: SmtpTlsMode::None,
+            }),
+            allow_insecure_local_urls: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let r_ssrf = ssrf_smtp.dispatch_report(&msg).await;
+        assert!(!r_ssrf.all_succeeded());
+        assert!(r_ssrf.errors[0].to_string().contains("SMTP host rejected"));
+
+        // Fail-closed DNS validation: non-existent domain MUST fail (never fail-open!)
+        let bad_dns = Notifier::new(NotifyConfig {
+            webhook_urls: vec!["https://nonexistent.invalid/hook".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        let r_dns = bad_dns.dispatch_report(&msg).await;
+        assert!(!r_dns.all_succeeded());
 
         server.abort();
     }

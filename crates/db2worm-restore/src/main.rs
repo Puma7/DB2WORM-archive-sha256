@@ -391,6 +391,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         relocate_data_dir: relocate_data_dir.as_deref(),
                         recovery_clause: MsSqlRecoveryClause::Recovery,
                         use_checksum,
+                        ..Default::default()
                     },
                 )?;
                 let script_path = output_dir.join("restore.sql");
@@ -468,6 +469,7 @@ mod tests {
                 relocate_data_dir: Some(r"F:\RestoreTemp"),
                 recovery_clause: MsSqlRecoveryClause::Recovery,
                 use_checksum: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -498,6 +500,7 @@ mod tests {
                 relocate_data_dir: Some("/var/opt/mssql/restore/"),
                 recovery_clause: MsSqlRecoveryClause::NoRecovery,
                 use_checksum: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -523,6 +526,7 @@ mod tests {
                     undo_file_path: r"D:\Standby\o'brien.tuf".to_string(),
                 },
                 use_checksum: false,
+                ..Default::default()
             },
         )
         .unwrap();

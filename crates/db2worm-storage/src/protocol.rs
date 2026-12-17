@@ -80,6 +80,8 @@ pub struct UploadOptions {
     pub override_stuck_part_breaker: bool,
     /// Verify remote archive SHA-256 and manifest readability before returning `Ok` (#37).
     pub verify_remote_content: bool,
+    /// When `true` (default), publish under `<subdir>/<db>/<TIER>/`; when `false`, publish flat under `<subdir>/<TIER>/` (#115).
+    pub subfolder_per_database: bool,
 }
 
 impl Default for UploadOptions {
@@ -90,6 +92,7 @@ impl Default for UploadOptions {
             max_stuck_part_bytes: DEFAULT_MAX_STUCK_PART_BYTES,
             override_stuck_part_breaker: false,
             verify_remote_content: true,
+            subfolder_per_database: true,
         }
     }
 }
@@ -143,9 +146,13 @@ pub async fn upload_backup_atomic_with_options(
     manifest.validate()?;
 
     let clean_base = normalize_rel_path(base_subdir)?;
-    let db_dir = sanitize_identifier(&manifest.database_name);
     let kind_dir = manifest.backup_kind.as_str();
-    let target_dir = join_rel(&join_rel(&clean_base, &db_dir), kind_dir);
+    let target_dir = if options.subfolder_per_database {
+        let db_dir = sanitize_identifier(&manifest.database_name);
+        join_rel(&join_rel(&clean_base, &db_dir), kind_dir)
+    } else {
+        join_rel(&clean_base, kind_dir)
+    };
 
     backend.ensure_dir(&target_dir).await?;
 
@@ -734,6 +741,20 @@ mod protocol_tests {
             .await,
             Err(StorageError::RemoteSizeMismatch { .. })
         ));
+
+        // Flat layout (`subfolder_per_database = false`) publishes directly under `<subdir>/<TIER>/` (#115).
+        let flat_opts = UploadOptions {
+            subfolder_per_database: false,
+            ..Default::default()
+        };
+        let flat_outcome =
+            upload_backup_atomic_with_options(&ok_s3, "DB2WORM", &src_file, &s3_m, &flat_opts)
+                .await
+                .unwrap();
+        assert_eq!(
+            flat_outcome.archive_rel_path,
+            format!("DB2WORM/FULL/{}", s3_m.archive_file_name)
+        );
     }
 
     #[tokio::test]

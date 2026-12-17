@@ -21,7 +21,7 @@ use crate::jobs::{
 };
 use crate::pipeline::{
     LiveRestoreVerifier, PipelineError, PipelineExecutionOptions, check_network_gate,
-    execute_automated_restore_test_for_source, execute_backup_pipeline_with_options,
+    execute_automated_restore_test_with_timelines, execute_backup_pipeline_with_options,
     open_configured_storage, replay_pending_uploads_for_source,
 };
 use crate::producers::{
@@ -30,7 +30,7 @@ use crate::producers::{
 };
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 use crate::standby::{
-    StandbyPromoteSummary, StandbyTaskRunSummary, execute_standby_task_with_executor,
+    StandbyPromoteSummary, StandbyTaskRunSummary, execute_standby_task_with_executor_opt,
     promote_standby_task_with_executor,
 };
 
@@ -278,7 +278,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 reason,
             ));
         }
-        return finalize_with_notify(
+        return finalize_with_notify_opts(
             cfg,
             op_id,
             action,
@@ -287,6 +287,7 @@ pub async fn execute_scheduled_action_with_job_options(
             vec![("mode".to_string(), reason.to_string())],
             vec![ProblemKey::new("mode", &action_scope, "E_MODE_BLOCKED")],
             preflight_warnings,
+            job_opts.notify_on_failure,
         )
         .await;
     }
@@ -309,7 +310,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 msg.clone(),
             ));
         }
-        return finalize_with_notify(
+        return finalize_with_notify_opts(
             cfg,
             op_id,
             action,
@@ -318,6 +319,7 @@ pub async fn execute_scheduled_action_with_job_options(
             vec![("*".to_string(), msg)],
             vec![ProblemKey::new("*", &action_scope, "E_NO_DATABASES")],
             preflight_warnings,
+            job_opts.notify_on_failure,
         )
         .await;
     }
@@ -418,23 +420,26 @@ pub async fn execute_scheduled_action_with_job_options(
     match check_network_gate(cfg).await {
         Ok(report) => {
             preflight_warnings = report.warnings;
-            if !preflight_warnings.is_empty() {
-                if let Ok(cat) = catalog.lock() {
-                    let _ = cat.record_audit_event(&AuditEvent::success(
-                        op_id,
-                        "network_gate.warning",
-                        preflight_warnings.join("; "),
-                    ));
-                }
-                // Alert proactively if a Tailscale node key is expiring soon (#70).
-                let expiry_warnings: Vec<String> = preflight_warnings
-                    .iter()
-                    .filter(|w| w.contains("expires in"))
-                    .cloned()
-                    .collect();
-                if !expiry_warnings.is_empty() {
-                    dispatch_preflight_warning_alert(cfg, op_id, &expiry_warnings).await;
-                }
+            if !preflight_warnings.is_empty()
+                && let Ok(cat) = catalog.lock()
+            {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "network_gate.warning",
+                    preflight_warnings.join("; "),
+                ));
+            }
+            // Alert proactively if a Tailscale node key is expiring soon (#70), and CLEAR the
+            // `tailscale.preflight` alert scope when healthy so DMS is never stuck forever (#118)!
+            let expiry_warnings: Vec<String> = preflight_warnings
+                .iter()
+                .filter(|w| w.contains("expires in"))
+                .cloned()
+                .collect();
+            if !expiry_warnings.is_empty() {
+                dispatch_preflight_warning_alert(cfg, op_id, &expiry_warnings).await;
+            } else {
+                clear_preflight_warning_alert(cfg, op_id).await;
             }
         }
         Err(err) => {
@@ -447,7 +452,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     msg.clone(),
                 ));
             }
-            return finalize_with_notify(
+            return finalize_with_notify_opts(
                 cfg,
                 op_id,
                 action,
@@ -460,6 +465,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     "E_NETWORK_GATE",
                 )],
                 preflight_warnings,
+                job_opts.notify_on_failure,
             )
             .await;
         }
@@ -485,6 +491,11 @@ pub async fn execute_scheduled_action_with_job_options(
         });
         match sz_res {
             Ok(a) => Some(a),
+            Err(_) if action == ScheduledAction::RestoreTest => {
+                // Allow raw unarchived (`ArchiveFormat::None`) restore tests even if 7-Zip isn't installed;
+                // encrypted/compressed `.7z`/`.zip` timelines will report `E_ARCHIVER` cleanly (#115).
+                None
+            }
             Err(err) => {
                 let msg = format!("7-Zip unavailable: {err}");
                 if let Ok(cat) = catalog.lock() {
@@ -523,7 +534,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     msg.clone(),
                 ));
             }
-            return finalize_with_notify(
+            return finalize_with_notify_opts(
                 cfg,
                 op_id,
                 action,
@@ -532,6 +543,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 vec![("storage".to_string(), msg)],
                 vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
                 preflight_warnings,
+                job_opts.notify_on_failure,
             )
             .await;
         }
@@ -543,24 +555,57 @@ pub async fn execute_scheduled_action_with_job_options(
         Option<u16>,
         Option<String>,
     )> = std::collections::HashSet::new();
+    let mut skipped_offline_count = 0usize;
+
+    // Single WORM scan per RestoreTest batch instead of O(N) full scans (#126).
+    let pre_scanned_timelines = if action == ScheduledAction::RestoreTest {
+        match db2worm_restore::reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir)
+            .await
+        {
+            Ok(timelines) => Some(timelines),
+            Err(err) => {
+                let _ = backend.close().await;
+                let msg = format!("Failed scanning WORM storage for restore test: {err}");
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "restore_test.scan",
+                        "E_RESTORE",
+                        msg.clone(),
+                    ));
+                }
+                return finalize_with_notify_opts(
+                    cfg,
+                    op_id,
+                    action,
+                    &action_scope,
+                    succeeded_dbs,
+                    vec![("storage".to_string(), msg)],
+                    vec![ProblemKey::new("storage", &action_scope, "E_RESTORE")],
+                    preflight_warnings,
+                    job_opts.notify_on_failure,
+                )
+                .await;
+            }
+        }
+    } else {
+        None
+    };
 
     for db in &applicable_dbs {
         let source_id = build_source_id(db, &db.name);
         match action {
             ScheduledAction::RestoreTest => {
-                let Some(ref arch) = archiver else {
-                    failed_dbs.push((
-                        db.name.clone(),
-                        "7-Zip archiver unavailable for restore test".to_string(),
-                    ));
-                    problem_keys.push(ProblemKey::new(&db.name, &action_scope, "E_7ZIP"));
-                    continue;
-                };
-                let live_verifier = resolve_live_restore_verifier(cfg, db);
-                match execute_automated_restore_test_for_source(
+                let live_verifier = resolve_live_restore_verifier(
+                    cfg,
+                    db,
+                    job_opts.encrypt_connection,
+                    job_opts.job_id_slug.as_deref(),
+                );
+                match execute_automated_restore_test_with_timelines(
                     cfg,
                     backend.as_ref(),
-                    arch,
+                    archiver.as_ref(),
                     catalog,
                     &db.name,
                     Some(source_id.as_str()),
@@ -568,6 +613,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     live_verifier
                         .as_ref()
                         .map(|v| v as &dyn LiveRestoreVerifier),
+                    pre_scanned_timelines.as_deref(),
                 )
                 .await
                 {
@@ -614,19 +660,18 @@ pub async fn execute_scheduled_action_with_job_options(
                 let observed_worm = load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
                 let estimated_bytes =
                     estimate_db_size_from_catalog(catalog, &db.name, Some(source_id.as_str()));
-                // Replay any pending interrupted uploads for this DB/source before taking a new backup (#20, #103).
-                if let Some(ref arch) = archiver
-                    && let Err(err) = replay_pending_uploads_for_source(
-                        cfg,
-                        arch,
-                        backend.as_ref(),
-                        catalog,
-                        Some(&db.name),
-                        Some(source_id.as_str()),
-                        archive_pw.as_ref(),
-                        observed_worm,
-                    )
-                    .await
+                // Replay any pending interrupted uploads for this DB/source — including `ArchiveFormat::None` (#20, #103, #115).
+                if let Err(err) = replay_pending_uploads_for_source(
+                    cfg,
+                    archiver.as_ref(),
+                    backend.as_ref(),
+                    catalog,
+                    Some(&db.name),
+                    Some(source_id.as_str()),
+                    archive_pw.as_ref(),
+                    observed_worm,
+                )
+                .await
                 {
                     let code = pipeline_error_code(&err);
                     error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending upload segment");
@@ -651,6 +696,8 @@ pub async fn execute_scheduled_action_with_job_options(
                     before_backup_sql: job_opts.before_backup_sql.clone(),
                     after_backup_sql: job_opts.after_backup_sql.clone(),
                     secrets_data_dir: Some(cfg.data_dir.clone()),
+                    estimated_db_bytes: estimated_bytes,
+                    disk_guard,
                 };
                 let producer = build_producer_with_options(db, prod_opts);
                 let pipe_opts = PipelineExecutionOptions {
@@ -686,6 +733,7 @@ pub async fn execute_scheduled_action_with_job_options(
 
                 match result {
                     Err(PipelineError::DatabaseSkippedOffline(detail)) => {
+                        skipped_offline_count += 1;
                         info!(operation_id = %op_id, db = %db.name, detail = %detail, "Skipped offline database");
                         if let Ok(cat) = catalog.lock() {
                             let _ = cat.record_audit_event(&AuditEvent::success(
@@ -761,6 +809,19 @@ pub async fn execute_scheduled_action_with_job_options(
 
     let _ = backend.close().await;
 
+    // If every applicable database was skipped offline, do NOT emit a false ALL CLEAR recovery or ping DMS (#118)!
+    if succeeded_dbs.is_empty() && failed_dbs.is_empty() && skipped_offline_count > 0 {
+        return ActionRunSummary {
+            operation_id: op_id,
+            action,
+            succeeded_dbs,
+            failed_dbs,
+            preflight_warnings,
+            alert_decision: "skipped_offline".to_string(),
+            dead_man_pinged: false,
+        };
+    }
+
     finalize_with_notify_opts(
         cfg,
         op_id,
@@ -816,6 +877,41 @@ async fn dispatch_preflight_warning_alert(
         if !notifier.has_alert_channels() || disp.all_succeeded() {
             let _ = next_state.save(&state_path);
         }
+    }
+}
+
+/// Clears any previously active `tailscale.preflight` key-expiry incident once preflight is healthy (#118).
+async fn clear_preflight_warning_alert(cfg: &DaemonConfig, op_id: OperationId) {
+    let state_path = cfg.data_dir.join("daemon_alert_state.json");
+    let cur = AlertState::load(&state_path).unwrap_or_default();
+    if !cur.scoped.contains_key("tailscale.preflight") {
+        return;
+    }
+    let (decision, next_state) = plan_scoped_alert_transition(
+        &cur,
+        "tailscale.preflight",
+        &[],
+        cfg.notify.reminder_hours,
+        Utc::now(),
+    );
+    let mut state_committed = true;
+    if matches!(decision, AlertDecision::SendRecovery)
+        && let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg))
+    {
+        let disp = notifier
+            .dispatch_report(&NotificationMessage {
+                operation_id: op_id,
+                severity: "RECOVERY".to_string(),
+                title: "ALL CLEAR: DB2WORM Tailscale key expiry resolved".to_string(),
+                body: "Tailscale pre-flight no longer reports an expiring node key.".to_string(),
+            })
+            .await;
+        if notifier.has_alert_channels() && !disp.all_succeeded() {
+            state_committed = false;
+        }
+    }
+    if state_committed {
+        let _ = next_state.save(&state_path);
     }
 }
 
@@ -970,8 +1066,21 @@ pub async fn execute_named_backup_job_with_op_id(
     action: ScheduledAction,
     op_id: OperationId,
 ) -> ActionRunSummary {
+    execute_named_backup_job_with_options(cfg, catalog, job_id, action, op_id, false).await
+}
+
+/// Full named-job entrypoint supporting Guided Cutover (`allow_cutover_override = true` for `[[jobs]]`, #126)
+/// and consistent `effective_action` alert scoping across early-exit & post-script recovery paths (#118).
+pub async fn execute_named_backup_job_with_options(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    job_id: &str,
+    action: ScheduledAction,
+    op_id: OperationId,
+    allow_cutover_override: bool,
+) -> ActionRunSummary {
     let scope_prefix = format!("job:{}", job_id.trim().to_ascii_lowercase());
-    let action_scope = format!("{scope_prefix}:{action:?}");
+    let fallback_scope = format!("{scope_prefix}:{action:?}");
 
     let Some(job) = cfg
         .jobs
@@ -992,14 +1101,26 @@ pub async fn execute_named_backup_job_with_op_id(
             cfg,
             op_id,
             action,
-            &action_scope,
+            &fallback_scope,
             Vec::new(),
             vec![(job_id.to_string(), msg)],
-            vec![ProblemKey::new(job_id, &action_scope, "E_JOB_NOT_FOUND")],
+            vec![ProblemKey::new(job_id, &fallback_scope, "E_JOB_NOT_FOUND")],
             Vec::new(),
         )
         .await;
     };
+
+    // Compute `effective_action` BEFORE any early-exit alert scope so `copy_only` jobs never leave
+    // stale `FullRegular` incidents stuck alongside `FullCopyOnly` (#118)!
+    let effective_action = if job.options.copy_only
+        && action == ScheduledAction::FullRegular
+        && !allow_cutover_override
+    {
+        ScheduledAction::FullCopyOnly
+    } else {
+        action
+    };
+    let action_scope = format!("{scope_prefix}:{effective_action:?}");
 
     let notify_on_failure = job.notifications.notify_on_failure;
     let Some(conn) = cfg
@@ -1023,7 +1144,7 @@ pub async fn execute_named_backup_job_with_op_id(
         return finalize_with_notify_opts(
             cfg,
             op_id,
-            action,
+            effective_action,
             &action_scope,
             Vec::new(),
             vec![(job.name.clone(), msg)],
@@ -1055,7 +1176,7 @@ pub async fn execute_named_backup_job_with_op_id(
         return finalize_with_notify_opts(
             cfg,
             op_id,
-            action,
+            effective_action,
             &action_scope,
             Vec::new(),
             vec![(job.name.clone(), err)],
@@ -1140,7 +1261,7 @@ pub async fn execute_named_backup_job_with_op_id(
                 return finalize_with_notify_opts(
                     cfg,
                     op_id,
-                    action,
+                    effective_action,
                     &action_scope,
                     Vec::new(),
                     vec![(job.name.clone(), err)],
@@ -1167,12 +1288,6 @@ pub async fn execute_named_backup_job_with_op_id(
         .map(|name| conn.to_database_target(name, &job.options))
         .collect();
 
-    let effective_action = if job.options.copy_only && action == ScheduledAction::FullRegular {
-        ScheduledAction::FullCopyOnly
-    } else {
-        action
-    };
-
     let job_opts = JobExecutionOptions {
         operation_id: Some(op_id),
         alert_scope_prefix: Some(scope_prefix),
@@ -1191,7 +1306,7 @@ pub async fn execute_named_backup_job_with_op_id(
         mssql_checksum: job.options.checksum,
         mssql_verify_after_backup: job.options.verify_after_backup,
         mssql_sql_compression: Some(job.options.sql_compression),
-        force_copy_only: job.options.copy_only,
+        force_copy_only: job.options.copy_only && !allow_cutover_override,
         ignore_offline_databases: job.options.ignore_offline_databases,
         broken_chain_behavior: job.options.broken_chain_behavior,
         before_backup_sql: if job.scripts.enabled {
@@ -1211,49 +1326,100 @@ pub async fn execute_named_backup_job_with_op_id(
         &effective_cfg,
         catalog,
         effective_action,
-        false,
+        allow_cutover_override,
         &job_opts,
     )
     .await;
 
-    // Optional opted-in After-Backup OS script (runs ONLY when at least one DB succeeded, #89)
-    if job.scripts.enabled
-        && !summary.succeeded_dbs.is_empty()
-        && let Some(post_script) = job
-            .scripts
-            .after_backup_script
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        && let Err(err) =
-            crate::standby::run_custom_os_script(post_script, job.scripts.timeout_secs).await
-    {
-        warn!(job = %job.name, error = %err, "Post-backup script failed");
-        if let Ok(cat) = catalog.lock() {
-            let _ = cat.record_audit_event(&AuditEvent::failure(
-                summary.operation_id,
-                "job.post_script",
-                "E_POST_SCRIPT",
-                err.clone(),
-            ));
+    // Optional opted-in After-Backup OS script (runs ONLY when at least one DB succeeded, #89).
+    // Clear any previously stuck `post_script` alert scope on recovery so DMS isn't blocked forever (#118)!
+    let post_scope = format!("job:{}:post_script", job.id.to_ascii_lowercase());
+    if !summary.succeeded_dbs.is_empty() {
+        let post_script_opt = if job.scripts.enabled {
+            job.scripts
+                .after_backup_script
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        if let Some(post_script) = post_script_opt {
+            if let Err(err) =
+                crate::standby::run_custom_os_script(post_script, job.scripts.timeout_secs).await
+            {
+                warn!(job = %job.name, error = %err, "Post-backup script failed");
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        summary.operation_id,
+                        "job.post_script",
+                        "E_POST_SCRIPT",
+                        err.clone(),
+                    ));
+                }
+                summary
+                    .failed_dbs
+                    .push((format!("{} (post-script)", job.name), err));
+                let post_summary = finalize_with_notify_opts(
+                    &effective_cfg,
+                    summary.operation_id,
+                    effective_action,
+                    &post_scope,
+                    summary.succeeded_dbs.clone(),
+                    summary.failed_dbs.clone(),
+                    vec![ProblemKey::new(&job.id, &post_scope, "E_POST_SCRIPT")],
+                    summary.preflight_warnings.clone(),
+                    notify_on_failure,
+                )
+                .await;
+                summary.alert_decision = post_summary.alert_decision;
+                summary.dead_man_pinged = false;
+            } else {
+                // Post-backup script succeeded: clear any prior `post_script` incident & allow DMS ping (#118).
+                let state_path = effective_cfg.data_dir.join("daemon_alert_state.json");
+                let had_post_inc = AlertState::load(&state_path)
+                    .ok()
+                    .is_some_and(|st| st.scoped.contains_key(&post_scope));
+                if had_post_inc {
+                    let cleared = finalize_with_notify_opts(
+                        &effective_cfg,
+                        summary.operation_id,
+                        effective_action,
+                        &post_scope,
+                        summary.succeeded_dbs.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        summary.preflight_warnings.clone(),
+                        notify_on_failure,
+                    )
+                    .await;
+                    if cleared.dead_man_pinged {
+                        summary.dead_man_pinged = true;
+                    }
+                }
+            }
+        } else {
+            let state_path = effective_cfg.data_dir.join("daemon_alert_state.json");
+            let had_post_inc = AlertState::load(&state_path)
+                .ok()
+                .is_some_and(|st| st.scoped.contains_key(&post_scope));
+            if had_post_inc {
+                let cleared = finalize_with_notify_opts(
+                    &effective_cfg,
+                    summary.operation_id,
+                    effective_action,
+                    &post_scope,
+                    summary.succeeded_dbs.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    summary.preflight_warnings.clone(),
+                    notify_on_failure,
+                )
+                .await;
+                if cleared.dead_man_pinged {
+                    summary.dead_man_pinged = true;
+                }
+            }
         }
-        summary
-            .failed_dbs
-            .push((format!("{} (post-script)", job.name), err.clone()));
-        let post_scope = format!("job:{}:post_script", job.id.to_ascii_lowercase());
-        let post_summary = finalize_with_notify_opts(
-            &effective_cfg,
-            summary.operation_id,
-            effective_action,
-            &post_scope,
-            summary.succeeded_dbs.clone(),
-            summary.failed_dbs.clone(),
-            vec![ProblemKey::new(&job.id, &post_scope, "E_POST_SCRIPT")],
-            summary.preflight_warnings.clone(),
-            notify_on_failure,
-        )
-        .await;
-        summary.alert_decision = post_summary.alert_decision;
-        summary.dead_man_pinged = false;
     }
 
     // Optional success confirmation notification (when explicitly opted in per job, #89)
@@ -1289,19 +1455,33 @@ pub async fn execute_named_backup_job_with_op_id(
 }
 
 /// Resolves a live database verifier for automated restore tests (`RestoreTest`):
-/// 1) Dedicated enabled Warm-Standby target matching this DB & engine (preferred: offloads production server),
-/// 2) First enabled DBMS connection matching this engine,
-/// 3) The database target itself (isolated side-by-side `<db>_RestoreTest` + guaranteed `DROP DATABASE`).
+/// 1) Dedicated enabled Warm-Standby target matching this DB, engine, and optional `job_id` (offloads production server),
+/// 2) Exact matching enabled DBMS connection (same engine + host + port + instance — NEVER an unrelated server, #114!),
+/// 3) The database target itself preserving `encrypt_connection` (isolated side-by-side `<db>_RestoreTest` + guaranteed `DROP DATABASE`).
 fn resolve_live_restore_verifier(
     cfg: &DaemonConfig,
     db: &crate::config::DatabaseTargetConfig,
+    encrypt_connection: bool,
+    job_id_slug: Option<&str>,
 ) -> Option<LiveDbRestoreVerifier> {
-    // 1) Prefer an explicitly configured standby/mirror task target of the same engine.
+    // 1) Prefer an explicitly configured standby/mirror task target matching this DB, job, and engine.
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+        let matches_job = match (
+            task.source_job_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            job_id_slug.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(tj), Some(jj)) => tj.eq_ignore_ascii_case(jj),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
         let matches_db = task.source_database.trim() == "*"
             || task.source_database.trim().is_empty()
             || task.source_database.eq_ignore_ascii_case(&db.name);
-        if matches_db
+        if matches_job
+            && matches_db
             && let Some(conn) = cfg.connections.iter().find(|c| {
                 c.enabled
                     && c.engine == db.engine
@@ -1315,12 +1495,18 @@ fn resolve_live_restore_verifier(
             ));
         }
     }
-    // 2) Fallback to any enabled connection matching this engine.
-    if let Some(conn) = cfg
-        .connections
-        .iter()
-        .find(|c| c.enabled && c.engine == db.engine)
-    {
+    // 2) Fallback ONLY to an enabled connection targeting the EXACT same host/port/instance (never an unrelated server, #114!).
+    if let Some(conn) = cfg.connections.iter().find(|c| {
+        c.enabled
+            && c.engine == db.engine
+            && c.host.trim().eq_ignore_ascii_case(db.host.trim())
+            && c.port == db.port
+            && c.instance_name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .eq_ignore_ascii_case(db.instance_name.as_deref().map(str::trim).unwrap_or(""))
+    }) {
         return Some(LiveDbRestoreVerifier::new(
             conn.clone(),
             cfg.data_dir.clone(),
@@ -1338,7 +1524,7 @@ fn resolve_live_restore_verifier(
         windows_auth: db.windows_auth,
         username: db.username.clone(),
         password_env: db.password_env.clone(),
-        encrypt_connection: true,
+        encrypt_connection,
         trust_server_certificate: db.trust_server_certificate,
         ca_cert_path: db.ca_cert_path.clone(),
         sql_server_staging_dir: db.sql_server_staging_dir.clone(),
@@ -1547,21 +1733,10 @@ pub async fn execute_standby_mirror_task(
         .await;
     }
 
-    let archiver = match SevenZipConfig::discover().and_then(SevenZipArchiver::new) {
-        Ok(a) => a,
-        Err(err) => {
-            return finalize_standby_alerts(
-                cfg,
-                catalog,
-                make_err(
-                    task.name.clone(),
-                    "7-zip".to_string(),
-                    format!("7-Zip unavailable for standby extraction: {err}"),
-                ),
-            )
-            .await;
-        }
-    };
+    // Discover 7-Zip lazily so `ArchiveFormat::None` raw native timelines sync even without 7-Zip (#115).
+    let archiver = SevenZipConfig::discover()
+        .and_then(SevenZipArchiver::new)
+        .ok();
 
     let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
     let pw_env_key = task
@@ -1595,11 +1770,11 @@ pub async fn execute_standby_mirror_task(
     };
 
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
-    let summary = execute_standby_task_with_executor(
+    let summary = execute_standby_task_with_executor_opt(
         &task,
         &target_conn,
         backend.as_ref(),
-        &archiver,
+        archiver.as_ref(),
         catalog,
         &cfg.data_dir,
         archive_pw.as_ref(),
