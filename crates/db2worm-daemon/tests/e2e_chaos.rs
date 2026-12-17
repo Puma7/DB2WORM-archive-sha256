@@ -115,6 +115,9 @@ fn build_mssql_manifest(
 #[tokio::test]
 async fn e2e_full_lifecycle_total_server_loss_and_portable_restore() {
     let Ok(sz_cfg) = SevenZipConfig::discover() else {
+        if std::env::var_os("CI").is_some() {
+            panic!("7-Zip binary must be installed in CI");
+        }
         eprintln!("Skipping 7-Zip E2E lifecycle test: 7z binary not available");
         return;
     };

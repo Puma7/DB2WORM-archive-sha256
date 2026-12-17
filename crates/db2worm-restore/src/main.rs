@@ -275,6 +275,9 @@ mod tests {
     #[tokio::test]
     async fn portable_restore_reconstructs_verifies_and_decrypts_without_sqlite() {
         let Ok(arch_cfg) = SevenZipConfig::discover() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("7-Zip binary must be installed in CI");
+            }
             return;
         };
         let archiver = SevenZipArchiver::new(arch_cfg).unwrap();
@@ -395,6 +398,9 @@ mod tests {
         );
 
         let Ok(arch_cfg) = SevenZipConfig::discover() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("7-Zip binary must be installed in CI");
+            }
             return;
         };
         let archiver = SevenZipArchiver::new(arch_cfg).unwrap();
