@@ -106,8 +106,14 @@ fn build_mssql_manifest(
             differential_base_guid: diff_base_guid.map(str::to_string),
             recovery_fork_id: "fork-e2e-1".to_string(),
             is_damaged: false,
+            backup_start_utc: Some(created),
+            backup_finish_utc: Some(created),
+            server_utc_offset_minutes: Some(0),
+            logical_files: Vec::new(),
         }),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: None,
+        pg_globals_status: None,
     }
 }
 
@@ -705,16 +711,19 @@ fn chaos_cutover_guardrails_postgres_wraparound_and_nas_honesty() {
             file_name: "0000000100000000000000FE".to_string(),
             path: "wFE.7z".to_string(),
             archived_at_utc: t(1),
+            last_commit_utc: Some(t(1)),
         },
         PgWalSegmentInfo {
             file_name: "0000000100000000000000FF".to_string(),
             path: "wFF.7z".to_string(),
             archived_at_utc: t(2),
+            last_commit_utc: Some(t(2)),
         },
         PgWalSegmentInfo {
             file_name: "000000010000000100000000".to_string(),
             path: "w100.7z".to_string(),
             archived_at_utc: t(5),
+            last_commit_utc: Some(t(5)),
         },
     ];
     let ok_plan = resolve_pg_pitr_chain(std::slice::from_ref(&base), &wals, Some(t(4))).unwrap();

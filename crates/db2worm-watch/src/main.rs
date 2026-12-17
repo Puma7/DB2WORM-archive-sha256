@@ -252,6 +252,8 @@ mod tests {
             worm_level_at_upload: WormProtectionLevel::Configured,
             mssql_lsn: lsn,
             tool_version: "1.0.0-rc.1".to_string(),
+            source_id: None,
+            pg_globals_status: None,
         };
         std::fs::write(
             dir.join(manifest.manifest_file_name()),
@@ -276,6 +278,7 @@ mod tests {
             differential_base_guid: None,
             recovery_fork_id: "fork-1".to_string(),
             is_damaged: false,
+            ..Default::default()
         };
         let log1_lsn = MsSqlLsnMetadata {
             first_lsn: "120".to_string(),
@@ -286,6 +289,7 @@ mod tests {
             differential_base_guid: None,
             recovery_fork_id: "fork-1".to_string(),
             is_damaged: false,
+            ..Default::default()
         };
 
         let full_path = write_backup(
@@ -333,6 +337,7 @@ mod tests {
             differential_base_guid: None,
             recovery_fork_id: "fork-1".to_string(),
             is_damaged: false,
+            ..Default::default()
         };
         write_backup(
             &nas,
@@ -394,6 +399,8 @@ mod tests {
             worm_level_at_upload: WormProtectionLevel::Standard,
             mssql_lsn: None,
             tool_version: "1.0.0-rc.1".to_string(),
+            source_id: None,
+            pg_globals_status: None,
         };
         std::fs::write(
             bad_dir.join(missing_arch_manifest.manifest_file_name()),

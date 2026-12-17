@@ -23,6 +23,9 @@ pub enum MsSqlReadinessIssue {
         "Database '{name}' is in pseudo-simple state (no initial regular FULL backup yet); run a regular FULL backup before DIFF or LOG"
     )]
     PseudoSimpleNeedsFull { name: String },
+
+    #[error("SQL Server does not support differential (DIFF) backups on the 'master' database")]
+    DiffBackupOnMaster,
 }
 
 /// Evaluates whether a SQL Server database is ready for the requested backup tier
@@ -36,6 +39,9 @@ pub fn evaluate_database_readiness(
             name: db.name.clone(),
             state: db.state.clone(),
         });
+    }
+    if kind == BackupKind::Diff && db.name.eq_ignore_ascii_case("master") {
+        return Err(MsSqlReadinessIssue::DiffBackupOnMaster);
     }
     if kind == BackupKind::Log && db.recovery_model.eq_ignore_ascii_case("SIMPLE") {
         return Err(MsSqlReadinessIssue::LogBackupOnSimpleModel {
@@ -86,9 +92,9 @@ mod tests {
 
     use super::*;
 
-    fn sample_db(state: &str, model: &str, pseudo_simple: bool) -> DatabaseInfo {
+    fn sample_db(name: &str, state: &str, model: &str, pseudo_simple: bool) -> DatabaseInfo {
         DatabaseInfo {
-            name: "eazybusiness".to_string(),
+            name: name.to_string(),
             recovery_model: model.to_string(),
             state: state.to_string(),
             data_size_bytes: 1024,
@@ -97,8 +103,8 @@ mod tests {
     }
 
     #[test]
-    fn readiness_guard_detects_offline_simple_and_pseudo_simple_states() {
-        let healthy = sample_db("ONLINE", "FULL", false);
+    fn readiness_guard_detects_offline_simple_master_diff_and_pseudo_simple_states() {
+        let healthy = sample_db("eazybusiness", "ONLINE", "FULL", false);
         assert_eq!(
             evaluate_database_readiness(&healthy, BackupKind::Full),
             Ok(())
@@ -112,8 +118,19 @@ mod tests {
             Ok(())
         );
 
+        // `master` permits FULL, rejects DIFF (SQL Server Error 3024, #40)
+        let master = sample_db("master", "ONLINE", "SIMPLE", false);
+        assert_eq!(
+            evaluate_database_readiness(&master, BackupKind::Full),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_database_readiness(&master, BackupKind::Diff),
+            Err(MsSqlReadinessIssue::DiffBackupOnMaster)
+        );
+
         // Offline database rejected for all tiers
-        let offline = sample_db("RESTORING", "FULL", false);
+        let offline = sample_db("eazybusiness", "RESTORING", "FULL", false);
         assert_eq!(
             evaluate_database_readiness(&offline, BackupKind::Full),
             Err(MsSqlReadinessIssue::DatabaseOffline {
@@ -122,8 +139,8 @@ mod tests {
             })
         );
 
-        // SIMPLE model permits FULL/DIFF but rejects LOG
-        let simple = sample_db("ONLINE", "SIMPLE", false);
+        // SIMPLE model permits FULL/DIFF (non-master) but rejects LOG
+        let simple = sample_db("eazybusiness", "ONLINE", "SIMPLE", false);
         assert_eq!(
             evaluate_database_readiness(&simple, BackupKind::Full),
             Ok(())
@@ -139,8 +156,8 @@ mod tests {
             })
         );
 
-        // Pseudo-simple (FULL model without first regular FULL) permits FULL, rejects DIFF & LOG
-        let pseudo = sample_db("ONLINE", "FULL", true);
+        // Pseudo-simple (FULL/BULK_LOGGED without first regular FULL) permits FULL, rejects DIFF & LOG
+        let pseudo = sample_db("eazybusiness", "ONLINE", "BULK_LOGGED", true);
         assert_eq!(
             evaluate_database_readiness(&pseudo, BackupKind::Full),
             Ok(())
@@ -163,20 +180,16 @@ mod tests {
     fn msdb_weekly_slices_prune_smoothly_in_7_day_increments() {
         let now = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
 
-        // keep_days <= 0 -> never prune
         assert!(plan_msdb_weekly_slices(now - Duration::days(100), 0, now).is_empty());
         assert!(plan_msdb_weekly_slices(now - Duration::days(100), -5, now).is_empty());
 
-        // Oldest at exact cutoff -> nothing to prune
         let cutoff = now - Duration::days(90);
         assert!(plan_msdb_weekly_slices(cutoff, 90, now).is_empty());
         assert!(plan_msdb_weekly_slices(cutoff + Duration::days(1), 90, now).is_empty());
 
-        // 1 day older than cutoff with keep_days = 1 -> single exact slice at cutoff
         let one_day = plan_msdb_weekly_slices(now - Duration::days(2), 1, now);
         assert_eq!(one_day, vec![now - Duration::days(1)]);
 
-        // 16 days older than cutoff -> 3 exact slices: +7d, +14d, cutoff
         let oldest = cutoff - Duration::days(16);
         let slices = plan_msdb_weekly_slices(oldest, 90, now);
         assert_eq!(

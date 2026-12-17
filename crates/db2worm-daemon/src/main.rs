@@ -298,6 +298,11 @@ mod tests {
             username: None,
             password_env: None,
             windows_auth: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
             sql_compress: false,
             enabled: true,
         };
@@ -310,6 +315,11 @@ mod tests {
             username: Some("postgres".to_string()),
             password_env: Some("DB2WORM_PG_PASSWORD".to_string()),
             windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
             sql_compress: false,
             enabled: true,
         };
@@ -591,8 +601,11 @@ mod tests {
                 differential_base_guid: None,
                 recovery_fork_id: "f1".to_string(),
                 is_damaged: false,
+                ..Default::default()
             }),
             tool_version: "1.0.0-rc.1".to_string(),
+            source_id: None,
+            pg_globals_status: None,
         };
         store
             .record_backup(
@@ -622,6 +635,8 @@ mod tests {
             worm_level_at_upload: WormProtectionLevel::Configured,
             mssql_lsn: None,
             tool_version: "1.0.0-rc.1".to_string(),
+            source_id: None,
+            pg_globals_status: None,
         };
         store
             .record_backup(
@@ -689,6 +704,8 @@ mod tests {
             .await
             .unwrap();
         assert!(restore_html.contains("RESTORE DATABASE [eazybusiness_RestoreTest]"));
+        assert!(restore_html.contains("eazy.bak"));
+        assert!(!restore_html.contains("FROM DISK = N'eazy_full.7z'"));
 
         // PostgreSQL restore wizard preview
         let pg_restore_html = client
@@ -699,7 +716,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(pg_restore_html.contains("pg_restore --clean"));
+        assert!(pg_restore_html.contains("pg_restore --exit-on-error --no-owner"));
         assert!(pg_restore_html.contains("shopdb_RestoreTest"));
         assert!(pg_restore_html.contains("shopdb_globals.sql"));
 

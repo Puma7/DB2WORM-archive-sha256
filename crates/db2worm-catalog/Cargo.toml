@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 chrono.workspace = true
 db2worm-core.workspace = true
+db2worm-db-mssql.workspace = true
 db2worm-storage.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

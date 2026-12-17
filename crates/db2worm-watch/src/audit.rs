@@ -380,8 +380,10 @@ fn manifest_to_mssql_header(m: &BackupManifest) -> Option<BackupHeaderInfo> {
         backup_set_guid: lsn.backup_set_guid.clone(),
         differential_base_guid: lsn.differential_base_guid.clone(),
         recovery_fork_id: lsn.recovery_fork_id.clone(),
-        backup_start_utc: m.created_at_utc,
-        backup_finish_utc: m.created_at_utc,
+        backup_start_utc: lsn.backup_start_utc.unwrap_or(m.created_at_utc),
+        backup_finish_utc: lsn.backup_finish_utc.unwrap_or(m.created_at_utc),
+        server_utc_offset_minutes: lsn.server_utc_offset_minutes,
+        logical_files: lsn.logical_files.clone(),
     })
 }
 

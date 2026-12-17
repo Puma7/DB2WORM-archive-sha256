@@ -9,13 +9,15 @@ use db2worm_archiver::SevenZipArchiver;
 use db2worm_catalog::{CatalogStore, RestoreTestRecord, RetentionPolicy, plan_retention};
 use db2worm_core::{
     AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, DiskGuardConfig,
-    MANIFEST_SCHEMA_VERSION, MsSqlLsnMetadata, NetworkProfile, OperationId, SecretString,
-    WormProtectionLevel, check_available_space, required_staging_bytes, sanitize_identifier,
+    MANIFEST_SCHEMA_VERSION, MsSqlLsnMetadata, NetworkProfile, OperationId, PgGlobalsStatus,
+    SecretString, WormProtectionLevel, check_available_space, required_staging_bytes,
+    sanitize_identifier,
 };
 use db2worm_restore::{
-    build_mssql_plan_from_manifests, generate_mssql_restore_script,
-    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
-    stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
+    MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
+    generate_mssql_restore_script_with_options, generate_postgres_restore_script,
+    reconstruct_all_timelines, select_latest_postgres_manifest, stage_and_decrypt_chain,
+    stage_and_decrypt_postgres_dump,
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
@@ -93,6 +95,44 @@ pub struct ProducedBackup {
     pub original_file_name: String,
     pub original_size_bytes: u64,
     pub mssql_lsn: Option<MsSqlLsnMetadata>,
+    pub source_id: Option<String>,
+    pub pg_globals_status: Option<PgGlobalsStatus>,
+}
+
+/// Optional live database verifier for automated restore tests (#4).
+/// Only when a live verifier executes an isolated restore + consistency check (`DBCC CHECKDB` / `pg_restore`)
+/// may a `RestoreTestRecord` report `passed = true` and `checkdb_passed = true`.
+#[async_trait]
+pub trait LiveRestoreVerifier: Send + Sync {
+    async fn verify_mssql_restore(
+        &self,
+        target_db: &str,
+        steps: &[(BackupKind, String)],
+        script_sql: &str,
+    ) -> Result<String, PipelineError>;
+
+    async fn verify_postgres_restore(
+        &self,
+        target_db: &str,
+        dump_path: &str,
+        globals_path: Option<&str>,
+    ) -> Result<String, PipelineError>;
+}
+
+/// Cleans up leftover restore-test extraction directories under `<data_dir>/restore_tests` on daemon startup (#65).
+pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
+    let root = data_dir.join("restore_tests");
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Pluggable backup producer (MS SQL, PostgreSQL, or deterministic test double).
@@ -350,6 +390,8 @@ pub async fn execute_backup_pipeline(
         worm_level_at_upload: honest_worm,
         mssql_lsn: produced.mssql_lsn,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_id: produced.source_id,
+        pg_globals_status: produced.pg_globals_status,
     };
 
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
@@ -448,11 +490,16 @@ pub async fn execute_backup_pipeline(
     })
 }
 
-/// Automated Restore-Test runner:
-/// Reconstructs timelines directly from NAS manifests, resolves the full LSN chain,
-/// downloads + verifies SHA-256 + decrypts every `.7z` archive, generates a safe `_RestoreTest`
-/// T-SQL script (`NORECOVERY`, `CHECKSUM`, `DBCC CHECKDB`), measures actual RTO duration,
-/// and records the proof into `CatalogStore`.
+struct DirCleanupGuard(PathBuf);
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Automated Restore-Test runner without a live DB verifier (performs archive/chain verification only
+/// and honestly reports `checkdb_passed = false, passed = false` so no false recovery proof is recorded, #4).
 pub async fn execute_automated_restore_test(
     cfg: &DaemonConfig,
     backend: &dyn StorageBackend,
@@ -461,110 +508,243 @@ pub async fn execute_automated_restore_test(
     database_name: &str,
     archive_password: Option<&SecretString>,
 ) -> Result<RestoreTestRecord, PipelineError> {
+    execute_automated_restore_test_with_verifier(
+        cfg,
+        backend,
+        archiver,
+        catalog,
+        database_name,
+        archive_password,
+        None,
+    )
+    .await
+}
+
+/// Automated Restore-Test runner with optional `LiveRestoreVerifier` (#4, #65):
+/// - Extracts under `<data_dir>/restore_tests/<op_id>` (never system `/tmp`, with DiskGuard pre-check & auto-cleanup).
+/// - Persists failed AND unverified runs into `CatalogStore` so an older passing test never masks a newer failure.
+/// - Sets `checkdb_passed = true` and `passed = true` ONLY when a live verifier actually executes an isolated restore & check!
+pub async fn execute_automated_restore_test_with_verifier(
+    cfg: &DaemonConfig,
+    backend: &dyn StorageBackend,
+    archiver: &SevenZipArchiver,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    archive_password: Option<&SecretString>,
+    verifier: Option<&dyn LiveRestoreVerifier>,
+) -> Result<RestoreTestRecord, PipelineError> {
     let op_id = OperationId::new();
     let started = Instant::now();
+    let work_dir = cfg.data_dir.join("restore_tests").join(op_id.to_string());
+    let _cleanup_guard = DirCleanupGuard(work_dir.clone());
 
-    let timelines = reconstruct_all_timelines(backend, &cfg.storage.subdir).await?;
-    let timeline = timelines
-        .into_iter()
-        .find(|t| t.database_name.eq_ignore_ascii_case(database_name))
-        .ok_or_else(|| {
-            PipelineError::Restore(db2worm_restore::RestoreError::NoManifestsFound(
-                database_name.to_string(),
-            ))
-        })?;
+    let run_res: Result<RestoreTestRecord, PipelineError> = async {
+        let timelines = reconstruct_all_timelines(backend, &cfg.storage.subdir).await?;
+        let timeline = timelines
+            .into_iter()
+            .find(|t| t.database_name.eq_ignore_ascii_case(database_name))
+            .ok_or_else(|| {
+                PipelineError::Restore(db2worm_restore::RestoreError::NoManifestsFound(
+                    database_name.to_string(),
+                ))
+            })?;
 
-    let extract_tmp = tempfile::tempdir()?;
-    let is_pg = timeline
-        .manifests
-        .first()
-        .is_some_and(|m| m.engine == DatabaseEngine::PostgreSql);
+        std::fs::create_dir_all(&work_dir)?;
+        let is_pg = timeline.engine == DatabaseEngine::PostgreSql;
 
-    let rec = if is_pg {
-        let manifest = select_latest_postgres_manifest(&timeline.manifests, None)?;
-        let (dump_path, globals_path) = stage_and_decrypt_postgres_dump(
-            backend,
-            &cfg.storage.subdir,
-            manifest,
-            archiver,
-            archive_password,
-            extract_tmp.path(),
-        )
-        .await?;
-        let test_db = format!("{}_RestoreTest", manifest.database_name);
-        let script =
-            generate_postgres_restore_script(&test_db, false, &dump_path, globals_path.as_deref())?;
-        let dump_ok = std::fs::metadata(&dump_path).is_ok_and(|m| m.len() > 0);
-        let duration_secs = started.elapsed().as_secs();
-        RestoreTestRecord {
-            operation_id: op_id,
-            database_name: manifest.database_name.clone(),
-            tested_at_utc: Utc::now(),
-            target_point_in_time_utc: manifest.created_at_utc,
-            duration_secs,
-            files_restored: if globals_path.is_some() { 2 } else { 1 },
-            checkdb_passed: dump_ok && script.contains("pg_restore --list"),
-            passed: dump_ok && script.contains("pg_restore --clean"),
-            summary: format!(
-                "Verified & decrypted PostgreSQL dump{} from NAS; generated safe restore script for '{}' in {}s",
-                if globals_path.is_some() {
-                    " + globals.sql"
-                } else {
-                    ""
+        if is_pg {
+            let manifest = select_latest_postgres_manifest(&timeline.manifests, None)?;
+            let (dump_path, globals_path) = stage_and_decrypt_postgres_dump(
+                backend,
+                &cfg.storage.subdir,
+                manifest,
+                archiver,
+                archive_password,
+                &work_dir,
+            )
+            .await?;
+            let test_db = format!("{}_RestoreTest", manifest.database_name);
+            let _script = generate_postgres_restore_script(
+                &test_db,
+                false,
+                &dump_path,
+                globals_path.as_deref(),
+            )?;
+            // Validate PostgreSQL Custom-format magic header (`PGDMP`) before claiming archive is valid (#4).
+            let raw_head = std::fs::read(&dump_path)?;
+            if !raw_head.starts_with(b"PGDMP") {
+                return Err(PipelineError::Producer(format!(
+                    "Extracted PostgreSQL payload '{}' lacks valid PGDMP custom-format header",
+                    dump_path
+                )));
+            }
+            let files_restored = if globals_path.is_some() { 2 } else { 1 };
+            let (passed, checkdb_passed, summary) = if let Some(live) = verifier {
+                let live_detail = live
+                    .verify_postgres_restore(&test_db, &dump_path, globals_path.as_deref())
+                    .await?;
+                let duration_secs = started.elapsed().as_secs();
+                (
+                    true,
+                    true,
+                    format!(
+                        "Live PostgreSQL restore verified{} for '{}' in {}s: {live_detail}",
+                        if globals_path.is_some() {
+                            " (+ globals.sql)"
+                        } else {
+                            ""
+                        },
+                        test_db,
+                        duration_secs
+                    ),
+                )
+            } else {
+                let duration_secs = started.elapsed().as_secs();
+                (
+                    false,
+                    false,
+                    format!(
+                        "Archive verified & decrypted ({files_restored} file(s){}) in {}s; live PostgreSQL restore NOT executed (no restore verifier configured)",
+                        if globals_path.is_some() {
+                            ", globals.sql"
+                        } else {
+                            ""
+                        },
+                        duration_secs
+                    ),
+                )
+            };
+            let duration_secs = started.elapsed().as_secs();
+            Ok(RestoreTestRecord {
+                operation_id: op_id,
+                database_name: manifest.database_name.clone(),
+                tested_at_utc: Utc::now(),
+                target_point_in_time_utc: manifest.created_at_utc,
+                duration_secs,
+                files_restored,
+                checkdb_passed,
+                passed,
+                summary,
+            })
+        } else {
+            let plan = build_mssql_plan_from_manifests(&timeline.manifests, None)?;
+            let extracted = stage_and_decrypt_chain(
+                backend,
+                &cfg.storage.subdir,
+                &timeline.manifests,
+                &plan,
+                archiver,
+                archive_password,
+                &work_dir,
+            )
+            .await?;
+
+            let test_db = format!("{}_RestoreTest", plan.database_name);
+            let first_full = plan.steps.first();
+            let sql = generate_mssql_restore_script_with_options(
+                &test_db,
+                &extracted,
+                &MsSqlRestoreScriptOptions {
+                    allow_overwrite: false,
+                    stop_at_utc: None,
+                    server_utc_offset_minutes: first_full
+                        .and_then(|s| s.server_utc_offset_minutes),
+                    logical_files: first_full
+                        .map(|s| s.logical_files.as_slice())
+                        .unwrap_or(&[]),
+                    relocate_data_dir: None,
                 },
-                test_db,
-                duration_secs
-            ),
+            )?;
+            let (passed, checkdb_passed, summary) = if let Some(live) = verifier {
+                let live_detail = live
+                    .verify_mssql_restore(&test_db, &extracted, &sql)
+                    .await?;
+                let duration_secs = started.elapsed().as_secs();
+                (
+                    true,
+                    true,
+                    format!(
+                        "Live MS SQL restore & DBCC CHECKDB passed ({} archive(s)) for '{}' in {}s: {live_detail}",
+                        extracted.len(),
+                        test_db,
+                        duration_secs
+                    ),
+                )
+            } else {
+                let duration_secs = started.elapsed().as_secs();
+                (
+                    false,
+                    false,
+                    format!(
+                        "Archive verified & decrypted ({} archive(s)) in {}s; live MS SQL restore & DBCC CHECKDB NOT executed (no restore verifier configured)",
+                        extracted.len(),
+                        duration_secs
+                    ),
+                )
+            };
+            let duration_secs = started.elapsed().as_secs();
+            Ok(RestoreTestRecord {
+                operation_id: op_id,
+                database_name: plan.database_name.clone(),
+                tested_at_utc: Utc::now(),
+                target_point_in_time_utc: plan.covered_until_utc,
+                duration_secs,
+                files_restored: extracted.len(),
+                checkdb_passed,
+                passed,
+                summary,
+            })
         }
-    } else {
-        let plan = build_mssql_plan_from_manifests(&timeline.manifests, None)?;
-        let extracted = stage_and_decrypt_chain(
-            backend,
-            &cfg.storage.subdir,
-            &timeline.manifests,
-            &plan,
-            archiver,
-            archive_password,
-            extract_tmp.path(),
-        )
-        .await?;
-
-        let test_db = format!("{}_RestoreTest", plan.database_name);
-        let sql = generate_mssql_restore_script(&test_db, false, &extracted, None)?;
-        let checkdb_ready = sql.contains("DBCC CHECKDB");
-        let duration_secs = started.elapsed().as_secs();
-
-        RestoreTestRecord {
-            operation_id: op_id,
-            database_name: plan.database_name.clone(),
-            tested_at_utc: Utc::now(),
-            target_point_in_time_utc: plan.covered_until_utc,
-            duration_secs,
-            files_restored: extracted.len(),
-            checkdb_passed: checkdb_ready,
-            passed: checkdb_ready && !extracted.is_empty(),
-            summary: format!(
-                "Verified & decrypted {} archive(s) from NAS; generated safe CHECKDB script for '{}' in {}s",
-                extracted.len(),
-                test_db,
-                duration_secs
-            ),
-        }
-    };
-
-    {
-        let cat = catalog
-            .lock()
-            .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
-        cat.record_restore_test(&rec)?;
-        cat.record_audit_event(&AuditEvent::success(
-            op_id,
-            "restore_test.complete",
-            rec.summary.clone(),
-        ))?;
     }
+    .await;
 
-    Ok(rec)
+    match run_res {
+        Ok(rec) => {
+            let cat = catalog
+                .lock()
+                .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
+            cat.record_restore_test(&rec)?;
+            if rec.passed {
+                cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "restore_test.complete",
+                    rec.summary.clone(),
+                ))?;
+            } else {
+                cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "restore_test.unverified",
+                    "E_RESTORE_UNVERIFIED",
+                    rec.summary.clone(),
+                ))?;
+            }
+            Ok(rec)
+        }
+        Err(err) => {
+            // Always persist failed restore test attempts so older passing records cannot mask failures (#4)!
+            if let Ok(cat) = catalog.lock() {
+                let failed_rec = RestoreTestRecord {
+                    operation_id: op_id,
+                    database_name: database_name.to_string(),
+                    tested_at_utc: Utc::now(),
+                    target_point_in_time_utc: Utc::now(),
+                    duration_secs: started.elapsed().as_secs(),
+                    files_restored: 0,
+                    checkdb_passed: false,
+                    passed: false,
+                    summary: format!("Restore test failed: {err}"),
+                };
+                let _ = cat.record_restore_test(&failed_rec);
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "restore_test.failed",
+                    "E_RESTORE_TEST",
+                    failed_rec.summary,
+                ));
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -614,7 +794,10 @@ mod tests {
                     differential_base_guid: None,
                     recovery_fork_id: "fork-pipe-1".to_string(),
                     is_damaged: false,
+                    ..Default::default()
                 }),
+                source_id: None,
+                pg_globals_status: None,
             })
         }
     }
@@ -678,8 +861,8 @@ mod tests {
             WormProtectionLevel::Verified
         );
 
-        // Automated restore test verifies & decrypts directly from NAS and records proof!
-        let rec = execute_automated_restore_test(
+        // 1) Offline archive-only restore test (no live DB verifier) MUST NOT falsely report CHECKDB passed (#4)!
+        let unverified_rec = execute_automated_restore_test(
             &cfg,
             &backend,
             &archiver,
@@ -689,15 +872,85 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(!unverified_rec.passed);
+        assert!(!unverified_rec.checkdb_passed);
+        assert_eq!(unverified_rec.files_restored, 1);
+
+        // 2) Live verifier executing real isolated restore + CHECKDB records `passed = true, checkdb_passed = true` (#4)!
+        struct MockLiveVerifier {
+            fail_with: Option<&'static str>,
+        }
+        #[async_trait]
+        impl LiveRestoreVerifier for MockLiveVerifier {
+            async fn verify_mssql_restore(
+                &self,
+                _target_db: &str,
+                steps: &[(BackupKind, String)],
+                script_sql: &str,
+            ) -> Result<String, PipelineError> {
+                if let Some(msg) = self.fail_with {
+                    return Err(PipelineError::Producer(msg.to_string()));
+                }
+                assert!(!steps.is_empty());
+                assert!(script_sql.contains("DBCC CHECKDB"));
+                Ok("DBCC CHECKDB found 0 allocation errors and 0 consistency errors".to_string())
+            }
+            async fn verify_postgres_restore(
+                &self,
+                _target_db: &str,
+                dump_path: &str,
+                _globals_path: Option<&str>,
+            ) -> Result<String, PipelineError> {
+                if let Some(msg) = self.fail_with {
+                    return Err(PipelineError::Producer(msg.to_string()));
+                }
+                assert!(std::path::Path::new(dump_path).is_file());
+                Ok("pg_restore into isolated test DB succeeded".to_string())
+            }
+        }
+
+        let live_ok = MockLiveVerifier { fail_with: None };
+        let rec = execute_automated_restore_test_with_verifier(
+            &cfg,
+            &backend,
+            &archiver,
+            &catalog,
+            "OrdersDB",
+            Some(&password),
+            Some(&live_ok),
+        )
+        .await
+        .unwrap();
         assert!(rec.passed);
         assert!(rec.checkdb_passed);
         assert_eq!(rec.files_restored, 1);
 
+        // 3) Failing live verifier MUST persist a failed RestoreTestRecord so prior pass cannot mask it (#4)!
+        let live_fail = MockLiveVerifier {
+            fail_with: Some("DBCC CHECKDB found consistency error 8939"),
+        };
+        assert!(
+            execute_automated_restore_test_with_verifier(
+                &cfg,
+                &backend,
+                &archiver,
+                &catalog,
+                "OrdersDB",
+                Some(&password),
+                Some(&live_fail),
+            )
+            .await
+            .is_err()
+        );
         let recorded = catalog.lock().unwrap().list_restore_tests(5).unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert!(recorded[0].passed);
+        assert_eq!(recorded.len(), 3);
+        assert!(!recorded[0].passed);
+        assert!(!recorded[0].checkdb_passed);
 
-        // PostgreSQL backup pipeline (with globals.sql sidecar) + automated restore test!
+        // Restore-test extraction dirs under `<data_dir>/restore_tests` must be cleaned up automatically (#65)!
+        assert_eq!(cleanup_stale_restore_test_dirs(&cfg.data_dir), 0);
+
+        // PostgreSQL backup pipeline (with globals.sql sidecar) + live restore test!
         struct MockPgProducer;
         #[async_trait]
         impl BackupProducer for MockPgProducer {
@@ -723,6 +976,8 @@ mod tests {
                     original_file_name: dump_name,
                     original_size_bytes: 2176,
                     mssql_lsn: None,
+                    source_id: None,
+                    pg_globals_status: Some(PgGlobalsStatus::Included),
                 })
             }
         }
@@ -745,14 +1000,19 @@ mod tests {
         .unwrap();
         assert!(pg_outcome.staging_cleaned);
         assert_eq!(pg_outcome.manifest.engine, DatabaseEngine::PostgreSql);
+        assert_eq!(
+            pg_outcome.manifest.pg_globals_status,
+            Some(PgGlobalsStatus::Included)
+        );
 
-        let pg_rec = execute_automated_restore_test(
+        let pg_rec = execute_automated_restore_test_with_verifier(
             &cfg,
             &backend,
             &archiver,
             &catalog,
             "shopdb",
             Some(&password),
+            Some(&live_ok),
         )
         .await
         .unwrap();

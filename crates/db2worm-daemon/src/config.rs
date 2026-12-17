@@ -155,6 +155,21 @@ pub struct DatabaseTargetConfig {
     /// Use Windows Integrated Authentication (SSPI) for MS SQL Server.
     #[serde(default)]
     pub windows_auth: bool,
+    /// Trust self-signed SQL Server TLS certificate (defaults to `false` for security, #48).
+    #[serde(default)]
+    pub trust_server_certificate: bool,
+    /// Optional CA certificate file path for SQL Server TLS verification (#48).
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
+    /// Optional SQL-Server-side path corresponding to the daemon staging dir for remote/containerized SQL (#24).
+    #[serde(default)]
+    pub sql_server_staging_dir: Option<PathBuf>,
+    /// Optional explicit instance-wide `msdb` backup-history retention horizon in days (`None` = disabled, #36).
+    #[serde(default)]
+    pub msdb_cleanup_retention_days: Option<u32>,
+    /// Fail PostgreSQL backup if `pg_dumpall --globals-only` cannot export cluster roles/tablespaces (#72).
+    #[serde(default)]
+    pub require_pg_globals: bool,
     /// Enable SQL Server native backup compression (default `false` so 7-Zip performs single-pass compression).
     #[serde(default)]
     pub sql_compress: bool,

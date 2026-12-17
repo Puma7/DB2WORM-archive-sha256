@@ -51,6 +51,8 @@ mod tests {
             worm_level_at_upload: WormProtectionLevel::Configured,
             mssql_lsn: None,
             tool_version: "1.0.0-rc.1".to_string(),
+            source_id: None,
+            pg_globals_status: None,
         }
     }
 
@@ -333,6 +335,20 @@ mod tests {
         assert!(summaries[0].latest_full_utc.is_some());
         assert!(summaries[0].latest_diff_utc.is_some());
         assert!(summaries[0].latest_log_utc.is_some());
+        assert!(summaries[0].recoverable_until_utc.is_some());
+
+        // Regression test for #9: LOG-only DB without any FULL MUST report recoverable_until_utc == None!
+        let m_orphan_log = mk_manifest_at("orphan_db", BackupKind::Log, Utc::now(), len, false);
+        store
+            .record_backup("synology-1", "DB2WORM/orphan_db/LOG/o.7z", &m_orphan_log)
+            .unwrap();
+        let after_orphan = store.database_summaries().unwrap();
+        let orphan_sum = after_orphan
+            .iter()
+            .find(|s| s.database_name == "orphan_db")
+            .unwrap();
+        assert!(orphan_sum.latest_uploaded_utc.is_some());
+        assert!(orphan_sum.recoverable_until_utc.is_none());
 
         // Restore test + audit search (both filtered and unfiltered, Success and Failure)
         let op = OperationId::new();

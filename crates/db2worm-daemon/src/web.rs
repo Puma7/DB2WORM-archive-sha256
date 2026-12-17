@@ -11,12 +11,13 @@ use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogStore, compute_storage_forecast};
 use db2worm_core::{
-    AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId, SecretString,
+    AuditEvent, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId, SecretString,
     WormProtectionLevel, sanitize_identifier,
 };
-use db2worm_db_mssql::{BackupHeaderInfo, quote_ident, quote_literal, resolve_restore_chain};
 use db2worm_restore::{
-    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
+    MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
+    generate_mssql_restore_script_with_options, generate_postgres_restore_script,
+    reconstruct_all_timelines, select_latest_postgres_manifest,
 };
 use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
 use serde::Deserialize;
@@ -397,14 +398,47 @@ async fn dashboard_handler(
         Utc::now(),
     );
 
-    let latest_recoverable = summaries
-        .iter()
-        .filter_map(|s| s.recoverable_until_utc)
-        .max()
-        .map_or_else(
-            || "—".to_string(),
-            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-        );
+    // Include enabled configured databases that have zero backups yet so dashboard never hides uncovered sources (#9).
+    let mut summary_by_db: std::collections::BTreeMap<String, db2worm_catalog::DatabaseSummary> =
+        summaries
+            .into_iter()
+            .map(|s| (s.database_name.to_ascii_lowercase(), s))
+            .collect();
+    for configured in cfg.databases.iter().filter(|d| d.enabled) {
+        summary_by_db
+            .entry(configured.name.to_ascii_lowercase())
+            .or_insert_with(|| db2worm_catalog::DatabaseSummary {
+                database_name: configured.name.clone(),
+                engine: configured.engine,
+                latest_full_utc: None,
+                latest_diff_utc: None,
+                latest_log_utc: None,
+                latest_uploaded_utc: None,
+                recoverable_until_utc: None,
+                backup_count: 0,
+                total_archive_bytes: 0,
+                worm_level: WormProtectionLevel::Standard,
+            });
+    }
+    let all_summaries: Vec<_> = summary_by_db.into_values().collect();
+
+    // Report conservative minimum recoverable timestamp across all tracked DBs (never hide an uncovered DB behind max, #9)!
+    let latest_recoverable = if all_summaries.is_empty()
+        || all_summaries
+            .iter()
+            .any(|s| s.recoverable_until_utc.is_none())
+    {
+        "—".to_string()
+    } else {
+        all_summaries
+            .iter()
+            .filter_map(|s| s.recoverable_until_utc)
+            .min()
+            .map_or_else(
+                || "—".to_string(),
+                |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+            )
+    };
 
     let days_remaining = match (forecast.estimated_days_remaining, locale) {
         (Some(d), Locale::En) => format!("~{d} days left"),
@@ -414,12 +448,15 @@ async fn dashboard_handler(
     };
 
     let last_restore_test = match last_test {
-        Some(t) if t.passed => format!("OK ({}s)", t.duration_secs),
+        Some(t) if t.passed && t.checkdb_passed => format!("OK ({}s)", t.duration_secs),
+        Some(t) if !t.checkdb_passed && t.summary.contains("Archive verified") => {
+            "ARCHIVE ONLY".to_string()
+        }
         Some(_) => "FAILED".to_string(),
         None => "—".to_string(),
     };
 
-    let databases: Vec<DbRowView> = summaries
+    let databases: Vec<DbRowView> = all_summaries
         .into_iter()
         .map(|s| {
             let worm_badge_class = match s.worm_level {
@@ -567,38 +604,15 @@ async fn restore_handler(
                         Err(err) => plan_error = err.to_string(),
                     }
                 } else {
-                    let headers: Vec<BackupHeaderInfo> = rows
-                        .iter()
-                        .filter_map(|r| {
-                            let lsn = r.manifest.mssql_lsn.as_ref()?;
-                            Some(BackupHeaderInfo {
-                                file_path: r.manifest.archive_file_name.clone(),
-                                database_name: r.manifest.database_name.clone(),
-                                backup_kind: r.manifest.backup_kind,
-                                is_copy_only: r.manifest.is_copy_only,
-                                is_damaged: lsn.is_damaged,
-                                first_lsn: lsn.first_lsn.parse::<u128>().unwrap_or(0),
-                                last_lsn: lsn.last_lsn.parse::<u128>().unwrap_or(0),
-                                checkpoint_lsn: lsn.checkpoint_lsn.parse::<u128>().unwrap_or(0),
-                                database_backup_lsn: lsn
-                                    .database_backup_lsn
-                                    .parse::<u128>()
-                                    .unwrap_or(0),
-                                backup_set_guid: lsn.backup_set_guid.clone(),
-                                differential_base_guid: lsn.differential_base_guid.clone(),
-                                recovery_fork_id: lsn.recovery_fork_id.clone(),
-                                backup_start_utc: r.manifest.created_at_utc,
-                                backup_finish_utc: r.manifest.created_at_utc,
-                            })
-                        })
-                        .collect();
-
-                    match resolve_restore_chain(&headers, target_utc) {
+                    // Use the single shared MS SQL chain planner & script renderer (native extracted paths,
+                    // local-TZ STOPAT, WITH MOVE, and db2worm-restore prepare instructions — never `.7z` paths, #21)!
+                    let manifests: Vec<_> = rows.iter().map(|r| r.manifest.clone()).collect();
+                    match build_mssql_plan_from_manifests(&manifests, target_utc) {
                         Ok(plan) => {
                             covered_until = plan.covered_until_utc.to_rfc3339();
                             let test_db = format!("{}_RestoreTest", plan.database_name);
-                            let q_db = quote_ident(&test_db).unwrap_or(test_db.clone());
-                            for step in &plan.steps {
+                            let mut native_steps = Vec::with_capacity(plan.steps.len());
+                            for (idx, step) in plan.steps.iter().enumerate() {
                                 plan_steps.push(PlanStepView {
                                     kind: step.backup_kind.as_str().to_string(),
                                     finished_utc: step
@@ -607,22 +621,42 @@ async fn restore_handler(
                                         .to_string(),
                                     archive: step.file_path.clone(),
                                 });
-                                let q_file = quote_literal(&step.file_path).unwrap_or_default();
-                                match step.backup_kind {
-                                    BackupKind::Full | BackupKind::Diff => {
-                                        sql_preview.push_str(&format!(
-                                            "RESTORE DATABASE {q_db} FROM DISK = {q_file} WITH NORECOVERY, CHECKSUM;\n"
-                                        ));
-                                    }
-                                    BackupKind::Log => {
-                                        sql_preview.push_str(&format!(
-                                            "RESTORE LOG {q_db} FROM DISK = {q_file} WITH NORECOVERY, CHECKSUM;\n"
-                                        ));
-                                    }
-                                }
+                                let matched = manifests
+                                    .iter()
+                                    .find(|m| m.archive_file_name == step.file_path);
+                                let native_path = if let Some(m) = matched {
+                                    format!(
+                                        r"C:\DB2WORM-Restore\step_{idx:03}_{}\{}",
+                                        m.backup_id, m.original_file_name
+                                    )
+                                } else {
+                                    format!(r"C:\DB2WORM-Restore\step_{idx:03}\{}", step.file_path)
+                                };
+                                native_steps.push((step.backup_kind, native_path));
                             }
-                            sql_preview
-                                .push_str(&format!("RESTORE DATABASE {q_db} WITH RECOVERY;\n"));
+                            let first_full = plan.steps.first();
+                            let rendered = generate_mssql_restore_script_with_options(
+                                &test_db,
+                                &native_steps,
+                                &MsSqlRestoreScriptOptions {
+                                    allow_overwrite: false,
+                                    stop_at_utc: target_utc,
+                                    server_utc_offset_minutes: first_full
+                                        .and_then(|s| s.server_utc_offset_minutes),
+                                    logical_files: first_full
+                                        .map(|s| s.logical_files.as_slice())
+                                        .unwrap_or(&[]),
+                                    relocate_data_dir: None,
+                                },
+                            )
+                            .unwrap_or_else(|e| format!("-- error: {e}"));
+                            sql_preview = format!(
+                                "-- Step 1: Extract & verify native files using:\n--   db2worm-restore prepare --database \"{}\" --output-dir C:\\DB2WORM-Restore{}\n\n{rendered}",
+                                plan.database_name,
+                                target_utc
+                                    .map(|t| format!(" --stop-at {}", t.to_rfc3339()))
+                                    .unwrap_or_default()
+                            );
                         }
                         Err(err) => plan_error = err.to_string(),
                     }
@@ -900,14 +934,24 @@ async fn add_database_handler(
                 .windows_auth
                 .as_deref()
                 .is_some_and(|v| v == "true" || v == "on" || v == "1"),
+        trust_server_certificate: false,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        msdb_cleanup_retention_days: None,
+        require_pg_globals: false,
         sql_compress: false,
         enabled: true,
     };
 
     let mut candidate = current.clone();
-    candidate
-        .databases
-        .retain(|d| !d.name.eq_ignore_ascii_case(&target.name));
+    // Preserve same-name databases on distinct hosts/instances instead of clobbering by name alone (#14).
+    candidate.databases.retain(|d| {
+        !(d.name.eq_ignore_ascii_case(&target.name)
+            && d.engine == target.engine
+            && d.host.eq_ignore_ascii_case(&target.host)
+            && d.port == target.port
+            && d.instance_name == target.instance_name)
+    });
     candidate.databases.push(target.clone());
 
     match candidate.save(&state.config_path) {

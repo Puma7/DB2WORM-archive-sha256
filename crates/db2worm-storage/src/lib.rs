@@ -69,6 +69,8 @@ mod tests {
             worm_level_at_upload: WormProtectionLevel::Configured,
             mssql_lsn: None,
             tool_version: "1.0.0-rc.1".to_string(),
+            source_id: None,
+            pg_globals_status: None,
         }
     }
 

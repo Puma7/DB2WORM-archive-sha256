@@ -2,13 +2,14 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use db2worm_core::{
-    AuditEvent, AuditOutcome, BackupId, BackupKind, BackupManifest, DatabaseEngine, OperationId,
-    WormProtectionLevel,
+    AuditEvent, AuditOutcome, BackupId, BackupKind, BackupManifest, DatabaseEngine,
+    MANIFEST_FILE_SUFFIX, OperationId, WormProtectionLevel, is_internal_storage_dir,
 };
-use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path, reconstruct_manifests_in_dir};
+use db2worm_db_mssql::{BackupHeaderInfo, resolve_best_reachable_chain};
+use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error::CatalogError;
 
@@ -29,6 +30,9 @@ pub struct DatabaseSummary {
     pub latest_full_utc: Option<DateTime<Utc>>,
     pub latest_diff_utc: Option<DateTime<Utc>>,
     pub latest_log_utc: Option<DateTime<Utc>>,
+    /// Latest manifest upload timestamp (distinct from actual recoverable point, #9).
+    pub latest_uploaded_utc: Option<DateTime<Utc>>,
+    /// Latest actually recoverable point backed by a valid FULL/chain anchor (`None` for LOG-only, #9).
     pub recoverable_until_utc: Option<DateTime<Utc>>,
     pub backup_count: usize,
     pub total_archive_bytes: u64,
@@ -263,26 +267,33 @@ impl CatalogStore {
     }
 
     /// Computes per-database dashboard summaries ("Recoverable up to HH:MM", WORM level, totals).
+    /// Distinguishes `latest_uploaded_utc` from `recoverable_until_utc` using real chain/anchor checks (#9).
     pub fn database_summaries(&self) -> Result<Vec<DatabaseSummary>, CatalogError> {
         let rows = self.list_backups(None, 50_000)?;
-        let mut map: std::collections::BTreeMap<String, DatabaseSummary> =
-            std::collections::BTreeMap::new();
+        let mut grouped: std::collections::BTreeMap<
+            String,
+            (DatabaseSummary, Vec<BackupManifest>),
+        > = std::collections::BTreeMap::new();
 
         for row in rows {
             let m = &row.manifest;
-            let entry = map
-                .entry(m.database_name.clone())
-                .or_insert_with(|| DatabaseSummary {
-                    database_name: m.database_name.clone(),
-                    engine: m.engine,
-                    latest_full_utc: None,
-                    latest_diff_utc: None,
-                    latest_log_utc: None,
-                    recoverable_until_utc: None,
-                    backup_count: 0,
-                    total_archive_bytes: 0,
-                    worm_level: row.verified_worm_level,
-                });
+            let (entry, manifests) = grouped.entry(m.database_name.clone()).or_insert_with(|| {
+                (
+                    DatabaseSummary {
+                        database_name: m.database_name.clone(),
+                        engine: m.engine,
+                        latest_full_utc: None,
+                        latest_diff_utc: None,
+                        latest_log_utc: None,
+                        latest_uploaded_utc: None,
+                        recoverable_until_utc: None,
+                        backup_count: 0,
+                        total_archive_bytes: 0,
+                        worm_level: row.verified_worm_level,
+                    },
+                    Vec::new(),
+                )
+            });
 
             entry.backup_count += 1;
             entry.total_archive_bytes = entry
@@ -300,11 +311,17 @@ impl CatalogStore {
                     update_max_time(&mut entry.latest_log_utc, m.created_at_utc);
                 }
             }
-            update_max_time(&mut entry.recoverable_until_utc, m.created_at_utc);
+            update_max_time(&mut entry.latest_uploaded_utc, m.created_at_utc);
             entry.worm_level = strongest_worm_rank(entry.worm_level, row.verified_worm_level);
+            manifests.push(row.manifest);
         }
 
-        Ok(map.into_values().collect())
+        let mut summaries = Vec::with_capacity(grouped.len());
+        for (_, (mut summary, manifests)) in grouped {
+            summary.recoverable_until_utc = compute_honest_recoverable_until(&summary, &manifests);
+            summaries.push(summary);
+        }
+        Ok(summaries)
     }
 
     pub fn record_restore_test(&self, rec: &RestoreTestRecord) -> Result<(), CatalogError> {
@@ -457,14 +474,39 @@ impl CatalogStore {
         let mut imported = 0usize;
 
         for db_entry in db_dirs {
-            if !db_entry.is_dir || db_entry.name.starts_with('_') {
+            if !db_entry.is_dir || is_internal_storage_dir(&db_entry.name) {
                 continue;
             }
             let db_rel = join_rel(&root, &db_entry.name);
             for kind_dir in ["FULL", "DIFF", "LOG"] {
                 let tier_rel = join_rel(&db_rel, kind_dir);
-                let manifests = reconstruct_manifests_in_dir(backend, &tier_rel).await?;
-                for manifest in manifests {
+                let entries = match backend.list_dir(&tier_rel).await {
+                    Ok(e) => e,
+                    Err(err) => {
+                        warn!(path = %tier_rel, error = %err, "Skipping unreadable tier directory during catalog reconstruction");
+                        continue;
+                    }
+                };
+                for file in entries {
+                    if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
+                        continue;
+                    }
+                    let manifest_rel = join_rel(&tier_rel, &file.name);
+                    let raw = match backend.read_bytes(&manifest_rel).await {
+                        Ok(b) => b,
+                        Err(err) => {
+                            warn!(path = %manifest_rel, error = %err, "Skipping unreadable manifest during catalog reconstruction");
+                            continue;
+                        }
+                    };
+                    let text = String::from_utf8_lossy(&raw);
+                    let manifest = match BackupManifest::from_json(&text) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            warn!(path = %manifest_rel, error = %err, "Skipping malformed manifest during catalog reconstruction");
+                            continue;
+                        }
+                    };
                     let archive_rel = join_rel(&tier_rel, &manifest.archive_file_name);
                     self.record_backup(target_id, &archive_rel, &manifest)?;
                     imported += 1;
@@ -533,6 +575,65 @@ fn update_max_time(slot: &mut Option<DateTime<Utc>>, candidate: DateTime<Utc>) {
     match slot {
         Some(existing) if *existing >= candidate => {}
         _ => *slot = Some(candidate),
+    }
+}
+
+/// Computes an honest `recoverable_until_utc` using real chain/FULL-anchor rules (#9):
+/// - MS SQL with LSN metadata: resolves the best reachable intact FULL[+DIFF+LOG] chain.
+/// - MS SQL without LSN metadata (legacy): requires at least one FULL backup anchor.
+/// - PostgreSQL: latest FULL dump snapshot timestamp (never non-FULL).
+fn compute_honest_recoverable_until(
+    summary: &DatabaseSummary,
+    manifests: &[BackupManifest],
+) -> Option<DateTime<Utc>> {
+    match summary.engine {
+        DatabaseEngine::PostgreSql => summary.latest_full_utc,
+        DatabaseEngine::MsSql => {
+            let mut headers = Vec::new();
+            let mut has_any_lsn = false;
+            for m in manifests {
+                if let Some(lsn) = &m.mssql_lsn {
+                    has_any_lsn = true;
+                    if let (Ok(first), Ok(last), Ok(cp), Ok(db_lsn)) = (
+                        lsn.first_lsn.parse::<u128>(),
+                        lsn.last_lsn.parse::<u128>(),
+                        lsn.checkpoint_lsn.parse::<u128>(),
+                        lsn.database_backup_lsn.parse::<u128>(),
+                    ) {
+                        headers.push(BackupHeaderInfo {
+                            file_path: m.archive_file_name.clone(),
+                            database_name: m.database_name.clone(),
+                            backup_kind: m.backup_kind,
+                            is_copy_only: m.is_copy_only,
+                            is_damaged: lsn.is_damaged,
+                            first_lsn: first,
+                            last_lsn: last,
+                            checkpoint_lsn: cp,
+                            database_backup_lsn: db_lsn,
+                            backup_set_guid: lsn.backup_set_guid.clone(),
+                            differential_base_guid: lsn.differential_base_guid.clone(),
+                            recovery_fork_id: lsn.recovery_fork_id.clone(),
+                            backup_start_utc: lsn.backup_start_utc.unwrap_or(m.created_at_utc),
+                            backup_finish_utc: lsn.backup_finish_utc.unwrap_or(m.created_at_utc),
+                            server_utc_offset_minutes: lsn.server_utc_offset_minutes,
+                            logical_files: lsn.logical_files.clone(),
+                        });
+                    }
+                }
+            }
+            if has_any_lsn {
+                resolve_best_reachable_chain(&headers, None)
+                    .ok()
+                    .map(|best| best.plan.covered_until_utc)
+            } else {
+                // Without LSN headers, never claim a LOG-only database is recoverable!
+                summary.latest_full_utc.map(|full_ts| {
+                    summary
+                        .latest_uploaded_utc
+                        .map_or(full_ts, |up| up.max(full_ts))
+                })
+            }
+        }
     }
 }
 

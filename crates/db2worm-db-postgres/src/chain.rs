@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PgError;
 
+/// Default PostgreSQL WAL segment size (16 MiB).
+pub const DEFAULT_PG_WAL_SEGSIZE_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PgBaseBackupInfo {
     pub backup_id: String,
@@ -20,7 +23,11 @@ pub struct PgBaseBackupInfo {
 pub struct PgWalSegmentInfo {
     pub file_name: String,
     pub path: String,
+    /// When the WAL file arrived in the archive store (NOT transaction commit time!).
     pub archived_at_utc: DateTime<Utc>,
+    /// Verified latest transaction commit timestamp recorded inside this WAL segment (#19).
+    #[serde(default)]
+    pub last_commit_utc: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +36,8 @@ pub struct PgRestorePlan {
     pub wal_segments: Vec<PgWalSegmentInfo>,
     pub covered_until_utc: DateTime<Utc>,
     pub target_utc: Option<DateTime<Utc>>,
+    /// True only when commit timestamps confirm coverage beyond the base backup finish boundary (#19).
+    pub commit_coverage_verified: bool,
 }
 
 /// Parses a standard 24-hex-digit PostgreSQL WAL segment filename (`TTTTTTTTLLLLLLLLSSSSSSSS`).
@@ -51,17 +60,37 @@ pub fn format_wal_filename(timeline: u32, log_id: u32, seg_id: u32) -> String {
     format!("{timeline:08X}{log_id:08X}{seg_id:08X}")
 }
 
-/// Advances a PostgreSQL 16 MiB WAL segment coordinate by one (wrapping `seg_id` at `0xFF`).
+/// Advances a PostgreSQL WAL segment coordinate by one for a given `wal_segsize_bytes`
+/// (power-of-two in `1 MiB..=1 GiB`; defaults to 16 MiB where wrap occurs at `0xFF`).
 #[must_use]
-pub const fn next_wal_coords(timeline: u32, log_id: u32, seg_id: u32) -> (u32, u32, u32) {
-    if seg_id >= 0xFF {
+pub const fn next_wal_coords_with_segsize(
+    timeline: u32,
+    log_id: u32,
+    seg_id: u32,
+    wal_segsize_bytes: u64,
+) -> (u32, u32, u32) {
+    let segs_per_log: u64 = if wal_segsize_bytes == 0 || wal_segsize_bytes > 0x1_0000_0000 {
+        0x100
+    } else {
+        0x1_0000_0000 / wal_segsize_bytes
+    };
+    let max_seg = (segs_per_log.saturating_sub(1)) as u32;
+    if seg_id >= max_seg {
         (timeline, log_id.saturating_add(1), 0)
     } else {
         (timeline, log_id, seg_id + 1)
     }
 }
 
+/// Advances a standard 16 MiB PostgreSQL WAL segment coordinate by one (wrapping `seg_id` at `0xFF`).
+#[must_use]
+pub const fn next_wal_coords(timeline: u32, log_id: u32, seg_id: u32) -> (u32, u32, u32) {
+    next_wal_coords_with_segsize(timeline, log_id, seg_id, DEFAULT_PG_WAL_SEGSIZE_BYTES)
+}
+
 /// Resolves a gap-free PostgreSQL physical PITR chain (`pg_basebackup` + contiguous WAL segments).
+/// Never treats delayed WAL arrival (`archived_at_utc`) as proof of transaction commit coverage (#19):
+/// recovery coverage advances strictly on `last_commit_utc` when available.
 pub fn resolve_pg_pitr_chain(
     base_backups: &[PgBaseBackupInfo],
     wal_segments: &[PgWalSegmentInfo],
@@ -95,6 +124,7 @@ pub fn resolve_pg_pitr_chain(
     let mut chosen = Vec::new();
     let mut cur = (start_tl, start_log, start_seg);
     let mut covered_until = base.finished_at_utc;
+    let mut any_commit_ts = false;
 
     // 1) Require every WAL segment from start_wal through stop_wal (mandatory for consistent basebackup recovery).
     let mut reached_stop = false;
@@ -111,7 +141,10 @@ pub fn resolve_pg_pitr_chain(
             });
         };
         chosen.push((*seg).clone());
-        covered_until = covered_until.max(seg.archived_at_utc);
+        if let Some(commit_ts) = seg.last_commit_utc {
+            covered_until = covered_until.max(commit_ts);
+            any_commit_ts = true;
+        }
         if cur == (stop_tl, stop_log, stop_seg) {
             reached_stop = true;
             break;
@@ -134,10 +167,12 @@ pub fn resolve_pg_pitr_chain(
         }
         if let Some(seg) = wal_by_coords.get(&next_cur) {
             chosen.push((*seg).clone());
-            covered_until = covered_until.max(seg.archived_at_utc);
+            if let Some(commit_ts) = seg.last_commit_utc {
+                covered_until = covered_until.max(commit_ts);
+                any_commit_ts = true;
+            }
             next_cur = next_wal_coords(next_cur.0, next_cur.1, next_cur.2);
         } else {
-            // If a later WAL exists on this timeline beyond a missing segment, fail with WalGapDetected!
             if let Some((_, detached)) = timeline_wals.iter().find(|(c, _)| next_cur.cmp(c).is_lt())
             {
                 return Err(PgError::WalGapDetected {
@@ -164,5 +199,6 @@ pub fn resolve_pg_pitr_chain(
         wal_segments: chosen,
         covered_until_utc: covered_until,
         target_utc,
+        commit_coverage_verified: any_commit_ts || target_utc == Some(base.finished_at_utc),
     })
 }

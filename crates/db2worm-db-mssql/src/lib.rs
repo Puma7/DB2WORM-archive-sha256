@@ -4,9 +4,13 @@ pub mod config;
 pub mod error;
 pub mod maintenance;
 
-pub use chain::{BackupHeaderInfo, RestorePlan, resolve_restore_chain};
+pub use chain::{
+    BackupHeaderInfo, BestReachablePlan, RestorePlan, resolve_best_reachable_chain,
+    resolve_restore_chain,
+};
 pub use client::{
-    DatabaseInfo, ForeignBackupRecord, MsSqlClient, SqlServiceInfo, quote_ident, quote_literal,
+    DatabaseInfo, ForeignBackupRecord, MsSqlClient, SqlServiceInfo, build_sql_like_prefix_pattern,
+    decode_backup_type_code, naive_server_local_to_utc, quote_ident, quote_literal,
 };
 pub use config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 pub use error::MsSqlError;
@@ -17,14 +21,20 @@ pub use maintenance::{
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use chrono::NaiveDate;
+    use db2worm_core::BackupKind;
+
     use super::*;
 
     #[test]
-    fn quotes_sql_identifiers_and_literals_safely() {
+    fn quotes_sql_identifiers_literals_and_validates_tls_and_header_decoders() {
         assert_eq!(quote_ident("eazybusiness").unwrap(), "[eazybusiness]");
         assert_eq!(quote_ident("bad]name").unwrap(), "[bad]]name]");
         assert!(quote_ident("").is_err());
         assert!(quote_ident("null\0byte").is_err());
+        // sqlcmd `!!` newline OS command injection must be blocked (#48)
+        assert!(quote_ident("db\n!!calc.exe").is_err());
+        assert!(quote_ident("db\r\n!!whoami").is_err());
 
         assert_eq!(
             quote_literal(r"C:\SQLBackup\o'clock.bak").unwrap(),
@@ -32,7 +42,9 @@ mod tests {
         );
         assert!(quote_literal("").is_err());
         assert!(quote_literal("bad\0path").is_err());
+        assert!(quote_literal("a.bak'\n!!whoami\n--").is_err());
 
+        // TLS validation enabled by default (#48), opt-in trust & CA cert supported
         let sql_cfg = MsSqlConfig::with_sql_login(
             "127.0.0.1",
             Some(DEFAULT_MSSQL_PORT),
@@ -41,11 +53,47 @@ mod tests {
             db2worm_core::SecretString::new("pw"),
         );
         assert_eq!(sql_cfg.port, Some(1433));
-        assert!(sql_cfg.trust_server_certificate);
+        assert!(!sql_cfg.trust_server_certificate);
+        let trusted = sql_cfg
+            .clone()
+            .with_trust_server_certificate(true)
+            .with_ca_cert_path("/etc/ssl/sql-ca.pem");
+        assert!(trusted.trust_server_certificate);
+        assert!(trusted.ca_cert_path.is_some());
 
         let win_cfg =
             MsSqlConfig::with_windows_integrated("127.0.0.1", None, Some("WAWI".to_string()));
         assert_eq!(win_cfg.instance_name.as_deref(), Some("WAWI"));
+        assert!(!win_cfg.trust_server_certificate);
         assert!(matches!(win_cfg.auth, MsSqlAuth::WindowsIntegrated));
+
+        // BackupType i16 decoding (#5)
+        assert_eq!(
+            decode_backup_type_code(1, "f.bak").unwrap(),
+            BackupKind::Full
+        );
+        assert_eq!(
+            decode_backup_type_code(2, "l.trn").unwrap(),
+            BackupKind::Log
+        );
+        assert_eq!(
+            decode_backup_type_code(5, "d.bak").unwrap(),
+            BackupKind::Diff
+        );
+        assert!(decode_backup_type_code(4, "x.bak").is_err());
+
+        // Server local datetime -> UTC conversion (#22/#41)
+        let local_cest = NaiveDate::from_ymd_opt(2026, 7, 15)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let utc_dt = naive_server_local_to_utc(local_cest, 120);
+        assert_eq!(utc_dt.to_rfc3339(), "2026-07-15T12:30:00+00:00");
+
+        // SQL LIKE prefix escaping (#35)
+        assert_eq!(
+            build_sql_like_prefix_pattern(r"C:\SQL_Backup\100%[a]!\"),
+            r"C:\SQL!_Backup\100!%![a]!!%"
+        );
     }
 }
