@@ -19,7 +19,10 @@ use db2worm_restore::{
     build_mssql_plan_from_manifests, generate_mssql_restore_script, reconstruct_all_timelines,
     stage_and_decrypt_chain,
 };
-use db2worm_storage::{LocalStorageBackend, NasVendorProfile, StorageError, upload_backup_atomic};
+use db2worm_storage::{
+    LocalStorageBackend, NasVendorProfile, StorageError, UploadOptions, upload_backup_atomic,
+    upload_backup_atomic_with_options,
+};
 use db2worm_watch::{WatchConfig, run_nas_audit};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -541,13 +544,50 @@ async fn chaos_worm_circuit_breaker_and_retention_chain_protection() {
         None,
     );
 
-    let err = upload_backup_atomic(&backend, "DB2WORM", &payload, &manifest)
-        .await
-        .unwrap_err();
+    let aged_opts = UploadOptions {
+        part_stale_age: std::time::Duration::ZERO,
+        max_stuck_part_bytes: 0,
+        ..UploadOptions::default()
+    };
+    let err =
+        upload_backup_atomic_with_options(&backend, "DB2WORM", &payload, &manifest, &aged_opts)
+            .await
+            .unwrap_err();
     assert!(matches!(
         err,
         StorageError::CircuitBreakerTripped { stuck_count: 3, .. }
     ));
+
+    // LOG tier must NEVER be permanently bricked by old WORM-locked `.part` leftovers (#59)!
+    let log_dir = nas_dir.path().join("DB2WORM").join("App").join("LOG");
+    fs::create_dir_all(&log_dir).unwrap();
+    for i in 1..=3 {
+        let z = format!("DB2WORM/App/LOG/zombie_log_{i}.7z.part");
+        fs::write(log_dir.join(format!("zombie_log_{i}.7z.part")), b"partial").unwrap();
+        backend.lock_path(&z).unwrap();
+    }
+    let log_manifest = build_mssql_manifest(
+        "App",
+        BackupKind::Log,
+        now,
+        "fresh_log.7z",
+        13,
+        sha256_file(&payload).unwrap().0,
+        "app.trn",
+        13,
+        "20",
+        "30",
+        "10",
+        "10",
+        "g-log",
+        None,
+    );
+    let log_out =
+        upload_backup_atomic_with_options(&backend, "DB2WORM", &payload, &log_manifest, &aged_opts)
+            .await
+            .unwrap();
+    assert_eq!(log_out.stuck_part_files, 3);
+    assert!(log_out.stuck_part_warning.is_some());
 
     // Clean up read-only zombie files for tempdir drop
     for i in 1..=3 {

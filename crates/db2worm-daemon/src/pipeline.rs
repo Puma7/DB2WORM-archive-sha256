@@ -18,8 +18,9 @@ use db2worm_restore::{
     stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
 };
 use db2worm_storage::{
-    LocalStorageBackend, S3Config, S3ObjectLockBackend, S3ObjectLockMode, Smb3Config,
-    Smb3StorageBackend, StorageBackend, StorageError, upload_backup_atomic,
+    DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
+    S3ObjectLockMode, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError,
+    upload_backup_atomic,
 };
 use db2worm_tailscale::{TailscaleConfig, run_preflight};
 use thiserror::Error;
@@ -192,6 +193,8 @@ pub async fn open_configured_storage(
             secret_access_key: SecretString::new(secret_key),
             object_lock_mode: lock_mode,
             retention_days: cfg.storage.worm_lock_days,
+            allow_insecure_http: false,
+            multipart_part_size_bytes: DEFAULT_S3_MULTIPART_PART_BYTES,
         })?;
         return Ok(Box::new(s3));
     }
@@ -405,13 +408,14 @@ pub async fn execute_backup_pipeline(
                 .iter()
                 .find(|r| r.manifest.archive_file_name == candidate.archive_file_name)
             {
-                match backend.delete_file(&row.rel_path).await {
-                    Ok(()) => {
+                match backend.delete_all_versions(&row.rel_path).await {
+                    Ok(removed) if removed > 0 => {
                         let manifest_rel =
                             format!("{}{}", row.rel_path, db2worm_core::MANIFEST_FILE_SUFFIX);
-                        let _ = backend.delete_file(&manifest_rel).await;
+                        let _ = backend.delete_all_versions(&manifest_rel).await;
                         retention_deleted += 1;
                     }
+                    Ok(_) => {}
                     Err(StorageError::AccessDenied { .. }) => {
                         // Active WORM compliance lock on NAS — expected, never treat as fatal.
                         warn!(path = %row.rel_path, "Skipping WORM-locked file during retention");

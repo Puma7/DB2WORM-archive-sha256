@@ -24,11 +24,24 @@ pub enum StorageError {
     },
 
     #[error(
-        "Circuit breaker tripped in '{dir}': {stuck_count} locked '.part' files found (max allowed: {max_allowed})"
+        "Remote checksum verification failed for '{path}': expected SHA-256 {expected}, got {actual}"
+    )]
+    RemoteChecksumMismatch {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("Remote manifest verification failed for '{path}': {detail}")]
+    RemoteManifestInvalid { path: String, detail: String },
+
+    #[error(
+        "Circuit breaker tripped in '{dir}': {stuck_count} locked '.part' files ({stuck_bytes} B) found (max allowed: {max_allowed})"
     )]
     CircuitBreakerTripped {
         dir: String,
         stuck_count: usize,
+        stuck_bytes: u64,
         max_allowed: usize,
     },
 

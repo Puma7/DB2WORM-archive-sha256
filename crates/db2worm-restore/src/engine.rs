@@ -146,9 +146,8 @@ pub async fn stage_and_decrypt_chain(
             &join_rel(&db_dir, manifest.backup_kind.as_str()),
             &manifest.archive_file_name,
         );
-        let bytes = backend.read_bytes(&rel).await?;
         let local_archive = archive_tmp.join(&manifest.archive_file_name);
-        std::fs::write(&local_archive, &bytes)?;
+        backend.read_file_to_local(&rel, &local_archive).await?;
 
         if !verify_file_sha256(&local_archive, &manifest.archive_sha256)? {
             return Err(RestoreError::ChecksumMismatch(
@@ -255,9 +254,8 @@ pub async fn stage_and_decrypt_postgres_dump(
         &manifest.archive_file_name,
     );
 
-    let bytes = backend.read_bytes(&rel).await?;
     let local_archive = archive_tmp.join(&manifest.archive_file_name);
-    std::fs::write(&local_archive, &bytes)?;
+    backend.read_file_to_local(&rel, &local_archive).await?;
 
     if !verify_file_sha256(&local_archive, &manifest.archive_sha256)? {
         return Err(RestoreError::ChecksumMismatch(
