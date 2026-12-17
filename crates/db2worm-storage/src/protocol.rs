@@ -492,6 +492,8 @@ mod protocol_tests {
             worm_level_at_upload: WormProtectionLevel::Standard,
             mssql_lsn: None,
             tool_version: "1.0.0-rc.1".to_string(),
+            source_id: None,
+            pg_globals_status: None,
         };
         assert!(
             upload_backup_atomic(&local, "DB2WORM", &fake_src, &m)
