@@ -730,10 +730,13 @@ mod tests {
             Some((24, 9))
         );
         assert_eq!(parse_seven_zip_version("unrelated banner"), None);
+        assert_eq!(parse_seven_zip_version("7-Zip without-numeric-ver"), None);
         assert!(is_known_vulnerable_version((24, 9)));
         assert!(is_known_vulnerable_version((25, 0)));
         assert!(!is_known_vulnerable_version((25, 1)));
         assert!(!is_known_vulnerable_version((26, 6)));
+
+        assert!(parse_slt_members("no separator here").is_empty());
 
         let slt = "\
 ----------
@@ -749,9 +752,20 @@ Path = link_out
 Size = 0
 Attributes = L -rw-r--r--
 Symbolic Link = /etc/passwd
+
+Path = unix_link
+Size = 0
+Attributes = _ lrwxrwxrwx
+
+Path = folder_a
+Size = 0
+Folder = +
+Attributes = D
 ";
         let members = parse_slt_members(slt);
-        assert_eq!(members.len(), 3);
+        assert_eq!(members.len(), 5);
+        assert!(members[3].is_symlink);
+        assert!(members[4].is_dir);
         assert!(validate_archive_members(&members[0..1], Some(4096)).is_ok());
         assert!(matches!(
             validate_archive_members(&members[0..1], Some(4095)),
@@ -769,20 +783,50 @@ Symbolic Link = /etc/passwd
             Err(ArchiverError::UnsafeArchiveMember(_))
         ));
         assert!(matches!(
-            validate_archive_members(&[], None),
+            validate_archive_members(&members[3..4], None),
             Err(ArchiverError::UnsafeArchiveMember(_))
         ));
         assert!(matches!(
-            validate_archive_members(
-                &[ArchiveMemberInfo {
-                    path: "subdir".to_string(),
-                    size_bytes: 0,
-                    is_dir: true,
-                    is_symlink: false,
-                }],
-                None
-            ),
+            validate_archive_members(&members[4..5], None),
             Err(ArchiverError::UnsafeArchiveMember(_))
+        ));
+        assert!(matches!(
+            validate_archive_members(&[], None),
+            Err(ArchiverError::UnsafeArchiveMember(_))
+        ));
+
+        // Cross-platform verification of Windows sibling `7z.dll` presence & SHA-256 pinning
+        let fake_dir = tempdir().unwrap();
+        let fake_exe = fake_dir.path().join("7z.exe");
+        std::fs::write(&fake_exe, b"fake-7z-exe").unwrap();
+        let (exe_sha, _) = sha256_file(&fake_exe).unwrap();
+        let fake_cfg = SevenZipConfig {
+            binary_path: fake_exe.clone(),
+            expected_sha256: Some(exe_sha),
+            expected_dll_sha256: None,
+            compression_level: DEFAULT_COMPRESSION_LEVEL,
+            max_threads: Some(DEFAULT_MAX_THREADS),
+            encrypt_headers: true,
+            low_priority: true,
+            max_extract_bytes: None,
+            command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
+        };
+        let no_dll_archiver = SevenZipArchiver::new(fake_cfg.clone()).unwrap();
+        assert!(matches!(
+            no_dll_archiver.verify_binary(),
+            Err(ArchiverError::DllNotFound(_))
+        ));
+        let fake_dll = fake_dir.path().join("7z.dll");
+        std::fs::write(&fake_dll, b"fake-7z-dll").unwrap();
+        let (dll_sha, _) = sha256_file(&fake_dll).unwrap();
+        let good_dll_archiver =
+            SevenZipArchiver::new(fake_cfg.clone().with_expected_dll_sha256(dll_sha)).unwrap();
+        assert!(good_dll_archiver.verify_binary().is_ok());
+        let bad_dll_archiver =
+            SevenZipArchiver::new(fake_cfg.with_expected_dll_sha256("0".repeat(64))).unwrap();
+        assert!(matches!(
+            bad_dll_archiver.verify_binary(),
+            Err(ArchiverError::BinaryHashMismatch { .. })
         ));
 
         // Empty / whitespace / newline passwords must be rejected cleanly
@@ -960,6 +1004,16 @@ Symbolic Link = /etc/passwd
         assert!(matches!(
             archiver
                 .compress_file(&dir.path().join("missing.bak"), &archive, None)
+                .await,
+            Err(ArchiverError::InputNotFound(_))
+        ));
+        assert!(matches!(
+            archiver.compress_file(dir.path(), &archive, None).await,
+            Err(ArchiverError::InputNotFound(_))
+        ));
+        assert!(matches!(
+            archiver
+                .compress_files(&input, &[dir.path().to_path_buf()], &archive, None)
                 .await,
             Err(ArchiverError::InputNotFound(_))
         ));

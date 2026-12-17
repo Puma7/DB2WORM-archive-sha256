@@ -569,3 +569,31 @@ fn retry_on_sqlite_busy<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> rusql
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn retry_on_sqlite_busy_recovers_transient_busy_and_propagates_fatal() {
+        let mut calls = 0;
+        let ok = retry_on_sqlite_busy(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ))
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(calls, 3);
+
+        let err = retry_on_sqlite_busy::<()>(|| Err(rusqlite::Error::QueryReturnedNoRows));
+        assert!(matches!(err, Err(rusqlite::Error::QueryReturnedNoRows)));
+    }
+}
