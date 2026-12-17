@@ -658,6 +658,44 @@ pub fn next_job_action_after(
     None
 }
 
+/// Validates that a database `password_env` variable name is well-formed and does NOT reference
+/// reserved non-database daemon or cloud secrets (#92).
+pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || trimmed.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Err(format!(
+            "Invalid password_env name '{trimmed}': must match [A-Za-z_][A-Za-z0-9_]*"
+        ));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "DB2WORM_7Z_PASSWORD",
+        "DB2WORM_SMB_PASSWORD",
+        "DB2WORM_S3_ACCESS_KEY",
+        "DB2WORM_S3_SECRET_KEY",
+        "DB2WORM_SMTP_PASSWORD",
+        "DB2WORM_ADMIN_TOKEN",
+        "DB2WORM_SCRIPTS_DIR",
+    ];
+    const FORBIDDEN_PREFIXES: &[&str] = &["AWS_", "AZURE_", "GOOGLE_", "GCP_", "GITHUB_", "SSH_"];
+    if FORBIDDEN_EXACT.contains(&upper.as_str())
+        || FORBIDDEN_PREFIXES.iter().any(|p| upper.starts_with(p))
+    {
+        return Err(format!(
+            "password_env '{trimmed}' is reserved for non-database secrets and cannot be used as a database password variable (#92)"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates multi-server identity, DBMS connections, backup jobs, and restore/mirror tasks.
 pub fn validate_multi_server_config(
     server: &ServerIdentityConfig,
@@ -676,6 +714,9 @@ pub fn validate_multi_server_config(
         }
         if !conn_ids.insert(conn.id.trim().to_ascii_lowercase()) {
             return Err(format!("duplicate DBMS connection id '{}'", conn.id));
+        }
+        if let Some(pw_env) = conn.password_env.as_deref() {
+            validate_db_password_env_name(pw_env)?;
         }
         if conn.engine == DatabaseEngine::PostgreSql
             && conn.username.as_deref().is_none_or(|u| u.trim().is_empty())
@@ -1067,5 +1108,18 @@ mod tests {
             validate_multi_server_config(&server, std::slice::from_ref(&conn), &[job], &[bad_rt])
                 .is_err()
         );
+
+        // validate_db_password_env_name rejects reserved daemon/cloud secrets & bad identifiers (#92)
+        assert!(validate_db_password_env_name("").is_ok());
+        assert!(validate_db_password_env_name("DB2WORM_DB_PASSWORD").is_ok());
+        assert!(validate_db_password_env_name("ERP_SQL_PASS_1").is_ok());
+        assert!(validate_db_password_env_name("123_BAD").is_err());
+        assert!(validate_db_password_env_name("BAD-NAME").is_err());
+        assert!(validate_db_password_env_name("DB2WORM_7Z_PASSWORD").is_err());
+        assert!(validate_db_password_env_name("DB2WORM_S3_SECRET_KEY").is_err());
+        assert!(validate_db_password_env_name("AWS_SECRET_ACCESS_KEY").is_err());
+        let mut bad_conn_env = conn.clone();
+        bad_conn_env.password_env = Some("DB2WORM_7Z_PASSWORD".to_string());
+        assert!(validate_multi_server_config(&server, &[bad_conn_env], &[], &[]).is_err());
     }
 }

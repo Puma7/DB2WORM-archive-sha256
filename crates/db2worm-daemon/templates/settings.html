@@ -151,7 +151,7 @@
           </td>
           <td class="cell-nowrap">
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="testSavedConnection('{{ c.id }}', '{{ c.name }}', this)">{% if is_de %}Testen{% else %}Test{% endif %}</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-conn-id="{{ c.id }}" data-conn-name="{{ c.name }}" onclick="testSavedConnection(this)">{% if is_de %}Testen{% else %}Test{% endif %}</button>
               <form method="post" action="/settings/connections/remove" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ c.id }}" />
@@ -699,7 +699,7 @@
           </td>
           <td class="cell-nowrap">
             <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="testConfiguredDb('{{ db.name }}', this)" data-tip="{% if is_de %}Live-Verbindung, Online-Status, Recovery-Modell und BACKUP-Rechte prüfen{% else %}Run live connection, readiness, recovery model, and BACKUP privilege check{% endif %}">
+              <button type="button" class="btn btn-secondary btn-sm" data-db-name="{{ db.name }}" onclick="testConfiguredDb(this)" data-tip="{% if is_de %}Live-Verbindung, Online-Status, Recovery-Modell und BACKUP-Rechte prüfen{% else %}Run live connection, readiness, recovery model, and BACKUP privilege check{% endif %}">
                 {% if is_de %}Testen{% else %}Test{% endif %}
               </button>
               <form method="post" action="/settings/databases/remove" style="margin:0;">
@@ -1066,7 +1066,8 @@
     };
   }
 
-  async function testConfiguredDb(dbName, btn) {
+  async function testConfiguredDb(btn) {
+    const dbName = btn.dataset.dbName || '';
     btn.disabled = true;
     showInlineResult('configured-db-test-result', null, (IS_DE ? 'Teste Datenbank ' : 'Testing database ') + dbName + '…', []);
     try {
@@ -1220,7 +1221,9 @@
 
   toggleDbEngineFields();
 
-  async function testSavedConnection(connId, label, btn) {
+  async function testSavedConnection(btn) {
+    const connId = btn.dataset.connId || '';
+    const label = btn.dataset.connName || connId;
     btn.disabled = true;
     showInlineResult('saved-conn-test-result', null, label + ': ' + (IS_DE ? 'Prüfe Verbindung…' : 'Testing connection…'), []);
     try {

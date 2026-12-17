@@ -248,11 +248,24 @@ mod tests {
             SmtpTlsMode::None
         );
 
-        // URL validation & token redaction (#52)
+        // URL validation & token redaction (#52, #92)
         assert!(validate_notification_url("https://hooks.example.com/secret/token", false).is_ok());
         assert!(validate_notification_url("http://hooks.example.com/secret", false).is_err());
         assert!(
             validate_notification_url("https://169.254.169.254/latest/meta-data", true).is_err()
+        );
+        // IPv4-mapped IPv6 metadata & loopback bypasses MUST be rejected (#92)!
+        assert!(
+            validate_notification_url("https://[::ffff:169.254.169.254]/latest/meta-data", true)
+                .is_err()
+        );
+        assert!(validate_notification_url("https://[::ffff:127.0.0.1]/hook", false).is_err());
+        assert!(validate_notification_url("http://[::ffff:127.0.0.1]:8080/hook", true).is_ok());
+        assert!(validate_notification_url("https://localhost./hook", false).is_err());
+        assert!(validate_notification_url("https://sub.localhost/hook", false).is_err());
+        assert!(
+            validate_notification_url("https://metadata.google.internal/computeMetadata", true)
+                .is_err()
         );
         assert!(validate_notification_url("https://127.0.0.1/hook", false).is_err());
         assert!(validate_notification_url("http://127.0.0.1:8080/hook", true).is_ok());

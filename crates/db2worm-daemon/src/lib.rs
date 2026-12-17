@@ -38,7 +38,7 @@ pub use jobs::{
     JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode, RestoreMirrorTaskConfig,
     ServerIdentityConfig, SqlServerCompressionMode, due_job_actions_at, due_job_actions_in_range,
     next_job_action_after, parse_and_validate_7z_switches, render_backup_filename, slugify_id,
-    validate_multi_server_config,
+    validate_db_password_env_name, validate_multi_server_config,
 };
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
@@ -58,8 +58,10 @@ pub use service::{
     render_windows_service_commands, service_log_path_for_config,
 };
 pub use standby::{
-    HostHealthSnapshot, StandbyRestorePlan, build_standby_restore_plan,
-    collect_host_health_snapshot, resolve_script_invocation, run_custom_os_script,
+    HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan, build_standby_restore_plan,
+    collect_host_health_snapshot, configured_scripts_dir, is_sensitive_env_key,
+    resolve_script_invocation, run_custom_os_script, run_custom_os_script_in_dir,
+    validate_script_path_in_root,
 };
 pub use web::{AppState, build_router, csv_escape_field};
 
