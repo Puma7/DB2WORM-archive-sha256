@@ -42,6 +42,9 @@ pub enum ArchiverError {
     #[error("Invalid compression level {0} (must be 0..=9)")]
     InvalidCompressionLevel(u8),
 
+    #[error("Unsupported archiver configuration: {0}")]
+    UnsupportedConfig(String),
+
     #[error("Archive password was supplied but is empty or whitespace-only")]
     EmptyPassword,
 
@@ -138,6 +141,12 @@ impl SevenZipConfig {
         if self.compression_level > MAX_COMPRESSION_LEVEL {
             return Err(ArchiverError::InvalidCompressionLevel(
                 self.compression_level,
+            ));
+        }
+        if self.split_volume_mb.is_some() {
+            return Err(ArchiverError::UnsupportedConfig(
+                "Multi-volume split archives (split_volume_mb) are disabled until multi-volume WORM manifests exist; SMB3 streaming and S3 Multipart already support arbitrarily large single archives (#90)."
+                    .to_string(),
             ));
         }
         if !self.binary_path.is_file() {
@@ -1048,15 +1057,13 @@ Attributes = D
         assert!(zip_res.encrypted);
         assert!(!zip_res.header_encrypted);
 
+        // Multi-volume split_volume_mb MUST be rejected cleanly so multi-part archives never truncate silently (#90)
         let mut split_cfg = archiver.config().clone();
         split_cfg.split_volume_mb = Some(1);
-        let split_archiver = SevenZipArchiver::new(split_cfg).unwrap();
-        let split_out = dir.path().join("split_sample.7z");
-        let split_res = split_archiver
-            .compress_file(&input, &split_out, None)
-            .await
-            .unwrap();
-        assert!(split_res.archive_path.to_string_lossy().ends_with(".001"));
+        assert!(matches!(
+            SevenZipArchiver::new(split_cfg),
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
 
         // Validation guards
         let mut bad_level = archiver.config().clone();

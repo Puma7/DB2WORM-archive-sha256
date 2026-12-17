@@ -548,12 +548,20 @@ pub fn due_job_actions_at(
             let interval = sched.full_interval_hours.max(1);
             let hours_since_anchor = (hour + 24 - sched.full_hour_utc) % 24;
             minute == sched.full_minute_utc && hours_since_anchor.is_multiple_of(interval)
+        } else if sched.first_full_start_utc.is_none()
+            && (!sched.run_weekdays.is_empty() || !sched.days_of_month.is_empty())
+            && (sched.full_interval_hours == 168 || sched.full_interval_hours >= 672)
+        {
+            // Weekly (168h) / Monthly (>=672h) schedules constrained by explicit weekdays or days-of-month
+            // honor those day selectors directly instead of intersecting against Thursday Unix epoch 0 (#88).
+            hour == sched.full_hour_utc && minute == sched.full_minute_utc
         } else {
             let interval_days = i64::from(sched.full_interval_hours.div_ceil(24));
             let epoch_days = now_utc.timestamp().div_euclid(86_400);
+            // Anchor Monday (1970-01-05 = epoch day 4) when no explicit first_full_start_utc is set (#88).
             let anchor_days = sched
                 .first_full_start_utc
-                .map_or(0, |dt| dt.timestamp().div_euclid(86_400));
+                .map_or(4, |dt| dt.timestamp().div_euclid(86_400));
             hour == sched.full_hour_utc
                 && minute == sched.full_minute_utc
                 && (epoch_days - anchor_days).rem_euclid(interval_days) == 0
@@ -616,11 +624,15 @@ pub fn due_job_actions_in_range(
     if through_inclusive_utc <= after_exclusive_utc {
         return Vec::new();
     }
+    let prev_min = after_exclusive_utc.timestamp().div_euclid(60);
+    let end_min = through_inclusive_utc.timestamp().div_euclid(60);
+    if end_min <= prev_min {
+        return Vec::new();
+    }
     if !sched.run_missed_backups {
         return due_job_actions_at(sched, mode, through_inclusive_utc);
     }
-    let start_min = after_exclusive_utc.timestamp().div_euclid(60) + 1;
-    let end_min = through_inclusive_utc.timestamp().div_euclid(60);
+    let start_min = prev_min + 1;
     let capped_start = start_min.max(end_min - 1439);
     let mut actions = Vec::new();
     for m in capped_start..=end_min {
@@ -751,11 +763,15 @@ pub fn validate_multi_server_config(
                 job.name, job.compression.level
             ));
         }
-        if let Some(split_mb) = job.compression.split_volume_mb
-            && split_mb == 0
-        {
+        if job.compression.split_volume_mb.is_some() {
             return Err(format!(
-                "Backup job '{}' split_volume_mb must be >= 1 MiB when set",
+                "Backup job '{}': split_volume_mb is not supported yet (WORM manifests require single-file archives; SMB3 streaming & S3 Multipart already support arbitrarily large single archives, #90)",
+                job.name
+            ));
+        }
+        if job.compression.format == ArchiveFormat::None && job.compression.encrypt {
+            return Err(format!(
+                "Backup job '{}': encrypt = true cannot be combined with archive_format = none (use 7z or zip for AES-256 encryption, or disable encrypt explicitly, #89)",
                 job.name
             ));
         }
@@ -1089,11 +1105,63 @@ mod tests {
         );
 
         let mut bad_split = job.clone();
-        bad_split.compression.split_volume_mb = Some(0);
+        bad_split.compression.split_volume_mb = Some(4096);
         assert!(
             validate_multi_server_config(&server, std::slice::from_ref(&conn), &[bad_split], &[])
                 .is_err()
         );
+
+        let mut bad_none_enc = job.clone();
+        bad_none_enc.compression.format = ArchiveFormat::None;
+        bad_none_enc.compression.encrypt = true;
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[bad_none_enc],
+                &[]
+            )
+            .is_err()
+        );
+
+        // Regression tests for #88: no 30s double-firing when run_missed_backups = false,
+        // and weekly FULL (168h) + Sunday weekday without first_full_start_utc MUST fire!
+        let no_missed_sched = JobScheduleConfig {
+            run_missed_backups: false,
+            ..Default::default()
+        };
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 17, 1, 5, 10).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 17, 1, 5, 40).unwrap();
+        assert!(
+            due_job_actions_in_range(&no_missed_sched, OperatingMode::Production, t1, t2)
+                .is_empty()
+        );
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 17, 1, 4, 40).unwrap();
+        assert!(
+            due_job_actions_in_range(&no_missed_sched, OperatingMode::Production, t0, t1)
+                .contains(&ScheduledAction::FullRegular)
+        );
+
+        let weekly_sun = JobScheduleConfig {
+            full_interval_hours: 168,
+            full_hour_utc: 2,
+            full_minute_utc: 0,
+            run_weekdays: vec![7], // Sunday only
+            first_full_start_utc: None,
+            ..Default::default()
+        };
+        let sun = Utc.with_ymd_and_hms(2026, 12, 20, 2, 0, 0).unwrap(); // 2026-12-20 is Sunday
+        assert!(
+            due_job_actions_at(&weekly_sun, OperatingMode::Production, sun)
+                .contains(&ScheduledAction::FullRegular)
+        );
+        let next_sun = next_job_action_after(
+            &weekly_sun,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            Utc.with_ymd_and_hms(2026, 12, 17, 0, 0, 0).unwrap(),
+        );
+        assert_eq!(next_sun, Some(sun));
 
         let mut bad_sched = job.clone();
         bad_sched.schedule.days_of_month = vec![32];

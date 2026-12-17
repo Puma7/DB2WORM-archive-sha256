@@ -1,7 +1,8 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use chrono::Utc;
-use db2worm_archiver::{SevenZipArchiver, SevenZipConfig};
+use db2worm_archiver::{ArchiveFormatKind, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, OperationId, SecretString,
@@ -15,12 +16,75 @@ use serde::Serialize;
 use tracing::{error, info, warn};
 
 use crate::config::DaemonConfig;
-use crate::pipeline::{
-    PipelineError, check_network_gate, execute_automated_restore_test, execute_backup_pipeline,
-    open_configured_storage, replay_pending_uploads,
+use crate::jobs::{
+    ArchiveFormat, BrokenChainBehavior, CompressionPriority, SqlServerCompressionMode,
 };
-use crate::producers::{build_producer, cleanup_mssql_msdb_history};
+use crate::pipeline::{
+    PipelineError, PipelineExecutionOptions, check_network_gate, execute_automated_restore_test,
+    execute_backup_pipeline_with_options, open_configured_storage, replay_pending_uploads,
+};
+use crate::producers::{
+    ProducerExecutionOptions, build_producer_with_options, cleanup_mssql_msdb_history,
+};
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
+
+/// Per-job execution overrides threaded end-to-end from `BackupJobConfig` (#88, #89).
+#[derive(Debug, Clone)]
+pub struct JobExecutionOptions {
+    pub operation_id: Option<OperationId>,
+    pub alert_scope_prefix: Option<String>,
+    pub archive_format: ArchiveFormat,
+    pub compression_level: u8,
+    pub compression_priority: CompressionPriority,
+    pub extra_7z_switches: Vec<String>,
+    pub filename_template: Option<String>,
+    pub job_id_slug: Option<String>,
+    pub host_label: Option<String>,
+    pub archive_password_env: String,
+    pub staging_root_override: Option<PathBuf>,
+    pub local_backup_copy_dir: Option<PathBuf>,
+    pub subfolder_per_database: bool,
+    pub encrypt_connection: bool,
+    pub mssql_checksum: bool,
+    pub mssql_verify_after_backup: bool,
+    pub mssql_sql_compression: Option<SqlServerCompressionMode>,
+    pub force_copy_only: bool,
+    pub ignore_offline_databases: bool,
+    pub broken_chain_behavior: BrokenChainBehavior,
+    pub before_backup_sql: Option<String>,
+    pub after_backup_sql: Option<String>,
+    pub notify_on_failure: bool,
+}
+
+impl Default for JobExecutionOptions {
+    fn default() -> Self {
+        Self {
+            operation_id: None,
+            alert_scope_prefix: None,
+            archive_format: ArchiveFormat::SevenZip,
+            compression_level: 3,
+            compression_priority: CompressionPriority::BelowNormal,
+            extra_7z_switches: Vec::new(),
+            filename_template: None,
+            job_id_slug: None,
+            host_label: None,
+            archive_password_env: "DB2WORM_7Z_PASSWORD".to_string(),
+            staging_root_override: None,
+            local_backup_copy_dir: None,
+            subfolder_per_database: true,
+            encrypt_connection: true,
+            mssql_checksum: true,
+            mssql_verify_after_backup: true,
+            mssql_sql_compression: None,
+            force_copy_only: false,
+            ignore_offline_databases: false,
+            broken_chain_behavior: BrokenChainBehavior::GenerateWarning,
+            before_backup_sql: None,
+            after_backup_sql: None,
+            notify_on_failure: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionRunSummary {
@@ -41,6 +105,7 @@ fn pipeline_error_code(err: &PipelineError) -> &'static str {
         PipelineError::MissingArchivePassword => "E_MISSING_7Z_PASSWORD",
         PipelineError::UnencryptedArchiveRejected => "E_UNENCRYPTED_ARCHIVE",
         PipelineError::Producer(_) => "E_PRODUCER",
+        PipelineError::DatabaseSkippedOffline(_) => "I_SKIPPED_OFFLINE",
         PipelineError::RemoteVerificationFailed(_) => "E_REMOTE_VERIFY",
         PipelineError::Archiver(_) => "E_ARCHIVER",
         PipelineError::Storage(_) => "E_STORAGE_IO",
@@ -125,12 +190,34 @@ pub async fn execute_scheduled_action_with_options(
     action: ScheduledAction,
     allow_cutover_override: bool,
 ) -> ActionRunSummary {
-    let op_id = OperationId::new();
+    execute_scheduled_action_with_job_options(
+        cfg,
+        catalog,
+        action,
+        allow_cutover_override,
+        &JobExecutionOptions::default(),
+    )
+    .await
+}
+
+/// Full execution entrypoint honoring all `JobExecutionOptions` (format, switches, custom password env,
+/// staging override, secondary local folder, SQL hooks, per-job alert scoping, and parent `OperationId`, #88, #89).
+pub async fn execute_scheduled_action_with_job_options(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    action: ScheduledAction,
+    allow_cutover_override: bool,
+    job_opts: &JobExecutionOptions,
+) -> ActionRunSummary {
+    let op_id = job_opts.operation_id.unwrap_or_default();
     let mut succeeded_dbs = Vec::new();
     let mut failed_dbs: Vec<(String, String)> = Vec::new();
     let mut problem_keys: Vec<ProblemKey> = Vec::new();
     let mut preflight_warnings: Vec<String> = Vec::new();
-    let action_scope = format!("{action:?}");
+    let action_scope = match job_opts.alert_scope_prefix.as_deref() {
+        Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}:{action:?}"),
+        _ => format!("{action:?}"),
+    };
 
     // Enforce Test-mode isolation in the shared execution layer BEFORE touching storage or DB (#25)!
     if !allow_cutover_override && let Err(reason) = validate_action_for_mode(cfg.mode, action) {
@@ -211,11 +298,45 @@ pub async fn execute_scheduled_action_with_options(
     let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
         .ok()
         .map(SecretString::new);
+    let pw_env_name = if job_opts.archive_password_env.trim().is_empty() {
+        "DB2WORM_7Z_PASSWORD"
+    } else {
+        job_opts.archive_password_env.trim()
+    };
     let archive_pw = if cfg.encrypt_archives {
-        match std::env::var("DB2WORM_7Z_PASSWORD") {
+        if job_opts.archive_format == ArchiveFormat::None {
+            let msg = "encrypt_archives = true cannot be combined with archive_format = none — aborting to prevent plaintext WORM upload (#89)".to_string();
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "executor.preflight",
+                    "E_UNENCRYPTED_ARCHIVE",
+                    msg.clone(),
+                ));
+            }
+            return finalize_with_notify_opts(
+                cfg,
+                op_id,
+                action,
+                &action_scope,
+                succeeded_dbs,
+                vec![("encryption".to_string(), msg)],
+                vec![ProblemKey::new(
+                    "encryption",
+                    &action_scope,
+                    "E_UNENCRYPTED_ARCHIVE",
+                )],
+                preflight_warnings,
+                job_opts.notify_on_failure,
+            )
+            .await;
+        }
+        match std::env::var(pw_env_name) {
             Ok(raw) if !raw.trim().is_empty() => Some(SecretString::new(raw)),
             _ => {
-                let msg = "encrypt_archives = true, but DB2WORM_7Z_PASSWORD is unset or blank — aborting to prevent plaintext WORM upload".to_string();
+                let msg = format!(
+                    "encrypt_archives = true, but {pw_env_name} is unset or blank — aborting to prevent plaintext WORM upload"
+                );
                 if let Ok(cat) = catalog.lock() {
                     let _ = cat.record_audit_event(&AuditEvent::failure(
                         op_id,
@@ -224,7 +345,7 @@ pub async fn execute_scheduled_action_with_options(
                         msg.clone(),
                     ));
                 }
-                return finalize_with_notify(
+                return finalize_with_notify_opts(
                     cfg,
                     op_id,
                     action,
@@ -237,6 +358,7 @@ pub async fn execute_scheduled_action_with_options(
                         "E_MISSING_7Z_PASSWORD",
                     )],
                     preflight_warnings,
+                    job_opts.notify_on_failure,
                 )
                 .await;
             }
@@ -296,29 +418,49 @@ pub async fn execute_scheduled_action_with_options(
         }
     }
 
-    let archiver = match SevenZipConfig::discover().and_then(SevenZipArchiver::new) {
-        Ok(a) => a,
-        Err(err) => {
-            let msg = format!("7-Zip unavailable: {err}");
-            if let Ok(cat) = catalog.lock() {
-                let _ = cat.record_audit_event(&AuditEvent::failure(
+    let archiver: Option<SevenZipArchiver> = if job_opts.archive_format == ArchiveFormat::None
+        && action != ScheduledAction::RestoreTest
+    {
+        None
+    } else {
+        let sz_res = SevenZipConfig::discover().and_then(|mut sz| {
+            sz.format = match job_opts.archive_format {
+                ArchiveFormat::Zip => ArchiveFormatKind::Zip,
+                ArchiveFormat::SevenZip | ArchiveFormat::None => ArchiveFormatKind::SevenZip,
+            };
+            sz.compression_level = job_opts.compression_level.min(9);
+            sz.low_priority = matches!(
+                job_opts.compression_priority,
+                CompressionPriority::Low | CompressionPriority::BelowNormal
+            );
+            sz.extra_switches = job_opts.extra_7z_switches.clone();
+            SevenZipArchiver::new(sz)
+        });
+        match sz_res {
+            Ok(a) => Some(a),
+            Err(err) => {
+                let msg = format!("7-Zip unavailable: {err}");
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "executor.preflight",
+                        "E_7ZIP",
+                        msg.clone(),
+                    ));
+                }
+                return finalize_with_notify_opts(
+                    cfg,
                     op_id,
-                    "executor.preflight",
-                    "E_7ZIP",
-                    msg.clone(),
-                ));
+                    action,
+                    &action_scope,
+                    succeeded_dbs,
+                    vec![("7-zip".to_string(), msg)],
+                    vec![ProblemKey::new("7-zip", &action_scope, "E_7ZIP")],
+                    preflight_warnings,
+                    job_opts.notify_on_failure,
+                )
+                .await;
             }
-            return finalize_with_notify(
-                cfg,
-                op_id,
-                action,
-                &action_scope,
-                succeeded_dbs,
-                vec![("7-zip".to_string(), msg)],
-                vec![ProblemKey::new("7-zip", &action_scope, "E_7ZIP")],
-                preflight_warnings,
-            )
-            .await;
         }
     };
 
@@ -358,10 +500,18 @@ pub async fn execute_scheduled_action_with_options(
     for db in &applicable_dbs {
         match action {
             ScheduledAction::RestoreTest => {
+                let Some(ref arch) = archiver else {
+                    failed_dbs.push((
+                        db.name.clone(),
+                        "7-Zip archiver unavailable for restore test".to_string(),
+                    ));
+                    problem_keys.push(ProblemKey::new(&db.name, &action_scope, "E_7ZIP"));
+                    continue;
+                };
                 match execute_automated_restore_test(
                     cfg,
                     backend.as_ref(),
-                    &archiver,
+                    arch,
                     catalog,
                     &db.name,
                     archive_pw.as_ref(),
@@ -402,25 +552,26 @@ pub async fn execute_scheduled_action_with_options(
             | ScheduledAction::Log => {
                 let (kind, copy_only) = match action {
                     ScheduledAction::FullCopyOnly => (BackupKind::Full, true),
-                    ScheduledAction::FullRegular => (BackupKind::Full, false),
+                    ScheduledAction::FullRegular => (BackupKind::Full, job_opts.force_copy_only),
                     ScheduledAction::Diff => (BackupKind::Diff, false),
-                    ScheduledAction::Log => (BackupKind::Log, false),
+                    ScheduledAction::Log => (BackupKind::Log, job_opts.force_copy_only),
                     ScheduledAction::RestoreTest => unreachable!(),
                 };
 
                 let observed_worm = load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
                 let estimated_bytes = estimate_db_size_from_catalog(catalog, &db.name);
                 // Replay any pending interrupted uploads for this DB before taking a new backup (#20).
-                if let Err(err) = replay_pending_uploads(
-                    cfg,
-                    &archiver,
-                    backend.as_ref(),
-                    catalog,
-                    Some(&db.name),
-                    archive_pw.as_ref(),
-                    observed_worm,
-                )
-                .await
+                if let Some(ref arch) = archiver
+                    && let Err(err) = replay_pending_uploads(
+                        cfg,
+                        arch,
+                        backend.as_ref(),
+                        catalog,
+                        Some(&db.name),
+                        archive_pw.as_ref(),
+                        observed_worm,
+                    )
+                    .await
                 {
                     let code = pipeline_error_code(&err);
                     error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending upload segment");
@@ -429,11 +580,41 @@ pub async fn execute_scheduled_action_with_options(
                     continue;
                 }
 
-                let producer = build_producer(db);
-                let result = execute_backup_pipeline(
+                let prod_opts = ProducerExecutionOptions {
+                    encrypt_connection: job_opts.encrypt_connection,
+                    checksum: job_opts.mssql_checksum,
+                    verify_after_backup: job_opts.mssql_verify_after_backup,
+                    sql_compression: job_opts
+                        .mssql_sql_compression
+                        .unwrap_or(if db.sql_compress {
+                            SqlServerCompressionMode::Compress
+                        } else {
+                            SqlServerCompressionMode::DoNotCompress
+                        }),
+                    ignore_offline_databases: job_opts.ignore_offline_databases,
+                    broken_chain_behavior: job_opts.broken_chain_behavior,
+                    before_backup_sql: job_opts.before_backup_sql.clone(),
+                    after_backup_sql: job_opts.after_backup_sql.clone(),
+                };
+                let producer = build_producer_with_options(db, prod_opts);
+                let pipe_opts = PipelineExecutionOptions {
+                    operation_id: Some(op_id),
+                    staging_root_override: job_opts.staging_root_override.clone(),
+                    archive_format: job_opts.archive_format,
+                    filename_template: job_opts.filename_template.clone(),
+                    job_id_slug: job_opts.job_id_slug.clone(),
+                    host_label: job_opts
+                        .host_label
+                        .clone()
+                        .or_else(|| Some(db.host.clone())),
+                    subfolder_per_database: job_opts.subfolder_per_database,
+                    local_backup_copy_dir: job_opts.local_backup_copy_dir.clone(),
+                    preflight_already_verified: true,
+                };
+                let result = execute_backup_pipeline_with_options(
                     cfg,
                     producer.as_ref(),
-                    &archiver,
+                    archiver.as_ref(),
                     backend.as_ref(),
                     catalog,
                     &db.name,
@@ -443,10 +624,21 @@ pub async fn execute_scheduled_action_with_options(
                     archive_pw.as_ref(),
                     observed_worm,
                     &disk_guard,
+                    &pipe_opts,
                 )
                 .await;
 
                 match result {
+                    Err(PipelineError::DatabaseSkippedOffline(detail)) => {
+                        info!(operation_id = %op_id, db = %db.name, detail = %detail, "Skipped offline database");
+                        if let Ok(cat) = catalog.lock() {
+                            let _ = cat.record_audit_event(&AuditEvent::success(
+                                op_id,
+                                "backup.skipped_offline",
+                                detail,
+                            ));
+                        }
+                    }
                     Ok(outcome) => {
                         info!(
                             operation_id = %op_id,
@@ -505,7 +697,7 @@ pub async fn execute_scheduled_action_with_options(
         }
     }
 
-    finalize_with_notify(
+    finalize_with_notify_opts(
         cfg,
         op_id,
         action,
@@ -514,6 +706,7 @@ pub async fn execute_scheduled_action_with_options(
         failed_dbs,
         problem_keys,
         preflight_warnings,
+        job_opts.notify_on_failure,
     )
     .await
 }
@@ -576,6 +769,32 @@ async fn finalize_with_notify(
     problem_keys: Vec<ProblemKey>,
     preflight_warnings: Vec<String>,
 ) -> ActionRunSummary {
+    finalize_with_notify_opts(
+        cfg,
+        op_id,
+        action,
+        action_scope,
+        succeeded_dbs,
+        failed_dbs,
+        problem_keys,
+        preflight_warnings,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_with_notify_opts(
+    cfg: &DaemonConfig,
+    op_id: OperationId,
+    action: ScheduledAction,
+    action_scope: &str,
+    succeeded_dbs: Vec<String>,
+    failed_dbs: Vec<(String, String)>,
+    problem_keys: Vec<ProblemKey>,
+    preflight_warnings: Vec<String>,
+    notify_on_failure: bool,
+) -> ActionRunSummary {
     let problems: Vec<String> = failed_dbs
         .iter()
         .map(|(db, err)| format!("[{db}] {err}"))
@@ -633,10 +852,12 @@ async fn finalize_with_notify(
                     state_committed = false;
                 }
             }
-        } else if matches!(
-            decision,
-            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
-        ) {
+        } else if notify_on_failure
+            && matches!(
+                decision,
+                AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
+            )
+        {
             let disp = notifier
                 .dispatch_report(&NotificationMessage {
                     operation_id: op_id,
@@ -669,14 +890,28 @@ async fn finalize_with_notify(
 
 /// Executes a named `BackupJobConfig` end-to-end: resolves its DBMS connection, optional dynamic
 /// `AllNonSystem` database discovery, custom Before/After OS/SQL scripts, job-specific options
-/// (staging dir, encryption, COPY_ONLY, SQL compression, notifications), and optional success alerts.
+/// (staging dir, encryption, archive format, switches, COPY_ONLY, SQL compression, notifications),
+/// and optional success alerts (#88, #89).
 pub async fn execute_named_backup_job(
     cfg: &DaemonConfig,
     catalog: &Mutex<CatalogStore>,
     job_id: &str,
     action: ScheduledAction,
 ) -> ActionRunSummary {
-    let op_id = OperationId::new();
+    execute_named_backup_job_with_op_id(cfg, catalog, job_id, action, OperationId::new()).await
+}
+
+/// Same as `execute_named_backup_job`, using an explicit coordinator-issued `OperationId` (#88).
+pub async fn execute_named_backup_job_with_op_id(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    job_id: &str,
+    action: ScheduledAction,
+    op_id: OperationId,
+) -> ActionRunSummary {
+    let scope_prefix = format!("job:{}", job_id.trim().to_ascii_lowercase());
+    let action_scope = format!("{scope_prefix}:{action:?}");
+
     let Some(job) = cfg
         .jobs
         .iter()
@@ -692,17 +927,20 @@ pub async fn execute_named_backup_job(
                 msg.clone(),
             ));
         }
-        return ActionRunSummary {
-            operation_id: op_id,
+        return finalize_with_notify(
+            cfg,
+            op_id,
             action,
-            succeeded_dbs: Vec::new(),
-            failed_dbs: vec![(job_id.to_string(), msg)],
-            preflight_warnings: Vec::new(),
-            alert_decision: "job_not_found".to_string(),
-            dead_man_pinged: false,
-        };
+            &action_scope,
+            Vec::new(),
+            vec![(job_id.to_string(), msg)],
+            vec![ProblemKey::new(job_id, &action_scope, "E_JOB_NOT_FOUND")],
+            Vec::new(),
+        )
+        .await;
     };
 
+    let notify_on_failure = job.notifications.notify_on_failure;
     let Some(conn) = cfg
         .connections
         .iter()
@@ -721,15 +959,18 @@ pub async fn execute_named_backup_job(
                 msg.clone(),
             ));
         }
-        return ActionRunSummary {
-            operation_id: op_id,
+        return finalize_with_notify_opts(
+            cfg,
+            op_id,
             action,
-            succeeded_dbs: Vec::new(),
-            failed_dbs: vec![(job.name, msg)],
-            preflight_warnings: Vec::new(),
-            alert_decision: "connection_not_found".to_string(),
-            dead_man_pinged: false,
-        };
+            &action_scope,
+            Vec::new(),
+            vec![(job.name.clone(), msg)],
+            vec![ProblemKey::new(&job.id, &action_scope, "E_CONN_NOT_FOUND")],
+            Vec::new(),
+            notify_on_failure,
+        )
+        .await;
     };
 
     // Optional opted-in Before-Backup OS script
@@ -750,29 +991,45 @@ pub async fn execute_named_backup_job(
                 err.clone(),
             ));
         }
-        return ActionRunSummary {
-            operation_id: op_id,
+        return finalize_with_notify_opts(
+            cfg,
+            op_id,
             action,
-            succeeded_dbs: Vec::new(),
-            failed_dbs: vec![(job.name, err)],
-            preflight_warnings: Vec::new(),
-            alert_decision: "pre_script_failed".to_string(),
-            dead_man_pinged: false,
-        };
+            &action_scope,
+            Vec::new(),
+            vec![(job.name.clone(), err)],
+            vec![ProblemKey::new(&job.id, &action_scope, "E_PRE_SCRIPT")],
+            Vec::new(),
+            notify_on_failure,
+        )
+        .await;
     }
 
-    // Resolve target database list (`AllNonSystem` dynamic discovery OR explicit `Selected` checklist)
-    let mut db_names = job.selected_databases.clone();
-    if job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem {
+    // Resolve target database list (`AllNonSystem` dynamic discovery OR explicit `Selected` checklist).
+    // Propagate discovery errors explicitly instead of silently falling back to stale lists (#89).
+    let db_names = if job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem {
         let probe_target = conn.to_database_target("master", &job.options);
-        match conn.engine {
+        let prod_opts = ProducerExecutionOptions {
+            encrypt_connection: conn.encrypt_connection,
+            ..ProducerExecutionOptions::from_legacy_target(&probe_target)
+        };
+        let discovered: Result<Vec<String>, String> = match conn.engine {
             DatabaseEngine::MsSql => {
-                if let Ok(ms_cfg) =
-                    crate::producers::MsSqlBackupProducer::new(probe_target).build_client_config()
-                    && let Ok(mut client) = db2worm_db_mssql::MsSqlClient::connect(&ms_cfg).await
-                    && let Ok(found) = client.discover_databases().await
-                {
-                    db_names = found
+                async {
+                    let ms_cfg = crate::producers::MsSqlBackupProducer::with_options(
+                        probe_target,
+                        prod_opts,
+                    )
+                    .build_client_config()
+                    .map_err(|e| e.to_string())?;
+                    let mut client = db2worm_db_mssql::MsSqlClient::connect(&ms_cfg)
+                        .await
+                        .map_err(|e| format!("MS SQL connect failed during discovery: {e}"))?;
+                    let found = client
+                        .discover_databases()
+                        .await
+                        .map_err(|e| format!("MS SQL database discovery failed: {e}"))?;
+                    Ok(found
                         .into_iter()
                         .filter(|d| {
                             let lower = d.name.to_ascii_lowercase();
@@ -783,28 +1040,61 @@ pub async fn execute_named_backup_job(
                             !sys && online_ok
                         })
                         .map(|d| d.name)
-                        .collect();
+                        .collect())
                 }
+                .await
             }
             DatabaseEngine::PostgreSql => {
-                if let Ok(pg_cfg) =
-                    crate::producers::PostgresBackupProducer::new(probe_target).build_pg_config()
-                    && let Ok(found) =
-                        db2worm_db_postgres::discover_postgres_databases(&pg_cfg).await
-                {
-                    db_names = found
+                async {
+                    let pg_cfg = crate::producers::PostgresBackupProducer::with_options(
+                        probe_target,
+                        prod_opts,
+                    )
+                    .build_pg_config()
+                    .map_err(|e| e.to_string())?;
+                    let found = db2worm_db_postgres::discover_postgres_databases(&pg_cfg)
+                        .await
+                        .map_err(|e| format!("PostgreSQL database discovery failed: {e}"))?;
+                    Ok(found
                         .into_iter()
                         .filter(|d| !d.name.eq_ignore_ascii_case("postgres"))
                         .map(|d| d.name)
-                        .collect();
+                        .collect())
                 }
+                .await
+            }
+        };
+        match discovered {
+            Ok(list) => list,
+            Err(err) => {
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "job.discover",
+                        "E_DISCOVER",
+                        err.clone(),
+                    ));
+                }
+                return finalize_with_notify_opts(
+                    cfg,
+                    op_id,
+                    action,
+                    &action_scope,
+                    Vec::new(),
+                    vec![(job.name.clone(), err)],
+                    vec![ProblemKey::new(&job.id, &action_scope, "E_DISCOVER")],
+                    Vec::new(),
+                    notify_on_failure,
+                )
+                .await;
             }
         }
-    }
+    } else {
+        job.selected_databases.clone()
+    };
 
     let mut effective_cfg = cfg.clone();
-    effective_cfg.encrypt_archives =
-        job.compression.encrypt && job.compression.format != crate::jobs::ArchiveFormat::None;
+    effective_cfg.encrypt_archives = job.compression.encrypt;
     if let Some(ref dms) = job.notifications.dead_man_switch_url
         && !dms.trim().is_empty()
     {
@@ -821,12 +1111,52 @@ pub async fn execute_named_backup_job(
         action
     };
 
-    let summary =
-        execute_scheduled_action_with_options(&effective_cfg, catalog, effective_action, false)
-            .await;
+    let job_opts = JobExecutionOptions {
+        operation_id: Some(op_id),
+        alert_scope_prefix: Some(scope_prefix),
+        archive_format: job.compression.format,
+        compression_level: job.compression.level,
+        compression_priority: job.compression.priority,
+        extra_7z_switches: job.compression.custom_7z_switches.clone(),
+        filename_template: Some(job.compression.filename_template.clone()),
+        job_id_slug: Some(job.id.clone()),
+        host_label: Some(conn.host.clone()),
+        archive_password_env: job.compression.password_env.clone(),
+        staging_root_override: job.options.temp_staging_dir.clone(),
+        local_backup_copy_dir: job.options.local_backup_copy_dir.clone(),
+        subfolder_per_database: job.options.subfolder_per_database,
+        encrypt_connection: conn.encrypt_connection,
+        mssql_checksum: job.options.checksum,
+        mssql_verify_after_backup: job.options.verify_after_backup,
+        mssql_sql_compression: Some(job.options.sql_compression),
+        force_copy_only: job.options.copy_only,
+        ignore_offline_databases: job.options.ignore_offline_databases,
+        broken_chain_behavior: job.options.broken_chain_behavior,
+        before_backup_sql: if job.scripts.enabled {
+            job.scripts.before_backup_sql.clone()
+        } else {
+            None
+        },
+        after_backup_sql: if job.scripts.enabled {
+            job.scripts.after_backup_sql.clone()
+        } else {
+            None
+        },
+        notify_on_failure,
+    };
 
-    // Optional opted-in After-Backup OS script
+    let mut summary = execute_scheduled_action_with_job_options(
+        &effective_cfg,
+        catalog,
+        effective_action,
+        false,
+        &job_opts,
+    )
+    .await;
+
+    // Optional opted-in After-Backup OS script (runs ONLY when at least one DB succeeded, #89)
     if job.scripts.enabled
+        && !summary.succeeded_dbs.is_empty()
         && let Some(post_script) = job
             .scripts
             .after_backup_script
@@ -841,32 +1171,56 @@ pub async fn execute_named_backup_job(
                 summary.operation_id,
                 "job.post_script",
                 "E_POST_SCRIPT",
-                err,
+                err.clone(),
             ));
         }
+        summary
+            .failed_dbs
+            .push((format!("{} (post-script)", job.name), err.clone()));
+        let post_scope = format!("job:{}:post_script", job.id.to_ascii_lowercase());
+        let post_summary = finalize_with_notify_opts(
+            &effective_cfg,
+            summary.operation_id,
+            effective_action,
+            &post_scope,
+            summary.succeeded_dbs.clone(),
+            summary.failed_dbs.clone(),
+            vec![ProblemKey::new(&job.id, &post_scope, "E_POST_SCRIPT")],
+            summary.preflight_warnings.clone(),
+            notify_on_failure,
+        )
+        .await;
+        summary.alert_decision = post_summary.alert_decision;
+        summary.dead_man_pinged = false;
     }
 
-    // Optional success confirmation notification (when explicitly opted in per job)
+    // Optional success confirmation notification (when explicitly opted in per job, #89)
     if summary.failed_dbs.is_empty()
         && !summary.succeeded_dbs.is_empty()
-        && job.notifications.notify_on_success
-        && let Ok(notifier) = Notifier::new(hydrated_notify_config(&effective_cfg))
+        && (job.notifications.notify_on_success || job.notifications.send_email_confirmation)
     {
-        let _ = notifier
-            .dispatch_report(&NotificationMessage {
-                operation_id: summary.operation_id,
-                severity: "INFO".to_string(),
-                title: format!(
-                    "DB2WORM job '{}' ({effective_action:?}) succeeded",
-                    job.name
-                ),
-                body: format!(
-                    "Backed up {} database(s): {}",
-                    summary.succeeded_dbs.len(),
-                    summary.succeeded_dbs.join(", ")
-                ),
-            })
-            .await;
+        let mut notify_cfg = hydrated_notify_config(&effective_cfg);
+        if !job.notifications.notify_on_success && job.notifications.send_email_confirmation {
+            // Email-only confirmation requested without webhook noise
+            notify_cfg.webhook_urls.clear();
+        }
+        if let Ok(notifier) = Notifier::new(notify_cfg) {
+            let _ = notifier
+                .dispatch_report(&NotificationMessage {
+                    operation_id: summary.operation_id,
+                    severity: "INFO".to_string(),
+                    title: format!(
+                        "DB2WORM job '{}' ({effective_action:?}) succeeded",
+                        job.name
+                    ),
+                    body: format!(
+                        "Backed up {} database(s): {}",
+                        summary.succeeded_dbs.len(),
+                        summary.succeeded_dbs.join(", ")
+                    ),
+                })
+                .await;
+        }
     }
 
     summary
