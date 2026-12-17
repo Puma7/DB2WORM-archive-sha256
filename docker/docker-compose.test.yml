@@ -63,6 +63,8 @@ services:
       DB2WORM_BACKUP_ROOT: "/backups/DB2WORM"
       DB2WORM_STATE_DIR: "/state"
       DB2WORM_REQUIRED_DBS: "TestDB"
+      DB2WORM_CHECK_DIFFS: "true"
+      DB2WORM_CHECK_LOGS: "true"
       DB2WORM_WATCH_INTERVAL_SECS: "300"
     volumes:
       - nas_share:/backups:ro

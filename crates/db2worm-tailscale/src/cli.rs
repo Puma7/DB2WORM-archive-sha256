@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 
 use chrono::Utc;
 use db2worm_core::NetworkProfile;
@@ -9,10 +10,21 @@ use tokio::process::Command;
 
 use crate::{PreflightReport, TailscaleConfig, TailscaleError, evaluate_status_json};
 
+/// Maximum time to wait for a `tailscale` CLI subprocess before killing it (#53).
+pub const TAILSCALE_CLI_TIMEOUT_SECS: u64 = 15;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RawDebugPrefs {
-    run_unattended: Option<bool>,
+    /// Tailscale Go `ipn.Prefs` uses `"ForceDaemon"` with `omitempty` (omitted when `false`, #53).
+    #[serde(default)]
+    force_daemon: bool,
+}
+
+/// Parses `tailscale debug prefs` JSON and returns whether Windows Unattended Mode (`ForceDaemon`) is enabled (#53).
+pub fn parse_debug_prefs_unattended(json: &str) -> Result<bool, TailscaleError> {
+    let parsed: RawDebugPrefs = serde_json::from_str(json)?;
+    Ok(parsed.force_daemon)
 }
 
 #[must_use]
@@ -77,13 +89,18 @@ pub async fn run_preflight(
         .or_else(find_tailscale_binary)
         .ok_or(TailscaleError::BinaryNotFound)?;
 
-    let status_out = Command::new(&binary)
-        .args(["status", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
+    let status_out = tokio::time::timeout(
+        Duration::from_secs(TAILSCALE_CLI_TIMEOUT_SECS),
+        Command::new(&binary)
+            .args(["status", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| TailscaleError::Timeout(TAILSCALE_CLI_TIMEOUT_SECS))??;
 
     if !status_out.status.success() {
         return Err(TailscaleError::CommandFailed {
@@ -112,17 +129,22 @@ async fn query_windows_unattended(binary: &PathBuf) -> Option<bool> {
     if !cfg!(windows) {
         return None;
     }
-    let output = Command::new(binary)
-        .args(["debug", "prefs"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(TAILSCALE_CLI_TIMEOUT_SECS),
+        Command::new(binary)
+            .args(["debug", "prefs"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !output.status.success() {
         return None;
     }
-    let parsed: RawDebugPrefs = serde_json::from_slice(&output.stdout).ok()?;
-    parsed.run_unattended
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_debug_prefs_unattended(&text).ok()
 }

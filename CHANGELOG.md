@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Security & Fixes (Block 4 — Retention, Catalog Lifecycle, Watcher, Notify & Tailscale)
+- **Chain-Preserving Retention & Catalog Lifecycle (`#8`, `#30`, `#67`):**
+  - Updated `plan_retention` to protect the entire dependency chain crossing the retention cutoff — including intervening bridge `LOG`s (and quiet-night/overlapping logs), exact `differential_base_guid` matching, same `recovery_fork_id`, and fail-closed deferral when a base `FULL` cannot be established.
+  - Allowed fresh self-contained `COPY_ONLY` FULLs to serve as safety anchors for pruning older unlocked `COPY_ONLY` FULLs in Test mode while strictly keeping regular-chain protection gated on a fresh regular `FULL`, and logged/audited skipped retention runs.
+  - Added SQLite schema v2 `lifecycle_state` (`active` / `pending_delete` / `deleted`), un-truncated `list_backups_for_retention` / `list_all_active_for_database`, and SQL `active_storage_totals` so deleted archives immediately leave active totals & restore selection and > 10k-log databases never hide expired backups.
+- **Independent Watcher Reliability & Security (`#10`, `#18`, `#34`, `#51`, `#71`):**
+  - Treated empty backup roots as unhealthy by default (`allow_empty_inventory = false`), added per-database/per-engine tier expectations (`db:engine:tiers`) so PostgreSQL dump-only sources are never flagged for missing `LOG`/`DIFF`, and wired `DIFF` freshness checks using the active day/night window.
+  - Stored computed SHA-256 digests in `verified_cache.json` and compared against current manifest expectations on every run (catching manifest digest drift and clearing corrected failures immediately), plus reported orphaned `.7z` archives without manifests past a grace window.
+  - Hardened directory traversal (never following symlinks, skipping `#snapshot`/`@eaDir`/`#recycle`/`_worm_probes`, bounding recursion depth, tolerating concurrent `ENOENT`), added Linux `FS_IMMUTABLE_FL` (`lsattr -d`) detection and opt-in `require_worm_locked`, executed audits in `spawn_blocking`, added `SIGTERM` handling, dispatched alerts & unhealthy `watcher_status.json` on fatal errors, exposed `DB2WORM_*` env vars for all thresholds, and hardened `Dockerfile` (pinned Rust `1.93`, `--locked`, non-root user `10001`).
+- **Alert Deduplication, Delivery & Transport Hardening (`#17`, `#34`, `#52`, `#69`):**
+  - Added structured `ProblemKey` fingerprinting and ULID/timestamp/percentage normalization so varying staging paths & operation IDs never cause alert storms, and scoped daemon alert state per action so skipped/unrelated actions (e.g., `Log` on PostgreSQL-only) never emit `ALL CLEAR` or ping the Dead-Man's-Switch while another scope has an unresolved failure.
+  - Committed `AlertState` atomically and ONLY after notification delivery succeeds (treating non-2xx webhook responses as real delivery errors so the next cycle retries).
+  - Supported SMTP `Auto` / `StartTls` / `ImplicitTls` (port 465) / `None` with 15s timeout and per-recipient error collection, disabled HTTP redirects (`Policy::none()`), validated notification URLs against SSRF/metadata/plaintext leakage while redacting secret URL paths/queries in logs, fixed `NotifyConfig::default().reminder_hours` to `6`, and fixed evening/wraparound windows in `diff_max_age_minutes_in_window`.
+- **Tailscale Gate & Pre-Flight Hardening (`#53`, `#70`):**
+  - Fixed Windows Unattended Mode detection to read Tailscale Go's `"ForceDaemon"` field (with `omitempty` default `false`), wrapped Tailscale CLI calls in 15s timeouts with `kill_on_drop`, handled Go `null` `Peer`/`TailscaleIPs`, compared IPv6 addresses via `IpAddr` parsing, and failed closed on unparseable non-zero `KeyExpiry`.
+  - Moved `check_network_gate` BEFORE `open_configured_storage` across executor, doctor, restore tests, and Web UI actions, enforced storage host IP match against `tailscale_target_ip`, and surfaced pre-flight warnings (including expiring keys) in logs, `doctor`, audit events, and alerts.
+
 ### Security & Fixes (Block 3 — MS SQL, PostgreSQL, Restore & Honest Recovery Reporting)
 - **Honest Restore Tests & Accurate Recovery Points (`#4`, `#9`, `#66`):**
   - Replaced synthetic restore-test success reporting (previously grepping `"DBCC CHECKDB"` in generated T-SQL) with an explicit `LiveRestoreVerifier` hook; offline/script-only runs now honestly record `passed = false` and `checkdb_passed = false`, and failed restore-test attempts are always persisted to SQLite.

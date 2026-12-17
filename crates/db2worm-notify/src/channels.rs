@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::time::Duration;
 
 use db2worm_core::{OperationId, SecretString};
@@ -7,9 +8,21 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::dedup::DEFAULT_REMINDER_HOURS;
 use crate::error::NotifyError;
 
 const HTTP_TIMEOUT_SECS: u64 = 15;
+
+/// SMTP TLS negotiation mode (`Auto` picks implicit TLS on port 465 and STARTTLS otherwise, #52).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTlsMode {
+    #[default]
+    Auto,
+    StartTls,
+    ImplicitTls,
+    None,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmtpConfig {
@@ -20,15 +33,37 @@ pub struct SmtpConfig {
     pub password: Option<SecretString>,
     pub from: String,
     pub to: Vec<String>,
+    #[serde(default)]
+    pub tls_mode: SmtpTlsMode,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_reminder_hours() -> i64 {
+    DEFAULT_REMINDER_HOURS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotifyConfig {
     pub smtp: Option<SmtpConfig>,
     pub webhook_urls: Vec<String>,
     /// Dead-Man's-Switch URL (e.g., Healthchecks.io / Uptime Kuma) pinged ONLY on healthy runs.
     pub dead_man_switch_url: Option<String>,
+    #[serde(default = "default_reminder_hours")]
     pub reminder_hours: i64,
+    /// Opt-in escape hatch allowing plaintext `http://` or loopback webhook/heartbeat URLs (e.g. local LAN/tests, #52).
+    #[serde(default)]
+    pub allow_insecure_local_urls: bool,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            smtp: None,
+            webhook_urls: Vec::new(),
+            dead_man_switch_url: None,
+            reminder_hours: DEFAULT_REMINDER_HOURS,
+            allow_insecure_local_urls: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +72,78 @@ pub struct NotificationMessage {
     pub severity: String,
     pub title: String,
     pub body: String,
+}
+
+#[derive(Debug, Default)]
+pub struct DispatchReport {
+    pub delivered_count: usize,
+    pub errors: Vec<NotifyError>,
+}
+
+impl DispatchReport {
+    #[must_use]
+    pub fn all_succeeded(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Strips path, query string, and userinfo from a URL before logging so webhook/ping tokens never leak (#52).
+#[must_use]
+pub fn redact_url_for_log(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(url) => match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+            (Some(host), None) => format!("{}://{host}", url.scheme()),
+            _ => "<redacted-url>".to_string(),
+        },
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+/// Validates a webhook or Dead-Man's-Switch URL against SSRF (blocks metadata/link-local always,
+/// and requires HTTPS + non-loopback unless `allow_insecure_local` is explicitly enabled, #52).
+pub fn validate_notification_url(
+    raw: &str,
+    allow_insecure_local: bool,
+) -> Result<reqwest::Url, NotifyError> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| NotifyError::InvalidUrl("unparseable URL".to_string()))?;
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_insecure_local => {}
+        other => {
+            return Err(NotifyError::InvalidUrl(format!(
+                "scheme '{other}' rejected (HTTPS required)"
+            )));
+        }
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| NotifyError::InvalidUrl("URL missing host".to_string()))?;
+    let host_clean = host.trim_matches(['[', ']']);
+
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        let is_metadata_or_link_local = match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        if is_metadata_or_link_local {
+            return Err(NotifyError::InvalidUrl(format!(
+                "link-local/metadata host '{host_clean}' is forbidden"
+            )));
+        }
+        if ip.is_loopback() && !allow_insecure_local {
+            return Err(NotifyError::InvalidUrl(format!(
+                "loopback host '{host_clean}' blocked unless allow_insecure_local_urls = true"
+            )));
+        }
+    } else if host_clean.eq_ignore_ascii_case("localhost") && !allow_insecure_local {
+        return Err(NotifyError::InvalidUrl(
+            "localhost blocked unless allow_insecure_local_urls = true".to_string(),
+        ));
+    }
+
+    Ok(url)
 }
 
 pub struct Notifier {
@@ -48,16 +155,31 @@ impl Notifier {
     pub fn new(config: NotifyConfig) -> Result<Self, NotifyError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { config, http })
     }
 
-    /// Sends a notification to all configured webhooks and SMTP recipients.
-    /// Collects errors without stopping remaining channels.
-    pub async fn dispatch(&self, msg: &NotificationMessage) -> Vec<NotifyError> {
-        let mut errors = Vec::new();
+    #[must_use]
+    pub fn has_alert_channels(&self) -> bool {
+        !self.config.webhook_urls.is_empty() || self.config.smtp.is_some()
+    }
 
-        for url in &self.config.webhook_urls {
+    /// Sends a notification to all configured webhooks and SMTP recipients, returning
+    /// both delivery count and every per-channel / per-recipient failure (#34, #52).
+    pub async fn dispatch_report(&self, msg: &NotificationMessage) -> DispatchReport {
+        let mut report = DispatchReport::default();
+
+        for raw_url in &self.config.webhook_urls {
+            let safe_host = redact_url_for_log(raw_url);
+            let url =
+                match validate_notification_url(raw_url, self.config.allow_insecure_local_urls) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        report.errors.push(err);
+                        continue;
+                    }
+                };
             let payload = serde_json::json!({
                 "text": format!("[{}] {} (operation_id={})\n{}", msg.severity, msg.title, msg.operation_id, msg.body),
                 "severity": msg.severity,
@@ -67,44 +189,97 @@ impl Notifier {
             });
             match self.http.post(url).json(&payload).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    info!(operation_id = %msg.operation_id, "Webhook alert delivered");
+                    report.delivered_count += 1;
+                    info!(operation_id = %msg.operation_id, host = %safe_host, "Webhook alert delivered");
                 }
                 Ok(resp) => {
-                    warn!(status = %resp.status(), "Webhook returned non-success status");
+                    let status = resp.status().as_u16();
+                    warn!(operation_id = %msg.operation_id, host = %safe_host, status, "Webhook returned non-2xx status");
+                    report.errors.push(NotifyError::HttpStatus {
+                        host: safe_host,
+                        status,
+                    });
                 }
-                Err(err) => errors.push(NotifyError::Http(err)),
+                Err(err) => {
+                    report.errors.push(NotifyError::HttpTransport {
+                        host: safe_host,
+                        detail: err.without_url().to_string(),
+                    });
+                }
             }
         }
 
-        if let Some(smtp) = &self.config.smtp
-            && let Err(err) = send_smtp(smtp, msg).await
-        {
-            errors.push(err);
+        if let Some(smtp) = &self.config.smtp {
+            let (sent, smtp_errs) = send_smtp(smtp, msg).await;
+            report.delivered_count += sent;
+            report.errors.extend(smtp_errs);
         }
 
-        errors
+        report
+    }
+
+    /// Sends a notification to all configured webhooks and SMTP recipients.
+    /// Collects errors without stopping remaining channels.
+    pub async fn dispatch(&self, msg: &NotificationMessage) -> Vec<NotifyError> {
+        self.dispatch_report(msg).await.errors
     }
 
     /// Pings the configured Dead-Man's-Switch heartbeat URL (`PING_URL`) after a fully healthy run.
     pub async fn ping_dead_man_switch(&self, op_id: OperationId) -> Result<bool, NotifyError> {
-        let Some(url) = &self.config.dead_man_switch_url else {
+        let Some(raw_url) = &self.config.dead_man_switch_url else {
             return Ok(false);
         };
-        let resp = self.http.get(url).send().await?;
+        let safe_host = redact_url_for_log(raw_url);
+        let url = validate_notification_url(raw_url, self.config.allow_insecure_local_urls)?;
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|err| NotifyError::HttpTransport {
+                host: safe_host.clone(),
+                detail: err.without_url().to_string(),
+            })?;
         let ok = resp.status().is_success();
         if ok {
-            info!(operation_id = %op_id, "Dead-Man's-Switch heartbeat sent");
+            info!(operation_id = %op_id, host = %safe_host, "Dead-Man's-Switch heartbeat sent");
         } else {
-            warn!(operation_id = %op_id, status = %resp.status(), "Dead-Man's-Switch returned non-2xx");
+            warn!(operation_id = %op_id, host = %safe_host, status = %resp.status(), "Dead-Man's-Switch returned non-2xx");
         }
         Ok(ok)
     }
 }
 
-async fn send_smtp(cfg: &SmtpConfig, msg: &NotificationMessage) -> Result<(), NotifyError> {
-    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host)
-        .map_err(|e| NotifyError::Smtp(e.to_string()))?
-        .port(cfg.port);
+pub fn resolve_smtp_tls_mode(mode: SmtpTlsMode, port: u16) -> SmtpTlsMode {
+    match mode {
+        SmtpTlsMode::Auto if port == 465 => SmtpTlsMode::ImplicitTls,
+        SmtpTlsMode::Auto => SmtpTlsMode::StartTls,
+        explicit => explicit,
+    }
+}
+
+async fn send_smtp(cfg: &SmtpConfig, msg: &NotificationMessage) -> (usize, Vec<NotifyError>) {
+    let mut errors = Vec::new();
+    let effective_mode = resolve_smtp_tls_mode(cfg.tls_mode, cfg.port);
+
+    let builder_res = match effective_mode {
+        SmtpTlsMode::ImplicitTls => AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host),
+        SmtpTlsMode::StartTls | SmtpTlsMode::Auto => {
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host)
+        }
+        SmtpTlsMode::None => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+            &cfg.host,
+        )),
+    };
+    let mut builder = match builder_res {
+        Ok(b) => b
+            .port(cfg.port)
+            .timeout(Some(Duration::from_secs(HTTP_TIMEOUT_SECS))),
+        Err(e) => {
+            errors.push(NotifyError::Smtp(e.to_string()));
+            return (0, errors);
+        }
+    };
 
     if let Some(pw) = &cfg.password
         && !pw.is_empty()
@@ -116,27 +291,43 @@ async fn send_smtp(cfg: &SmtpConfig, msg: &NotificationMessage) -> Result<(), No
     }
 
     let mailer = builder.build();
-    let from_mbox: lettre::message::Mailbox = cfg
-        .from
-        .parse()
-        .map_err(|e| NotifyError::Smtp(format!("invalid 'from' address: {e}")))?;
+    let from_mbox: lettre::message::Mailbox = match cfg.from.parse() {
+        Ok(m) => m,
+        Err(e) => {
+            errors.push(NotifyError::Smtp(format!("invalid 'from' address: {e}")));
+            return (0, errors);
+        }
+    };
 
+    let mut sent = 0usize;
     for recipient in &cfg.to {
-        let to_mbox: lettre::message::Mailbox = recipient
-            .parse()
-            .map_err(|e| NotifyError::Smtp(format!("invalid 'to' address '{recipient}': {e}")))?;
-        let email = Message::builder()
+        let to_mbox: lettre::message::Mailbox = match recipient.parse() {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(NotifyError::Smtp(format!(
+                    "invalid 'to' address '{recipient}': {e}"
+                )));
+                continue;
+            }
+        };
+        let email = match Message::builder()
             .from(from_mbox.clone())
             .to(to_mbox)
             .subject(format!("[DB2WORM {}] {}", msg.severity, msg.title))
             .header(ContentType::TEXT_PLAIN)
             .body(format!("{}\n\noperation_id={}", msg.body, msg.operation_id))
-            .map_err(|e| NotifyError::Smtp(e.to_string()))?;
+        {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(NotifyError::Smtp(e.to_string()));
+                continue;
+            }
+        };
 
-        mailer
-            .send(email)
-            .await
-            .map_err(|e| NotifyError::Smtp(e.to_string()))?;
+        match mailer.send(email).await {
+            Ok(_) => sent += 1,
+            Err(e) => errors.push(NotifyError::Smtp(format!("recipient '{recipient}': {e}"))),
+        }
     }
-    Ok(())
+    (sent, errors)
 }
