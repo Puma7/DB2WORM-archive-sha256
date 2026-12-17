@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Security & Fixes (Block 2 — Storage Streaming, S3 Multipart/Object Lock, SMB3, Local & WORM Protocol)
+- **Streaming I/O & S3 Multipart Uploads (`#27`, `#26`, `#28`, `#43`):**
+  - Added bounded-RAM `StorageBackend::read_file_to_local` and `compute_remote_sha256` across Local, SMB3, and S3 backends and switched `db2worm-restore` (`stage_and_decrypt_chain`, `stage_and_decrypt_postgres_dump`) to stream archives directly to disk.
+  - Added S3 Multipart Upload (`InitiateMultipartUpload` -> bounded `8 MiB` `UploadPart` -> `CompleteMultipartUpload` with `AbortMultipartUpload` on failure) and direct atomic S3 publication (eliminating double uploads and noncurrent `.part` garbage versions).
+  - Included AWS-required `x-amz-checksum-sha256` + `x-amz-sdk-checksum-algorithm: SHA256` on Object Lock `PUT` / `UploadPart` requests and `If-None-Match: *` no-replace protection.
+  - Added version-aware S3 deletion (`versionId` on `delete_file` and `ListObjectVersions` purge in `delete_all_versions` wired into retention), capped S3 `GOVERNANCE` mode honestly at `WormProtectionLevel::Configured` (reserving `Verified` strictly for `COMPLIANCE`).
+  - Hardened S3 endpoint parsing (`reqwest::Url`, base-path preservation, HTTPS-by-default unless explicitly opted in, `Policy::none()` redirects, connect + idle read timeouts), deduplicated/zeroized SigV4 signing, and replaced hand-rolled XML slicing with namespace-aware `quick-xml` parsing.
+- **Concurrent Upload Safety, End-to-End Verification & Non-Bricking WORM Breaker (`#16`, `#37`, `#59`):**
+  - Protected in-flight `.part` files from concurrent uploaders via an active-part registry plus configurable `part_stale_age` grace period.
+  - Added post-upload streaming remote SHA-256 + manifest readability verification (`RemoteChecksumMismatch` / `RemoteManifestInvalid`) before staging cleanup.
+  - Redesigned the WORM `.part` circuit breaker to consider stuck byte capacity + operator override (`UploadOptions`) and **never block `LOG` backups** due to old locked `.part` leftovers while raising early warnings.
+- **SMB3, Local Storage & `DiskGuard` Hardening (`#50`):**
+  - Fixed SMB3 `unc_share` subpath escape across `unc_for`, `ensure_dir`, and `FileRenameInformation`, defaulted `Smb3Config::require_encryption` to `true` (preferring SMB 3.1.1), opened local files before remote `.part` creation, guaranteed handle closure on errors, switched `overwrite_existing` to `CreateDisposition::Overwrite`, and fixed NTSTATUS / `FileIsADirectory` / `ReadOnlyFilesystem` mapping.
+  - Hardened `LocalStorageBackend` (rejecting symlinks, atomic `create_new` + `hard_link` no-replace, `sync_all`, non-creating `overwrite_existing`), `normalize_rel_path` (control chars, trailing dots, Windows reserved names), `run_worm_probe` (propagating transport errors), and `DiskGuard` (component-boundary mount prefix matching, `\\?\UNC\`, relative non-existent paths).
+
 ### Security & Fixes (Block 1 — Archiver, Encryption Gate, CI/Release, SQLite)
 - **Fail-Closed Archive Encryption (`#58`):** `execute_backup_pipeline` and `execute_scheduled_action` now abort before taking a native backup (and re-check after archiving) whenever `encrypt_archives = true` and `DB2WORM_7Z_PASSWORD` is unset or blank, preventing accidental plaintext uploads onto WORM targets. `db2wormd doctor` now reports missing/blank encryption passwords as `Fail`.
 - **Hardened 7-Zip Invocation & Extraction (`#44`, `#73`):** Removed `-p<secret>` from process `argv` (passphrases now flow strictly over `stdin` from `Zeroizing` buffers and reject blank/CR/LF/NUL secrets), removed unverified `$PATH` `nice` execution, added sibling `7z.dll` presence & SHA-256 verification on Windows, enforced pre-extraction `7z l -slt` Zip-Slip / symlink / directory / zip-bomb validation (`max_extract_bytes`) plus manifest `original_file_name` & `archive_file_name` validation, moved hashing/verification onto `spawn_blocking`, added `kill_on_drop` + timeouts, and upgraded bundled 7-Zip from `24.09` to `26.06` (`CVE-2025-11001`, `CVE-2025-11002`, `CVE-2025-55188`) with version warnings in `doctor`.

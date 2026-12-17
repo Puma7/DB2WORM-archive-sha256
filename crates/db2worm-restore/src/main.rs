@@ -13,8 +13,8 @@ use db2worm_restore::{
     stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
 };
 use db2worm_storage::{
-    LocalStorageBackend, S3Config, S3ObjectLockBackend, Smb3Config, Smb3StorageBackend,
-    StorageBackend,
+    DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
+    Smb3Config, Smb3StorageBackend, StorageBackend,
 };
 use tracing::{error, info};
 
@@ -124,6 +124,8 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             secret_access_key: SecretString::new(secret_key),
             object_lock_mode: None,
             retention_days: 0,
+            allow_insecure_http: false,
+            multipart_part_size_bytes: DEFAULT_S3_MULTIPART_PART_BYTES,
         })?)
     } else if let Some(unc) = cli.smb_unc {
         let user = cli
