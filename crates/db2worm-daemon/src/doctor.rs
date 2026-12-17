@@ -1,4 +1,6 @@
-use db2worm_archiver::{SevenZipArchiver, SevenZipConfig};
+use db2worm_archiver::{
+    MIN_SAFE_SEVEN_ZIP_VERSION, SevenZipArchiver, SevenZipConfig, is_known_vulnerable_version,
+};
 use db2worm_core::{
     BackupKind, DiskGuardConfig, GIB, Locale, OperationId, SecretString, check_available_space,
     required_staging_bytes,
@@ -62,18 +64,44 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }),
     }
 
-    // 2. Hash-verified official 7-Zip binary
-    match SevenZipConfig::discover()
-        .and_then(SevenZipArchiver::new)
-        .and_then(|a| {
-            a.verify_binary()
-                .map(|h| (a.config().binary_path.clone(), h))
-        }) {
-        Ok((bin, sha)) => checks.push(DoctorCheck {
-            name: "seven_zip".to_string(),
-            status: CheckStatus::Ok,
-            detail: format!("{} (sha256={})", bin.display(), &sha[..16]),
-        }),
+    // 2. Hash-verified official 7-Zip binary + CVE version check (#73)
+    match SevenZipConfig::discover().and_then(SevenZipArchiver::new) {
+        Ok(archiver) => match archiver.verify_binary() {
+            Ok(sha) => {
+                let bin = archiver.config().binary_path.clone();
+                let ver = archiver.detect_version().await.ok().flatten();
+                if let Some((maj, min)) = ver
+                    && is_known_vulnerable_version((maj, min))
+                {
+                    checks.push(DoctorCheck {
+                        name: "seven_zip".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "{} v{maj}.{min:02} (sha256={}) is older than {}.{:02} (affected by 7-Zip CVEs; upgrade recommended)",
+                            bin.display(),
+                            &sha[..16],
+                            MIN_SAFE_SEVEN_ZIP_VERSION.0,
+                            MIN_SAFE_SEVEN_ZIP_VERSION.1,
+                        ),
+                    });
+                } else {
+                    let ver_label = ver.map_or_else(
+                        || "version unknown".to_string(),
+                        |(maj, min)| format!("v{maj}.{min:02}"),
+                    );
+                    checks.push(DoctorCheck {
+                        name: "seven_zip".to_string(),
+                        status: CheckStatus::Ok,
+                        detail: format!("{} ({ver_label}, sha256={})", bin.display(), &sha[..16]),
+                    });
+                }
+            }
+            Err(err) => checks.push(DoctorCheck {
+                name: "seven_zip".to_string(),
+                status: CheckStatus::Fail,
+                detail: err.to_string(),
+            }),
+        },
         Err(err) => checks.push(DoctorCheck {
             name: "seven_zip".to_string(),
             status: CheckStatus::Fail,
@@ -138,9 +166,15 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     }
 
     // 6. Secret presence check (NEVER prints secret values!)
-    let mut missing_secrets = Vec::new();
-    if cfg.encrypt_archives && std::env::var("DB2WORM_7Z_PASSWORD").is_err() {
-        missing_secrets.push("DB2WORM_7Z_PASSWORD".to_string());
+    // Missing DB2WORM_7Z_PASSWORD while encrypt_archives = true is a hard Fail (#58).
+    let mut missing_required_secrets = Vec::new();
+    let mut missing_other_secrets = Vec::new();
+    if cfg.encrypt_archives
+        && std::env::var("DB2WORM_7Z_PASSWORD")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        missing_required_secrets.push("DB2WORM_7Z_PASSWORD".to_string());
     }
     if cfg.storage.local_path.is_none() {
         if cfg
@@ -161,25 +195,48 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("DB2WORM_S3_SECRET_KEY");
-            if std::env::var(ak_env).is_err() {
-                missing_secrets.push(ak_env.to_string());
+            if std::env::var(ak_env)
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
+            {
+                missing_other_secrets.push(ak_env.to_string());
             }
-            if std::env::var(sk_env).is_err() {
-                missing_secrets.push(sk_env.to_string());
+            if std::env::var(sk_env)
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
+            {
+                missing_other_secrets.push(sk_env.to_string());
             }
-        } else if cfg.storage.smb_unc.is_some() && std::env::var("DB2WORM_SMB_PASSWORD").is_err() {
-            missing_secrets.push("DB2WORM_SMB_PASSWORD".to_string());
+        } else if cfg.storage.smb_unc.is_some()
+            && std::env::var("DB2WORM_SMB_PASSWORD")
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            missing_other_secrets.push("DB2WORM_SMB_PASSWORD".to_string());
         }
     }
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         if let Some(env_name) = &db.password_env
             && !env_name.trim().is_empty()
-            && std::env::var(env_name).is_err()
+            && std::env::var(env_name)
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
         {
-            missing_secrets.push(env_name.clone());
+            missing_other_secrets.push(env_name.clone());
         }
     }
-    if missing_secrets.is_empty() {
+    if !missing_required_secrets.is_empty() {
+        let mut all = missing_required_secrets;
+        all.extend(missing_other_secrets);
+        checks.push(DoctorCheck {
+            name: "secrets".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "Missing or blank required secret env var(s): {}",
+                all.join(", ")
+            ),
+        });
+    } else if missing_other_secrets.is_empty() {
         checks.push(DoctorCheck {
             name: "secrets".to_string(),
             status: CheckStatus::Ok,
@@ -190,7 +247,10 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         checks.push(DoctorCheck {
             name: "secrets".to_string(),
             status: CheckStatus::Warn,
-            detail: format!("Missing secret env var(s): {}", missing_secrets.join(", ")),
+            detail: format!(
+                "Missing secret env var(s): {}",
+                missing_other_secrets.join(", ")
+            ),
         });
     }
 
@@ -243,5 +303,22 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "secrets" && c.status == CheckStatus::Ok)
         );
+
+        // When encrypt_archives = true and DB2WORM_7Z_PASSWORD is missing, doctor MUST Fail (#58)!
+        if std::env::var("DB2WORM_7Z_PASSWORD")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            let mut enc_cfg = cfg;
+            enc_cfg.encrypt_archives = true;
+            let enc_report = run_doctor(&enc_cfg, Locale::En).await;
+            assert!(!enc_report.passed);
+            assert!(
+                enc_report
+                    .checks
+                    .iter()
+                    .any(|c| c.name == "secrets" && c.status == CheckStatus::Fail)
+            );
+        }
     }
 }

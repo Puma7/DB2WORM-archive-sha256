@@ -87,14 +87,8 @@ impl BackupManifest {
                 "database_name must not be empty".to_string(),
             ));
         }
-        if self.archive_file_name.trim().is_empty()
-            || self.archive_file_name.contains('/')
-            || self.archive_file_name.contains('\\')
-        {
-            return Err(CoreError::InvalidManifest(
-                "archive_file_name must be a single path segment".to_string(),
-            ));
-        }
+        validate_single_filename(&self.archive_file_name, "archive_file_name")?;
+        validate_single_filename(&self.original_file_name, "original_file_name")?;
         if self.archive_size_bytes == 0 {
             return Err(CoreError::InvalidManifest(
                 "archive_size_bytes must be greater than zero".to_string(),
@@ -127,6 +121,38 @@ impl BackupManifest {
         parsed.validate()?;
         Ok(parsed)
     }
+}
+
+const WINDOWS_RESERVED_DEVICES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Validates that `name` is a single safe filename with no traversal, separators, drive/ADS colons,
+/// control characters, leading/trailing whitespace, trailing dots (including `.` and `..`),
+/// or Windows reserved device names.
+pub fn validate_single_filename(name: &str, field: &str) -> Result<(), CoreError> {
+    if name.is_empty()
+        || name != name.trim()
+        || name.ends_with('.')
+        || name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
+    {
+        return Err(CoreError::InvalidManifest(format!(
+            "{field} must be a safe single filename without path traversal or control characters"
+        )));
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    if WINDOWS_RESERVED_DEVICES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return Err(CoreError::InvalidManifest(format!(
+            "{field} must not use a reserved Windows device name"
+        )));
+    }
+    Ok(())
 }
 
 /// Replaces unsafe filename characters so database names cannot cause path traversal.

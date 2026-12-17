@@ -44,6 +44,14 @@ pub enum PipelineError {
     #[error("Storage target configuration incomplete: {0}")]
     InvalidStorageConfig(String),
 
+    #[error(
+        "Archive encryption is enabled (encrypt_archives = true) but DB2WORM_7Z_PASSWORD is missing or blank"
+    )]
+    MissingArchivePassword,
+
+    #[error("Refusing to upload unencrypted archive while encrypt_archives = true")]
+    UnencryptedArchiveRejected,
+
     #[error("Backup producer failed: {0}")]
     Producer(String),
 
@@ -258,6 +266,11 @@ pub async fn execute_backup_pipeline(
     // 1. Network Pre-Flight Gate (TailscaleStrict or OfflineLan)
     check_network_gate(cfg).await?;
 
+    // 1b. Fail-closed encryption gate BEFORE touching database or staging disk (#58)
+    if cfg.encrypt_archives && archive_password.is_none_or(|p| p.expose().trim().is_empty()) {
+        return Err(PipelineError::MissingArchivePassword);
+    }
+
     // 2. Dynamic DiskGuard check on local staging directory
     let staging_dir = cfg.data_dir.join("staging").join(op_id.to_string());
     std::fs::create_dir_all(&staging_dir)?;
@@ -306,6 +319,11 @@ pub async fn execute_backup_pipeline(
             archive_password,
         )
         .await?;
+
+    // Second defense-in-depth barrier: never upload plaintext when encryption is required (#58)
+    if cfg.encrypt_archives && !packed.encrypted {
+        return Err(PipelineError::UnencryptedArchiveRejected);
+    }
 
     let honest_worm = cfg.storage.vendor_profile.clamp_level(observed_worm_level);
     let manifest = BackupManifest {
@@ -600,6 +618,9 @@ mod tests {
     #[tokio::test]
     async fn full_backup_pipeline_and_automated_restore_test_succeed_offline() {
         let Ok(sz_cfg) = SevenZipConfig::discover() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("7-Zip binary must be installed in CI");
+            }
             eprintln!("Skipping pipeline 7z test: 7z not found");
             return;
         };
@@ -798,6 +819,9 @@ mod tests {
 
         // Automated restore test on unknown DB returns RestoreError::NoManifestsFound
         let Ok(sz_cfg) = SevenZipConfig::discover() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("7-Zip binary must be installed in CI");
+            }
             return;
         };
         let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
@@ -813,13 +837,67 @@ mod tests {
         let producer = MockProducer {
             payload: b"small".to_vec(),
         };
+        // Fail-closed encryption gate: unset, empty, or whitespace password MUST fail BEFORE DB backup!
+        let mut enc_cfg = cfg.clone();
+        enc_cfg.encrypt_archives = true;
+        let zero_guard = DiskGuardConfig {
+            full_reserve_bytes: 0,
+            diff_reserve_bytes: 0,
+            log_reserve_bytes: 0,
+            staging_multiplier_percent: 100,
+        };
+        let empty_pw = SecretString::new("");
+        let ws_pw = SecretString::new("   \t ");
+        for bad_pw in [None, Some(&empty_pw), Some(&ws_pw)] {
+            let err = execute_backup_pipeline(
+                &enc_cfg,
+                &producer,
+                &archiver,
+                &backend,
+                &catalog,
+                "OrdersDB",
+                BackupKind::Full,
+                false,
+                1024,
+                bad_pw,
+                WormProtectionLevel::Standard,
+                &zero_guard,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, PipelineError::MissingArchivePassword));
+        }
+
+        // Deliberately unencrypted config (`encrypt_archives = false`) succeeds with None password.
+        let mut plain_cfg = cfg.clone();
+        plain_cfg.encrypt_archives = false;
+        let plain_outcome = execute_backup_pipeline(
+            &plain_cfg,
+            &producer,
+            &archiver,
+            &backend,
+            &catalog,
+            "PlainDB",
+            BackupKind::Full,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Standard,
+            &zero_guard,
+        )
+        .await
+        .unwrap();
+        assert!(!plain_outcome.manifest.encrypted);
+
         // Impossibly huge reserve MUST trip DiskGuard BEFORE touching DB!
+        let mut guard_cfg = cfg.clone();
+        guard_cfg.encrypt_archives = false;
         let impossible_guard = DiskGuardConfig {
             full_reserve_bytes: u64::MAX / 2,
             ..Default::default()
         };
         let err = execute_backup_pipeline(
-            &cfg,
+            &guard_cfg,
             &producer,
             &archiver,
             &backend,

@@ -5,7 +5,7 @@ pub mod error;
 pub use channels::{NotificationMessage, Notifier, NotifyConfig, SmtpConfig};
 pub use dedup::{
     AlertDecision, AlertState, DEFAULT_REMINDER_HOURS, diff_max_age_minutes, evaluate_alert_state,
-    fingerprint_problems,
+    fingerprint_problems, non_empty_parent,
 };
 pub use error::NotifyError;
 
@@ -93,6 +93,13 @@ mod tests {
         assert_eq!(diff_max_age_minutes(6, 7, 360, 660), 660);
         assert_eq!(diff_max_age_minutes(7, 7, 360, 660), 360);
         assert_eq!(diff_max_age_minutes(15, 7, 360, 660), 360);
+
+        // Bare relative filenames must never trigger create_dir_all("") (#57)
+        assert_eq!(non_empty_parent(std::path::Path::new("alert.json")), None);
+        assert_eq!(
+            non_empty_parent(std::path::Path::new("sub/alert.json")),
+            Some(std::path::Path::new("sub"))
+        );
     }
 
     #[tokio::test]

@@ -218,7 +218,7 @@ impl DaemonConfig {
 
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         self.validate()?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = non_empty_parent(path) {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, self.to_pretty_toml()?)?;
@@ -288,4 +288,10 @@ impl DaemonConfig {
         }
         Ok(())
     }
+}
+
+/// Returns `Some(parent)` only when `path` has a non-empty parent directory (prevents `create_dir_all("")` errors).
+#[must_use]
+pub fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
 }

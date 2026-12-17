@@ -56,7 +56,7 @@ pub struct CatalogStore {
 
 impl CatalogStore {
     pub fn open(path: &Path) -> Result<Self, CatalogError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| {
                 CatalogError::Core(db2worm_core::CoreError::Io {
                     path: parent.display().to_string(),
@@ -78,71 +78,93 @@ impl CatalogStore {
     }
 
     fn configure_and_migrate(&self) -> Result<(), CatalogError> {
-        self.conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
-             CREATE TABLE IF NOT EXISTS schema_migrations (
-                 version INTEGER PRIMARY KEY,
-                 applied_at_utc TEXT NOT NULL
-             );",
-        )?;
-
-        let current: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |row| row.get(0),
-        )?;
-
-        if current < CURRENT_SCHEMA_VERSION {
+        // Set busy_timeout FIRST so concurrent WAL/migration acquisition waits cleanly instead of SQLITE_BUSY (#57).
+        self.conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Switching a brand-new database into WAL mode can return immediate SQLITE_BUSY under concurrent opens
+        // even with busy_timeout configured, so retry transient busy/locked errors with brief backoff.
+        retry_on_sqlite_busy(|| {
             self.conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS backups (
-                     backup_id TEXT NOT NULL,
-                     target_id TEXT NOT NULL,
-                     database_name TEXT NOT NULL,
-                     engine TEXT NOT NULL,
-                     backup_kind TEXT NOT NULL,
-                     is_copy_only INTEGER NOT NULL,
-                     created_at_epoch INTEGER NOT NULL,
-                     archive_size_bytes INTEGER NOT NULL,
-                     archive_sha256 TEXT NOT NULL,
-                     rel_path TEXT NOT NULL,
-                     verified_worm_level TEXT NOT NULL,
-                     manifest_json TEXT NOT NULL,
-                     PRIMARY KEY (backup_id, target_id)
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_backups_db_time
-                     ON backups (database_name, created_at_epoch DESC);
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA foreign_keys = ON;",
+            )
+        })?;
 
-                 CREATE TABLE IF NOT EXISTS restore_tests (
-                     operation_id TEXT PRIMARY KEY,
-                     database_name TEXT NOT NULL,
-                     tested_at_utc TEXT NOT NULL,
-                     target_point_in_time_utc TEXT NOT NULL,
-                     duration_secs INTEGER NOT NULL,
-                     files_restored INTEGER NOT NULL,
-                     checkdb_passed INTEGER NOT NULL,
-                     passed INTEGER NOT NULL,
-                     summary TEXT NOT NULL
-                 );
+        retry_on_sqlite_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))?;
+        let migrate_res: Result<(), CatalogError> = (|| {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version INTEGER PRIMARY KEY,
+                     applied_at_utc TEXT NOT NULL
+                 );",
+            )?;
 
-                 CREATE TABLE IF NOT EXISTS audit_events (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     timestamp_utc TEXT NOT NULL,
-                     operation_id TEXT NOT NULL,
-                     action TEXT NOT NULL,
-                     outcome TEXT NOT NULL,
-                     error_code TEXT,
-                     detail TEXT NOT NULL
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_events (id DESC);",
+            let current: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
             )?;
-            self.conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
-                params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
-            )?;
+
+            if current < CURRENT_SCHEMA_VERSION {
+                self.conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS backups (
+                         backup_id TEXT NOT NULL,
+                         target_id TEXT NOT NULL,
+                         database_name TEXT NOT NULL,
+                         engine TEXT NOT NULL,
+                         backup_kind TEXT NOT NULL,
+                         is_copy_only INTEGER NOT NULL,
+                         created_at_epoch INTEGER NOT NULL,
+                         archive_size_bytes INTEGER NOT NULL,
+                         archive_sha256 TEXT NOT NULL,
+                         rel_path TEXT NOT NULL,
+                         verified_worm_level TEXT NOT NULL,
+                         manifest_json TEXT NOT NULL,
+                         PRIMARY KEY (backup_id, target_id)
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_backups_db_time
+                         ON backups (database_name, created_at_epoch DESC);
+
+                     CREATE TABLE IF NOT EXISTS restore_tests (
+                         operation_id TEXT PRIMARY KEY,
+                         database_name TEXT NOT NULL,
+                         tested_at_utc TEXT NOT NULL,
+                         target_point_in_time_utc TEXT NOT NULL,
+                         duration_secs INTEGER NOT NULL,
+                         files_restored INTEGER NOT NULL,
+                         checkdb_passed INTEGER NOT NULL,
+                         passed INTEGER NOT NULL,
+                         summary TEXT NOT NULL
+                     );
+
+                     CREATE TABLE IF NOT EXISTS audit_events (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         timestamp_utc TEXT NOT NULL,
+                         operation_id TEXT NOT NULL,
+                         action TEXT NOT NULL,
+                         outcome TEXT NOT NULL,
+                         error_code TEXT,
+                         detail TEXT NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_events (id DESC);",
+                )?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
+                    params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
+                )?;
+            }
+            Ok(())
+        })();
+
+        match migrate_res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     pub fn schema_version(&self) -> Result<i64, CatalogError> {
@@ -525,4 +547,53 @@ fn strongest_worm_rank(a: WormProtectionLevel, b: WormProtectionLevel) -> WormPr
     }
     // Report the most conservative (lowest) protection level across backups for honest UX.
     if rank(a) <= rank(b) { a } else { b }
+}
+
+fn retry_on_sqlite_busy<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    const MAX_ATTEMPTS: u32 = 25;
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if attempt + 1 < MAX_ATTEMPTS
+                    && matches!(
+                        e.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn retry_on_sqlite_busy_recovers_transient_busy_and_propagates_fatal() {
+        let mut calls = 0;
+        let ok = retry_on_sqlite_busy(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ))
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(calls, 3);
+
+        let err = retry_on_sqlite_busy::<()>(|| Err(rusqlite::Error::QueryReturnedNoRows));
+        assert!(matches!(err, Err(rusqlite::Error::QueryReturnedNoRows)));
+    }
 }

@@ -375,6 +375,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sqlite_catalog_handles_concurrent_open_and_migrations_without_busy_failure() {
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("concurrent_catalog.db");
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let p = db_path.clone();
+                handles.push(scope.spawn(move || {
+                    let store = CatalogStore::open(&p).unwrap();
+                    assert_eq!(store.schema_version().unwrap(), 1);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+    }
+
     trait TempHelper {
         fn path_join_sample(&self, name: &str) -> std::path::PathBuf;
     }

@@ -3,6 +3,14 @@
 All notable changes to **DB2WORM** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security & Fixes (Block 1 — Archiver, Encryption Gate, CI/Release, SQLite)
+- **Fail-Closed Archive Encryption (`#58`):** `execute_backup_pipeline` and `execute_scheduled_action` now abort before taking a native backup (and re-check after archiving) whenever `encrypt_archives = true` and `DB2WORM_7Z_PASSWORD` is unset or blank, preventing accidental plaintext uploads onto WORM targets. `db2wormd doctor` now reports missing/blank encryption passwords as `Fail`.
+- **Hardened 7-Zip Invocation & Extraction (`#44`, `#73`):** Removed `-p<secret>` from process `argv` (passphrases now flow strictly over `stdin` from `Zeroizing` buffers and reject blank/CR/LF/NUL secrets), removed unverified `$PATH` `nice` execution, added sibling `7z.dll` presence & SHA-256 verification on Windows, enforced pre-extraction `7z l -slt` Zip-Slip / symlink / directory / zip-bomb validation (`max_extract_bytes`) plus manifest `original_file_name` & `archive_file_name` validation, moved hashing/verification onto `spawn_blocking`, added `kill_on_drop` + timeouts, and upgraded bundled 7-Zip from `24.09` to `26.06` (`CVE-2025-11001`, `CVE-2025-11002`, `CVE-2025-55188`) with version warnings in `doctor`.
+- **Hardened CI & Release Workflows (`#55`, `#74`):** Pinned all GitHub Actions in `ci.yml` and `release.yml` to immutable 40-char commit SHAs, added least-privilege `permissions: contents: read` (scoping `contents: write` only to `publish-release`), fixed `workflow_dispatch` tag injection via `env: INPUT_TAG` + strict semver validation, verified `msiexec.exe` exit codes, added `--locked` release builds, and made 7-Zip test guards fail closed when `CI` is set.
+- **SQLite Concurrent Startup & Bare-Filename Fixes (`#57`):** Configured `busy_timeout` before `PRAGMA journal_mode = WAL`, wrapped migrations in `BEGIN IMMEDIATE` with transient `SQLITE_BUSY` retry during concurrent WAL initialization, and guarded `create_dir_all` against empty parent paths across `CatalogStore`, `DaemonConfig::save`, and `AlertState::save`.
+
 ## [1.0.0-rc.1] - 2026-12-16
 
 ### Added

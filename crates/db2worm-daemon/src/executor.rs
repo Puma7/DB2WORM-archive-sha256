@@ -67,9 +67,28 @@ pub async fn execute_scheduled_action(
         .ok()
         .map(SecretString::new);
     let archive_pw = if cfg.encrypt_archives {
-        std::env::var("DB2WORM_7Z_PASSWORD")
-            .ok()
-            .map(SecretString::new)
+        match std::env::var("DB2WORM_7Z_PASSWORD") {
+            Ok(raw) if !raw.trim().is_empty() => Some(SecretString::new(raw)),
+            _ => {
+                let msg = "encrypt_archives = true, but DB2WORM_7Z_PASSWORD is unset or blank — aborting to prevent plaintext WORM upload".to_string();
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "executor.preflight",
+                        "E_MISSING_7Z_PASSWORD",
+                        msg.clone(),
+                    ));
+                }
+                return finalize_with_notify(
+                    cfg,
+                    op_id,
+                    action,
+                    succeeded_dbs,
+                    vec![("encryption".to_string(), msg)],
+                )
+                .await;
+            }
+        }
     } else {
         None
     };

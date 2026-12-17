@@ -21,7 +21,7 @@ pub use hash::{HASH_BUFFER_SIZE_BYTES, sha256_file, verify_file_sha256};
 pub use i18n::{Locale, MessageKey, translate};
 pub use manifest::{
     BackupManifest, MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION, MsSqlLsnMetadata,
-    PART_FILE_SUFFIX, sanitize_identifier,
+    PART_FILE_SUFFIX, sanitize_identifier, validate_single_filename,
 };
 pub use observability::{ActionableError, AuditEvent, AuditOutcome, OperationId};
 pub use types::{
@@ -124,12 +124,42 @@ mod tests {
         bad.database_name = "   ".to_string();
         assert!(matches!(bad.validate(), Err(CoreError::InvalidManifest(_))));
 
-        // Path traversal / separators / empty archive name
-        for evil in ["", "   ", "../evil.7z", "sub/evil.7z", r"sub\evil.7z"] {
-            let mut bad = manifest.clone();
-            bad.archive_file_name = evil.to_string();
-            assert!(matches!(bad.validate(), Err(CoreError::InvalidManifest(_))));
+        // Path traversal / separators / colons / control chars / reserved names on archive & original filenames
+        for evil in [
+            "",
+            "   ",
+            " lead.7z",
+            "trail.7z ",
+            ".",
+            "..",
+            "trailing.",
+            "../evil.7z",
+            "sub/evil.7z",
+            r"sub\evil.7z",
+            "C:evil.7z",
+            "a.7z:ads",
+            "bad\nname.7z",
+            "bad\0name.7z",
+            "CON",
+            "nul.bak",
+            "com1.7z",
+            "LPT9.trn",
+        ] {
+            let mut bad_arch = manifest.clone();
+            bad_arch.archive_file_name = evil.to_string();
+            assert!(
+                matches!(bad_arch.validate(), Err(CoreError::InvalidManifest(_))),
+                "archive_file_name '{evil:?}' should be rejected"
+            );
+
+            let mut bad_orig = manifest.clone();
+            bad_orig.original_file_name = evil.to_string();
+            assert!(
+                matches!(bad_orig.validate(), Err(CoreError::InvalidManifest(_))),
+                "original_file_name '{evil:?}' should be rejected"
+            );
         }
+        assert!(validate_single_filename("orders_FULL.bak", "original_file_name").is_ok());
 
         // Zero size
         let mut bad = manifest.clone();
