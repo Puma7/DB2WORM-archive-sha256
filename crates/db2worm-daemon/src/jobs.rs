@@ -1101,6 +1101,63 @@ mod tests {
             utc(2026, 12, 16, 13, 10),
         );
         assert_eq!(next_rt, Some(utc(2026, 12, 20, 6, 5)));
+        // Same-day jump before RestoreTest minute + disabled/impossible action fast-exits (#104)
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Production,
+                ScheduledAction::RestoreTest,
+                utc(2026, 12, 20, 5, 0),
+            ),
+            Some(utc(2026, 12, 20, 6, 5))
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Test,
+                ScheduledAction::FullRegular,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Production,
+                ScheduledAction::FullCopyOnly,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Test,
+                ScheduledAction::Diff,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Test,
+                ScheduledAction::Log,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        let mut no_rt = sched.clone();
+        no_rt.restore_test_enabled = false;
+        assert_eq!(
+            next_job_action_after(
+                &no_rt,
+                OperatingMode::Production,
+                ScheduledAction::RestoreTest,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
 
         // Multi-day interval (>24h, e.g. 48h)
         sched.full_interval_hours = 48;

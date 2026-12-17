@@ -108,6 +108,38 @@ mod tests {
             build_sql_like_prefix_pattern("/var/opt/mssql/staging"),
             "/var/opt/mssql/staging/%"
         );
+
+        // SqlServiceInfo::account_class & MsSqlBackupOptions::default coverage (#104)
+        let make_svc = |acct: &str| SqlServiceInfo {
+            service_name: "MSSQLSERVER".to_string(),
+            service_account: acct.to_string(),
+            status: "Running".to_string(),
+            startup_type: "Automatic".to_string(),
+        };
+        assert_eq!(
+            make_svc(r"NT Service\MSSQLSERVER").account_class(),
+            "NT Service (virtual account)"
+        );
+        assert_eq!(make_svc("LocalSystem").account_class(), "LocalSystem");
+        assert_eq!(make_svc("SYSTEM").account_class(), "LocalSystem");
+        assert_eq!(
+            make_svc(r"NT AUTHORITY\NetworkService").account_class(),
+            "NetworkService"
+        );
+        assert_eq!(
+            make_svc(r"NT AUTHORITY\Local Service").account_class(),
+            "LocalService"
+        );
+        assert_eq!(make_svc("").account_class(), "unspecified");
+        assert_eq!(
+            make_svc(r"CORP\svc_sql").account_class(),
+            "custom domain/local account"
+        );
+        let def_opts = MsSqlBackupOptions::default();
+        assert!(!def_opts.copy_only);
+        assert_eq!(def_opts.compression, SqlCompressionArg::DoNotCompress);
+        assert!(def_opts.checksum);
+        assert!(def_opts.verify_after_backup);
     }
 
     #[cfg(feature = "client")]
