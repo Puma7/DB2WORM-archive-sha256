@@ -24,13 +24,19 @@ impl AlertState {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), NotifyError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = non_empty_parent(path) {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(path, json)?;
         Ok(())
     }
+}
+
+/// Returns `Some(parent)` only when `path` has a non-empty parent directory (prevents `create_dir_all("")` errors).
+#[must_use]
+pub fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

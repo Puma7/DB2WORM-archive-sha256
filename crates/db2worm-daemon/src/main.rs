@@ -392,6 +392,16 @@ mod tests {
         let mut s3_valid = s3_no_bucket;
         s3_valid.storage.s3_bucket = Some("db2worm-immutable".to_string());
         s3_valid.validate().unwrap();
+
+        // Bare relative filename guard (#57)
+        assert_eq!(
+            db2worm_daemon::config::non_empty_parent(std::path::Path::new("db2worm.toml")),
+            None
+        );
+        assert_eq!(
+            db2worm_daemon::config::non_empty_parent(std::path::Path::new("etc/db2worm.toml")),
+            Some(std::path::Path::new("etc"))
+        );
     }
 
     #[test]
