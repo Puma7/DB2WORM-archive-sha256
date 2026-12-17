@@ -31,6 +31,7 @@ mod tests {
 
     #[test]
     fn wal_filename_parsing_formatting_and_wraparound() {
+        assert_eq!(DEFAULT_PG_WAL_SEGSIZE_BYTES, 16_777_216);
         assert_eq!(
             parse_wal_filename("000000010000000A000000FE").unwrap(),
             (1, 0xA, 0xFE)
