@@ -138,13 +138,33 @@ impl SevenZipArchiver {
         output_archive: &Path,
         password: Option<&SecretString>,
     ) -> Result<ArchiveResult, ArchiverError> {
+        self.compress_files(input_file, &[], output_archive, password)
+            .await
+    }
+
+    /// Compresses a primary backup file plus optional sidecar files (e.g., PostgreSQL `globals.sql`)
+    /// into a single verified AES-256 (`-mhe=on`) `.7z` archive.
+    pub async fn compress_files(
+        &self,
+        input_file: &Path,
+        extra_files: &[PathBuf],
+        output_archive: &Path,
+        password: Option<&SecretString>,
+    ) -> Result<ArchiveResult, ArchiverError> {
         self.verify_binary()?;
         if !input_file.is_file() {
             return Err(ArchiverError::InputNotFound(
                 input_file.display().to_string(),
             ));
         }
-        let original_size_bytes = std::fs::metadata(input_file)?.len();
+        let mut original_size_bytes = std::fs::metadata(input_file)?.len();
+        for extra in extra_files {
+            if !extra.is_file() {
+                return Err(ArchiverError::InputNotFound(extra.display().to_string()));
+            }
+            original_size_bytes =
+                original_size_bytes.saturating_add(std::fs::metadata(extra)?.len());
+        }
 
         if output_archive.exists() {
             std::fs::remove_file(output_archive)?;
@@ -173,6 +193,9 @@ impl SevenZipArchiver {
         }
 
         cmd.arg("--").arg(output_archive).arg(input_file);
+        for extra in extra_files {
+            cmd.arg(extra);
+        }
 
         debug!(
             input = %input_file.display(),
@@ -427,6 +450,40 @@ mod tests {
             .unwrap();
         let restored = out_dir.join("eazybusiness_FULL.bak");
         assert!(verify_file_sha256(&restored, &orig_hash).unwrap());
+
+        // Multi-file archive (e.g., PostgreSQL dump + globals.sql sidecar)
+        let sidecar = dir.path().join("shop_globals.sql");
+        std::fs::write(&sidecar, b"CREATE ROLE app_user;\n").unwrap();
+        let multi_archive = dir.path().join("shop_with_globals.7z");
+        let multi_res = archiver
+            .compress_files(
+                &input,
+                std::slice::from_ref(&sidecar),
+                &multi_archive,
+                Some(&password),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            multi_res.original_size_bytes,
+            res.original_size_bytes + std::fs::metadata(&sidecar).unwrap().len()
+        );
+        let multi_list = archiver
+            .list_archive(&multi_archive, Some(&password))
+            .await
+            .unwrap();
+        assert!(multi_list.contains("shop_globals.sql"));
+        assert!(matches!(
+            archiver
+                .compress_files(
+                    &input,
+                    &[dir.path().join("missing_globals.sql")],
+                    &multi_archive,
+                    None
+                )
+                .await,
+            Err(ArchiverError::InputNotFound(_))
+        ));
 
         // Corrupt archive error paths for test_archive & extract_archive + overwriting existing archive
         let corrupt = dir.path().join("corrupt.7z");

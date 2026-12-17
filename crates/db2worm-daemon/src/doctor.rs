@@ -142,11 +142,34 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     if cfg.encrypt_archives && std::env::var("DB2WORM_7Z_PASSWORD").is_err() {
         missing_secrets.push("DB2WORM_7Z_PASSWORD".to_string());
     }
-    if cfg.storage.local_path.is_none()
-        && cfg.storage.smb_unc.is_some()
-        && std::env::var("DB2WORM_SMB_PASSWORD").is_err()
-    {
-        missing_secrets.push("DB2WORM_SMB_PASSWORD".to_string());
+    if cfg.storage.local_path.is_none() {
+        if cfg
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            let ak_env = cfg
+                .storage
+                .s3_access_key_env
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("DB2WORM_S3_ACCESS_KEY");
+            let sk_env = cfg
+                .storage
+                .s3_secret_key_env
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("DB2WORM_S3_SECRET_KEY");
+            if std::env::var(ak_env).is_err() {
+                missing_secrets.push(ak_env.to_string());
+            }
+            if std::env::var(sk_env).is_err() {
+                missing_secrets.push(sk_env.to_string());
+            }
+        } else if cfg.storage.smb_unc.is_some() && std::env::var("DB2WORM_SMB_PASSWORD").is_err() {
+            missing_secrets.push("DB2WORM_SMB_PASSWORD".to_string());
+        }
     }
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         if let Some(env_name) = &db.password_env

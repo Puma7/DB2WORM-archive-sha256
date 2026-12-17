@@ -64,6 +64,77 @@
           <input type="number" name="log_interval_minutes" min="1" max="60" value="{{ cfg_log_interval_minutes }}">
         </label>
       </div>
+      <div>
+        <label>Network Profile<br>
+          <select name="network_profile">
+            <option value="tailscale_strict"{% if cfg_network_profile == "tailscale_strict" %} selected{% endif %}>Tailscale Strict (100.64/10)</option>
+            <option value="offline_lan"{% if cfg_network_profile == "offline_lan" %} selected{% endif %}>Air-Gapped Offline LAN</option>
+          </select>
+        </label>
+      </div>
+      <div>
+        <label>Tailscale Target IP<br>
+          <input type="text" name="tailscale_target_ip" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.0.10">
+        </label>
+      </div>
+      <div>
+        <label>Storage Vendor Profile<br>
+          <select name="vendor_profile">
+            <option value="synology_write_once"{% if cfg_vendor_profile == "synology_write_once" %} selected{% endif %}>Synology DSM WriteOnce (WORM)</option>
+            <option value="s3_object_lock"{% if cfg_vendor_profile == "s3_object_lock" %} selected{% endif %}>S3 Object Lock (Compliance)</option>
+            <option value="ubiquiti_unifi_enas"{% if cfg_vendor_profile == "ubiquiti_unifi_enas" %} selected{% endif %}>Ubiquiti UniFi ENAS (WORM)</option>
+            <option value="ubiquiti_unifi_unas"{% if cfg_vendor_profile == "ubiquiti_unifi_unas" %} selected{% endif %}>Ubiquiti UniFi UNAS (Snapshots)</option>
+            <option value="truenas"{% if cfg_vendor_profile == "truenas" %} selected{% endif %}>TrueNAS (ZFS Snapshots)</option>
+            <option value="generic_smb"{% if cfg_vendor_profile == "generic_smb" %} selected{% endif %}>Generic SMB3 NAS</option>
+            <option value="local_usb_offline"{% if cfg_vendor_profile == "local_usb_offline" %} selected{% endif %}>Local / USB Offline Disk</option>
+          </select>
+        </label>
+      </div>
+      <div>
+        <label>Backup Subdirectory<br>
+          <input type="text" name="subdir" value="{{ cfg_subdir }}" placeholder="DB2WORM">
+        </label>
+      </div>
+      <div>
+        <label>SMB UNC Share (optional)<br>
+          <input type="text" name="smb_unc" value="{{ cfg_smb_unc }}" placeholder="\\100.64.0.10\sqlbackup">
+        </label>
+      </div>
+      <div>
+        <label>SMB Username (optional)<br>
+          <input type="text" name="smb_username" value="{{ cfg_smb_username }}" placeholder="sqlbackup">
+        </label>
+      </div>
+      <div>
+        <label>Local / Mounted Path (optional)<br>
+          <input type="text" name="local_path" value="{{ cfg_local_path }}" placeholder="/mnt/worm-backup">
+        </label>
+      </div>
+      <div>
+        <label>S3 Endpoint URL (optional)<br>
+          <input type="text" name="s3_endpoint" value="{{ cfg_s3_endpoint }}" placeholder="https://s3.eu-central-1.amazonaws.com">
+        </label>
+      </div>
+      <div>
+        <label>S3 Region (optional)<br>
+          <input type="text" name="s3_region" value="{{ cfg_s3_region }}" placeholder="eu-central-1">
+        </label>
+      </div>
+      <div>
+        <label>S3 Bucket (optional)<br>
+          <input type="text" name="s3_bucket" value="{{ cfg_s3_bucket }}" placeholder="db2worm-immutable">
+        </label>
+      </div>
+      <div>
+        <label>Alert Webhook URL (optional)<br>
+          <input type="text" name="webhook_url" value="{{ cfg_webhook_url }}" placeholder="https://hooks.example.com/...">
+        </label>
+      </div>
+      <div>
+        <label>Dead-Man's-Switch PING URL (optional)<br>
+          <input type="text" name="dead_man_switch_url" value="{{ cfg_dead_man_switch_url }}" placeholder="https://hc-ping.com/...">
+        </label>
+      </div>
     </div>
     <p style="margin-top:0.75rem;">
       <label>

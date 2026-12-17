@@ -17,7 +17,7 @@ use crate::config::DaemonConfig;
 use crate::pipeline::{
     execute_automated_restore_test, execute_backup_pipeline, open_configured_storage,
 };
-use crate::producers::build_producer;
+use crate::producers::{build_producer, cleanup_mssql_msdb_history};
 use crate::scheduler::ScheduledAction;
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,9 +125,6 @@ pub async fn execute_scheduled_action(
     for db in &enabled_dbs {
         match action {
             ScheduledAction::RestoreTest => {
-                if db.engine != DatabaseEngine::MsSql {
-                    continue;
-                }
                 match execute_automated_restore_test(
                     cfg,
                     backend.as_ref(),
@@ -200,6 +197,25 @@ pub async fn execute_scheduled_action(
                             archive = %outcome.remote_archive_path,
                             "Scheduled backup succeeded"
                         );
+                        if matches!(action, ScheduledAction::FullRegular)
+                            && db.engine == DatabaseEngine::MsSql
+                        {
+                            match cleanup_mssql_msdb_history(db, cfg.storage.retention_days).await {
+                                Ok(slices) if slices > 0 => info!(
+                                    operation_id = %op_id,
+                                    db = %db.name,
+                                    slices,
+                                    "Completed weekly-slice msdb history cleanup"
+                                ),
+                                Ok(_) => {}
+                                Err(err) => warn!(
+                                    operation_id = %op_id,
+                                    db = %db.name,
+                                    error = %err,
+                                    "Best-effort msdb history cleanup skipped"
+                                ),
+                            }
+                        }
                         succeeded_dbs.push(db.name.clone());
                     }
                     Err(err) => {
@@ -254,7 +270,16 @@ async fn finalize_with_notify(
     .to_string();
 
     let mut dead_man_pinged = false;
-    if let Ok(notifier) = Notifier::new(cfg.notify.clone()) {
+    let mut notify_cfg = cfg.notify.clone();
+    if let Some(ref mut smtp) = notify_cfg.smtp
+        && smtp.password.is_none()
+    {
+        smtp.password = std::env::var("DB2WORM_SMTP_PASSWORD")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(SecretString::new);
+    }
+    if let Ok(notifier) = Notifier::new(notify_cfg) {
         if problems.is_empty() {
             match notifier.ping_dead_man_switch(op_id).await {
                 Ok(pinged) => dead_man_pinged = pinged,

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use db2worm_core::{DatabaseEngine, Locale, NetworkProfile};
 use db2worm_notify::NotifyConfig;
-use db2worm_storage::NasVendorProfile;
+use db2worm_storage::{NasVendorProfile, S3ObjectLockMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -101,6 +101,18 @@ pub struct StorageTargetConfig {
     pub smb_unc: Option<String>,
     pub smb_username: Option<String>,
     pub local_path: Option<PathBuf>,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    #[serde(default)]
+    pub s3_bucket: Option<String>,
+    #[serde(default)]
+    pub s3_access_key_env: Option<String>,
+    #[serde(default)]
+    pub s3_secret_key_env: Option<String>,
+    #[serde(default)]
+    pub s3_object_lock_mode: Option<S3ObjectLockMode>,
     pub subdir: String,
     pub quota_gb: u64,
     pub retention_days: u32,
@@ -115,6 +127,12 @@ impl Default for StorageTargetConfig {
             smb_unc: Some(r"\\100.64.0.10\sqlbackup".to_string()),
             smb_username: Some("sqlbackup".to_string()),
             local_path: None,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_bucket: None,
+            s3_access_key_env: None,
+            s3_secret_key_env: None,
+            s3_object_lock_mode: None,
             subdir: "DB2WORM".to_string(),
             quota_gb: 4096,
             retention_days: 35,
@@ -239,6 +257,18 @@ impl DaemonConfig {
         if !(1..=7).contains(&self.schedule.restore_test_weekday) {
             return Err(ConfigError::Validation(
                 "restore_test_weekday must be 1 (Mon) .. 7 (Sun)".to_string(),
+            ));
+        }
+        if let Some(ep) = self.storage.s3_endpoint.as_deref()
+            && !ep.trim().is_empty()
+            && self
+                .storage
+                .s3_bucket
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "storage.s3_bucket is required when storage.s3_endpoint is configured".to_string(),
             ));
         }
         for db in &self.databases {

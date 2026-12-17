@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use db2worm_core::{BackupKind, DatabaseEngine, SecretString, sanitize_identifier};
@@ -121,6 +121,7 @@ impl BackupProducer for MsSqlBackupProducer {
             backup_kind,
             is_copy_only: header.is_copy_only,
             local_file_path: out_path,
+            sidecar_files: Vec::new(),
             original_file_name: file_name,
             original_size_bytes,
             mssql_lsn: Some(header.to_manifest_lsn()),
@@ -186,10 +187,12 @@ impl BackupProducer for PostgresBackupProducer {
             "{}_globals.sql",
             sanitize_identifier(database_name)
         ));
+        let mut sidecar_files: Vec<PathBuf> = Vec::new();
         if let Err(err) = dump_globals(&pg_cfg, &globals_path).await {
             warn!(database = database_name, error = %err, "Optional pg_dumpall --globals-only skipped");
         } else {
             info!(database = database_name, path = %globals_path.display(), "Exported PostgreSQL cluster globals");
+            sidecar_files.push(globals_path);
         }
 
         let original_size_bytes = std::fs::metadata(&out_path)?.len();
@@ -199,11 +202,31 @@ impl BackupProducer for PostgresBackupProducer {
             backup_kind: BackupKind::Full,
             is_copy_only: copy_only,
             local_file_path: out_path,
+            sidecar_files,
             original_file_name: file_name,
             original_size_bytes,
             mssql_lsn: None,
         })
     }
+}
+
+/// Runs weekly-slice `msdb` backup history cleanup for a configured MS SQL Server target.
+pub async fn cleanup_mssql_msdb_history(
+    target: &DatabaseTargetConfig,
+    retention_days: u32,
+) -> Result<usize, PipelineError> {
+    if target.engine != DatabaseEngine::MsSql {
+        return Ok(0);
+    }
+    let producer = MsSqlBackupProducer::new(target.clone());
+    let cfg = producer.build_client_config()?;
+    let mut client = MsSqlClient::connect(&cfg).await.map_err(|e| {
+        PipelineError::Producer(format!("MS SQL connect for msdb cleanup failed: {e}"))
+    })?;
+    client
+        .cleanup_msdb_history_weekly(i64::from(retention_days))
+        .await
+        .map_err(|e| PipelineError::Producer(format!("msdb weekly cleanup failed: {e}")))
 }
 
 /// Builds the appropriate live database producer for a configured `DatabaseTargetConfig`.

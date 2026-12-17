@@ -11,12 +11,14 @@ use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogStore, compute_storage_forecast};
 use db2worm_core::{
-    AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, OperationId, SecretString,
+    AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId, SecretString,
     WormProtectionLevel, sanitize_identifier,
 };
 use db2worm_db_mssql::{BackupHeaderInfo, quote_ident, quote_literal, resolve_restore_chain};
-use db2worm_restore::reconstruct_all_timelines;
-use db2worm_storage::{join_rel, normalize_rel_path, run_worm_probe};
+use db2worm_restore::{
+    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
+};
+use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
 use serde::Deserialize;
 
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme};
@@ -58,6 +60,18 @@ pub struct SettingsForm {
     pub full_minute_utc: u32,
     pub log_interval_minutes: u32,
     pub recovery_key_confirmed: Option<String>,
+    pub network_profile: Option<String>,
+    pub tailscale_target_ip: Option<String>,
+    pub vendor_profile: Option<String>,
+    pub smb_unc: Option<String>,
+    pub smb_username: Option<String>,
+    pub local_path: Option<String>,
+    pub s3_endpoint: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub subdir: Option<String>,
+    pub webhook_url: Option<String>,
+    pub dead_man_switch_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -289,6 +303,18 @@ struct SettingsTemplate {
     cfg_full_minute_utc: u32,
     cfg_log_interval_minutes: u32,
     cfg_recovery_key_confirmed: bool,
+    cfg_network_profile: String,
+    cfg_tailscale_target_ip: String,
+    cfg_vendor_profile: String,
+    cfg_smb_unc: String,
+    cfg_smb_username: String,
+    cfg_local_path: String,
+    cfg_s3_endpoint: String,
+    cfg_s3_region: String,
+    cfg_s3_bucket: String,
+    cfg_subdir: String,
+    cfg_webhook_url: String,
+    cfg_dead_man_switch_url: String,
     config_toml: String,
     systemd_unit: String,
     windows_cmds: String,
@@ -509,63 +535,96 @@ async fn restore_handler(
                             .unwrap_or_default()
                     })
                     .unwrap_or_default();
-                let headers: Vec<BackupHeaderInfo> = rows
-                    .iter()
-                    .filter_map(|r| {
-                        let lsn = r.manifest.mssql_lsn.as_ref()?;
-                        Some(BackupHeaderInfo {
-                            file_path: r.manifest.archive_file_name.clone(),
-                            database_name: r.manifest.database_name.clone(),
-                            backup_kind: r.manifest.backup_kind,
-                            is_copy_only: r.manifest.is_copy_only,
-                            is_damaged: lsn.is_damaged,
-                            first_lsn: lsn.first_lsn.parse::<u128>().unwrap_or(0),
-                            last_lsn: lsn.last_lsn.parse::<u128>().unwrap_or(0),
-                            checkpoint_lsn: lsn.checkpoint_lsn.parse::<u128>().unwrap_or(0),
-                            database_backup_lsn: lsn
-                                .database_backup_lsn
-                                .parse::<u128>()
-                                .unwrap_or(0),
-                            backup_set_guid: lsn.backup_set_guid.clone(),
-                            differential_base_guid: lsn.differential_base_guid.clone(),
-                            recovery_fork_id: lsn.recovery_fork_id.clone(),
-                            backup_start_utc: r.manifest.created_at_utc,
-                            backup_finish_utc: r.manifest.created_at_utc,
-                        })
-                    })
-                    .collect();
+                let is_pg = rows
+                    .first()
+                    .is_some_and(|r| r.manifest.engine == DatabaseEngine::PostgreSql);
 
-                match resolve_restore_chain(&headers, target_utc) {
-                    Ok(plan) => {
-                        covered_until = plan.covered_until_utc.to_rfc3339();
-                        let test_db = format!("{}_RestoreTest", plan.database_name);
-                        let q_db = quote_ident(&test_db).unwrap_or(test_db.clone());
-                        for step in &plan.steps {
+                if is_pg {
+                    let manifests: Vec<_> = rows.iter().map(|r| r.manifest.clone()).collect();
+                    match select_latest_postgres_manifest(&manifests, target_utc) {
+                        Ok(manifest) => {
+                            covered_until = manifest.created_at_utc.to_rfc3339();
                             plan_steps.push(PlanStepView {
-                                kind: step.backup_kind.as_str().to_string(),
-                                finished_utc: step
-                                    .backup_finish_utc
+                                kind: manifest.backup_kind.as_str().to_string(),
+                                finished_utc: manifest
+                                    .created_at_utc
                                     .format("%Y-%m-%d %H:%M:%S")
                                     .to_string(),
-                                archive: step.file_path.clone(),
+                                archive: manifest.archive_file_name.clone(),
                             });
-                            let q_file = quote_literal(&step.file_path).unwrap_or_default();
-                            match step.backup_kind {
-                                BackupKind::Full | BackupKind::Diff => {
-                                    sql_preview.push_str(&format!(
-                                        "RESTORE DATABASE {q_db} FROM DISK = {q_file} WITH NORECOVERY, CHECKSUM;\n"
-                                    ));
-                                }
-                                BackupKind::Log => {
-                                    sql_preview.push_str(&format!(
-                                        "RESTORE LOG {q_db} FROM DISK = {q_file} WITH NORECOVERY, CHECKSUM;\n"
-                                    ));
+                            let test_db = format!("{}_RestoreTest", manifest.database_name);
+                            let safe_db = sanitize_identifier(&manifest.database_name);
+                            let globals = format!("{safe_db}_globals.sql");
+                            sql_preview = generate_postgres_restore_script(
+                                &test_db,
+                                false,
+                                &manifest.original_file_name,
+                                Some(&globals),
+                            )
+                            .unwrap_or_else(|e| format!("# error: {e}"));
+                        }
+                        Err(err) => plan_error = err.to_string(),
+                    }
+                } else {
+                    let headers: Vec<BackupHeaderInfo> = rows
+                        .iter()
+                        .filter_map(|r| {
+                            let lsn = r.manifest.mssql_lsn.as_ref()?;
+                            Some(BackupHeaderInfo {
+                                file_path: r.manifest.archive_file_name.clone(),
+                                database_name: r.manifest.database_name.clone(),
+                                backup_kind: r.manifest.backup_kind,
+                                is_copy_only: r.manifest.is_copy_only,
+                                is_damaged: lsn.is_damaged,
+                                first_lsn: lsn.first_lsn.parse::<u128>().unwrap_or(0),
+                                last_lsn: lsn.last_lsn.parse::<u128>().unwrap_or(0),
+                                checkpoint_lsn: lsn.checkpoint_lsn.parse::<u128>().unwrap_or(0),
+                                database_backup_lsn: lsn
+                                    .database_backup_lsn
+                                    .parse::<u128>()
+                                    .unwrap_or(0),
+                                backup_set_guid: lsn.backup_set_guid.clone(),
+                                differential_base_guid: lsn.differential_base_guid.clone(),
+                                recovery_fork_id: lsn.recovery_fork_id.clone(),
+                                backup_start_utc: r.manifest.created_at_utc,
+                                backup_finish_utc: r.manifest.created_at_utc,
+                            })
+                        })
+                        .collect();
+
+                    match resolve_restore_chain(&headers, target_utc) {
+                        Ok(plan) => {
+                            covered_until = plan.covered_until_utc.to_rfc3339();
+                            let test_db = format!("{}_RestoreTest", plan.database_name);
+                            let q_db = quote_ident(&test_db).unwrap_or(test_db.clone());
+                            for step in &plan.steps {
+                                plan_steps.push(PlanStepView {
+                                    kind: step.backup_kind.as_str().to_string(),
+                                    finished_utc: step
+                                        .backup_finish_utc
+                                        .format("%Y-%m-%d %H:%M:%S")
+                                        .to_string(),
+                                    archive: step.file_path.clone(),
+                                });
+                                let q_file = quote_literal(&step.file_path).unwrap_or_default();
+                                match step.backup_kind {
+                                    BackupKind::Full | BackupKind::Diff => {
+                                        sql_preview.push_str(&format!(
+                                            "RESTORE DATABASE {q_db} FROM DISK = {q_file} WITH NORECOVERY, CHECKSUM;\n"
+                                        ));
+                                    }
+                                    BackupKind::Log => {
+                                        sql_preview.push_str(&format!(
+                                            "RESTORE LOG {q_db} FROM DISK = {q_file} WITH NORECOVERY, CHECKSUM;\n"
+                                        ));
+                                    }
                                 }
                             }
+                            sql_preview
+                                .push_str(&format!("RESTORE DATABASE {q_db} WITH RECOVERY;\n"));
                         }
-                        sql_preview.push_str(&format!("RESTORE DATABASE {q_db} WITH RECOVERY;\n"));
+                        Err(err) => plan_error = err.to_string(),
                     }
-                    Err(err) => plan_error = err.to_string(),
                 }
             }
         }
@@ -709,6 +768,49 @@ async fn save_settings_handler(
         .recovery_key_confirmed
         .as_deref()
         .is_some_and(|v| v == "true" || v == "on" || v == "1");
+
+    let clean_opt =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(net) = form.network_profile.as_deref() {
+        candidate.network_profile = if net.eq_ignore_ascii_case("offline_lan") {
+            NetworkProfile::OfflineLan
+        } else {
+            NetworkProfile::TailscaleStrict
+        };
+    }
+    if form.tailscale_target_ip.is_some() {
+        candidate.tailscale_target_ip = clean_opt(form.tailscale_target_ip);
+    }
+    if let Some(vp) = form.vendor_profile.as_deref() {
+        candidate.storage.vendor_profile = parse_vendor_profile(vp);
+    }
+    if form.smb_unc.is_some() {
+        candidate.storage.smb_unc = clean_opt(form.smb_unc);
+    }
+    if form.smb_username.is_some() {
+        candidate.storage.smb_username = clean_opt(form.smb_username);
+    }
+    if form.local_path.is_some() {
+        candidate.storage.local_path = clean_opt(form.local_path).map(PathBuf::from);
+    }
+    if form.s3_endpoint.is_some() {
+        candidate.storage.s3_endpoint = clean_opt(form.s3_endpoint);
+    }
+    if form.s3_region.is_some() {
+        candidate.storage.s3_region = clean_opt(form.s3_region);
+    }
+    if form.s3_bucket.is_some() {
+        candidate.storage.s3_bucket = clean_opt(form.s3_bucket);
+    }
+    if let Some(sub) = clean_opt(form.subdir) {
+        candidate.storage.subdir = sub;
+    }
+    if form.webhook_url.is_some() {
+        candidate.notify.webhook_urls = clean_opt(form.webhook_url).into_iter().collect();
+    }
+    if form.dead_man_switch_url.is_some() {
+        candidate.notify.dead_man_switch_url = clean_opt(form.dead_man_switch_url);
+    }
 
     match candidate.save(&state.config_path) {
         Ok(()) => {
@@ -1294,6 +1396,27 @@ fn render_settings_page(
         cfg_full_minute_utc: cfg.schedule.full_minute_utc,
         cfg_log_interval_minutes: cfg.schedule.log_interval_minutes,
         cfg_recovery_key_confirmed: cfg.recovery_key_confirmed,
+        cfg_network_profile: match cfg.network_profile {
+            NetworkProfile::TailscaleStrict => "tailscale_strict",
+            NetworkProfile::OfflineLan => "offline_lan",
+        }
+        .to_string(),
+        cfg_tailscale_target_ip: cfg.tailscale_target_ip.clone().unwrap_or_default(),
+        cfg_vendor_profile: vendor_profile_slug(cfg.storage.vendor_profile).to_string(),
+        cfg_smb_unc: cfg.storage.smb_unc.clone().unwrap_or_default(),
+        cfg_smb_username: cfg.storage.smb_username.clone().unwrap_or_default(),
+        cfg_local_path: cfg
+            .storage
+            .local_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        cfg_s3_endpoint: cfg.storage.s3_endpoint.clone().unwrap_or_default(),
+        cfg_s3_region: cfg.storage.s3_region.clone().unwrap_or_default(),
+        cfg_s3_bucket: cfg.storage.s3_bucket.clone().unwrap_or_default(),
+        cfg_subdir: cfg.storage.subdir.clone(),
+        cfg_webhook_url: cfg.notify.webhook_urls.first().cloned().unwrap_or_default(),
+        cfg_dead_man_switch_url: cfg.notify.dead_man_switch_url.clone().unwrap_or_default(),
         config_toml,
         systemd_unit,
         windows_cmds,
@@ -1365,4 +1488,28 @@ fn fmt_opt_time(t: Option<DateTime<Utc>>) -> String {
         || "—".to_string(),
         |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
     )
+}
+
+fn vendor_profile_slug(profile: NasVendorProfile) -> &'static str {
+    match profile {
+        NasVendorProfile::SynologyWriteOnce => "synology_write_once",
+        NasVendorProfile::UbiquitiUniFiEnas => "ubiquiti_unifi_enas",
+        NasVendorProfile::UbiquitiUniFiUnas => "ubiquiti_unifi_unas",
+        NasVendorProfile::TrueNas => "truenas",
+        NasVendorProfile::S3ObjectLock => "s3_object_lock",
+        NasVendorProfile::GenericSmb => "generic_smb",
+        NasVendorProfile::LocalUsbOffline => "local_usb_offline",
+    }
+}
+
+fn parse_vendor_profile(raw: &str) -> NasVendorProfile {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ubiquiti_unifi_enas" => NasVendorProfile::UbiquitiUniFiEnas,
+        "ubiquiti_unifi_unas" => NasVendorProfile::UbiquitiUniFiUnas,
+        "truenas" => NasVendorProfile::TrueNas,
+        "s3_object_lock" => NasVendorProfile::S3ObjectLock,
+        "generic_smb" => NasVendorProfile::GenericSmb,
+        "local_usb_offline" => NasVendorProfile::LocalUsbOffline,
+        _ => NasVendorProfile::SynologyWriteOnce,
+    }
 }

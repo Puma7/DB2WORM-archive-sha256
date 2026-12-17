@@ -4,12 +4,18 @@ use std::process::ExitCode;
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use db2worm_archiver::{SevenZipArchiver, SevenZipConfig};
-use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, SecretString, translate};
+use db2worm_core::{
+    ActionableError, DatabaseEngine, Locale, MessageKey, OperationId, SecretString, translate,
+};
 use db2worm_restore::{
     RestoreError, build_mssql_plan_from_manifests, generate_mssql_restore_script,
-    reconstruct_all_timelines, stage_and_decrypt_chain,
+    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
+    stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
 };
-use db2worm_storage::{LocalStorageBackend, Smb3Config, Smb3StorageBackend, StorageBackend};
+use db2worm_storage::{
+    LocalStorageBackend, S3Config, S3ObjectLockBackend, Smb3Config, Smb3StorageBackend,
+    StorageBackend,
+};
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
@@ -29,6 +35,16 @@ struct Cli {
     smb_user: Option<String>,
     #[arg(long, global = true, env = "DB2WORM_SMB_PASSWORD")]
     smb_password: Option<String>,
+    #[arg(long, global = true)]
+    s3_endpoint: Option<String>,
+    #[arg(long, global = true, default_value = "us-east-1")]
+    s3_region: String,
+    #[arg(long, global = true)]
+    s3_bucket: Option<String>,
+    #[arg(long, global = true, env = "DB2WORM_S3_ACCESS_KEY")]
+    s3_access_key: Option<String>,
+    #[arg(long, global = true, env = "DB2WORM_S3_SECRET_KEY")]
+    s3_secret_key: Option<String>,
     #[arg(long, global = true, default_value = "DB2WORM")]
     subdir: String,
 
@@ -89,6 +105,26 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Error>> {
     let backend: Box<dyn StorageBackend> = if let Some(dir) = cli.local_dir {
         Box::new(LocalStorageBackend::new(dir)?)
+    } else if let Some(endpoint) = cli.s3_endpoint {
+        let bucket = cli
+            .s3_bucket
+            .ok_or("--s3-bucket is required with --s3-endpoint")?;
+        let access_key = cli
+            .s3_access_key
+            .ok_or("--s3-access-key or DB2WORM_S3_ACCESS_KEY is required")?;
+        let secret_key = cli
+            .s3_secret_key
+            .ok_or("--s3-secret-key or DB2WORM_S3_SECRET_KEY is required")?;
+        Box::new(S3ObjectLockBackend::new(S3Config {
+            endpoint,
+            region: cli.s3_region,
+            bucket,
+            prefix: String::new(),
+            access_key_id: access_key,
+            secret_access_key: SecretString::new(secret_key),
+            object_lock_mode: None,
+            retention_days: 0,
+        })?)
     } else if let Some(unc) = cli.smb_unc {
         let user = cli
             .smb_user
@@ -101,7 +137,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 .await?,
         )
     } else {
-        return Err("Specify either --local-dir or --smb-unc".into());
+        return Err("Specify --local-dir, --s3-endpoint, or --smb-unc".into());
     };
 
     let timelines = reconstruct_all_timelines(backend.as_ref(), &cli.subdir).await?;
@@ -137,28 +173,54 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 None => None,
             };
 
-            let plan = build_mssql_plan_from_manifests(&tl.manifests, stop_utc)?;
             let archiver = SevenZipArchiver::new(SevenZipConfig::discover()?)?;
             let pw = archive_password.map(SecretString::new);
-
-            let extracted = stage_and_decrypt_chain(
-                backend.as_ref(),
-                &cli.subdir,
-                &tl.manifests,
-                &plan,
-                &archiver,
-                pw.as_ref(),
-                &output_dir,
-            )
-            .await?;
-
             let dest_db = target_db.unwrap_or_else(|| format!("{}_RestoreTest", tl.database_name));
-            let script =
-                generate_mssql_restore_script(&dest_db, allow_overwrite, &extracted, stop_utc)?;
-            let script_path = output_dir.join("restore.sql");
-            std::fs::write(&script_path, &script)?;
-            info!(operation_id = %op_id, script = %script_path.display(), "Restore kit prepared");
-            println!("Restore script written to: {}", script_path.display());
+            let is_pg = tl
+                .manifests
+                .first()
+                .is_some_and(|m| m.engine == DatabaseEngine::PostgreSql);
+
+            if is_pg {
+                let manifest = select_latest_postgres_manifest(&tl.manifests, stop_utc)?;
+                let (dump_path, globals_path) = stage_and_decrypt_postgres_dump(
+                    backend.as_ref(),
+                    &cli.subdir,
+                    manifest,
+                    &archiver,
+                    pw.as_ref(),
+                    &output_dir,
+                )
+                .await?;
+                let script = generate_postgres_restore_script(
+                    &dest_db,
+                    allow_overwrite,
+                    &dump_path,
+                    globals_path.as_deref(),
+                )?;
+                let script_path = output_dir.join("restore.sh");
+                std::fs::write(&script_path, &script)?;
+                info!(operation_id = %op_id, script = %script_path.display(), "PostgreSQL restore kit prepared");
+                println!("Restore script written to: {}", script_path.display());
+            } else {
+                let plan = build_mssql_plan_from_manifests(&tl.manifests, stop_utc)?;
+                let extracted = stage_and_decrypt_chain(
+                    backend.as_ref(),
+                    &cli.subdir,
+                    &tl.manifests,
+                    &plan,
+                    &archiver,
+                    pw.as_ref(),
+                    &output_dir,
+                )
+                .await?;
+                let script =
+                    generate_mssql_restore_script(&dest_db, allow_overwrite, &extracted, stop_utc)?;
+                let script_path = output_dir.join("restore.sql");
+                std::fs::write(&script_path, &script)?;
+                info!(operation_id = %op_id, script = %script_path.display(), "Restore kit prepared");
+                println!("Restore script written to: {}", script_path.display());
+            }
             Ok(())
         }
     }
@@ -302,6 +364,128 @@ mod tests {
                 &archiver,
                 Some(&pw),
                 &tmp.path().join("restore_bad"),
+            )
+            .await,
+            Err(RestoreError::ChecksumMismatch(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn portable_postgres_restore_verifies_decrypts_globals_and_guards_target_name() {
+        // Script safety & quoting tests run even if 7z is absent.
+        assert!(matches!(
+            generate_postgres_restore_script("shop;rm -rf /", true, "/tmp/a.dump", None),
+            Err(RestoreError::InvalidTargetName(_))
+        ));
+        assert!(matches!(
+            generate_postgres_restore_script("shopdb", false, "/tmp/a.dump", None),
+            Err(RestoreError::UnsafeTargetName(_))
+        ));
+        let sh = generate_postgres_restore_script(
+            "shopdb_RestoreTest",
+            false,
+            "/tmp/shop's.dump",
+            Some("/tmp/shop_globals.sql"),
+        )
+        .unwrap();
+        assert!(sh.contains("pg_restore --list '/tmp/shop'\"'\"'s.dump'"));
+        assert!(sh.contains("shop_globals.sql"));
+        assert!(
+            sh.contains("pg_restore --clean --if-exists --no-owner --dbname 'shopdb_RestoreTest'")
+        );
+
+        let Ok(arch_cfg) = SevenZipConfig::discover() else {
+            return;
+        };
+        let archiver = SevenZipArchiver::new(arch_cfg).unwrap();
+        let tmp = tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let nas = tmp.path().join("nas");
+        let out = tmp.path().join("pg_out");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let pw = SecretString::new("PgRestoreKey!2026");
+        let raw_dump = staging.join("shopdb_FULL.dump");
+        let raw_globals = staging.join("shopdb_globals.sql");
+        std::fs::write(&raw_dump, b"PGDMP_CUSTOM_FORMAT_BYTES".repeat(64)).unwrap();
+        std::fs::write(&raw_globals, b"CREATE ROLE shop_app;\n").unwrap();
+
+        let packed_path = staging.join("shopdb_full.7z");
+        let packed = archiver
+            .compress_files(&raw_dump, &[raw_globals], &packed_path, Some(&pw))
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "shopdb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "shopdb_full.7z".to_string(),
+            archive_size_bytes: packed.archive_size_bytes,
+            archive_sha256: packed.archive_sha256,
+            original_file_name: "shopdb_FULL.dump".to_string(),
+            original_size_bytes: packed.original_size_bytes,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.1".to_string(),
+        };
+
+        let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
+        upload_backup_atomic(&backend, "DB2WORM", &packed_path, &manifest)
+            .await
+            .unwrap();
+
+        let timelines = reconstruct_all_timelines(&backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(timelines.len(), 1);
+        let selected = select_latest_postgres_manifest(&timelines[0].manifests, None).unwrap();
+        assert_eq!(selected.database_name, "shopdb");
+        assert!(matches!(
+            select_latest_postgres_manifest(
+                &timelines[0].manifests,
+                Some(now - chrono::Duration::hours(1))
+            ),
+            Err(RestoreError::NoManifestsFound(_))
+        ));
+
+        let (dump_path, globals_path) = stage_and_decrypt_postgres_dump(
+            &backend,
+            "DB2WORM",
+            selected,
+            &archiver,
+            Some(&pw),
+            &out,
+        )
+        .await
+        .unwrap();
+        assert!(std::path::Path::new(&dump_path).is_file());
+        assert!(
+            globals_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).is_file())
+        );
+
+        let mut bad_manifest = selected.clone();
+        bad_manifest.archive_sha256 = "f".repeat(64);
+        assert!(matches!(
+            stage_and_decrypt_postgres_dump(
+                &backend,
+                "DB2WORM",
+                &bad_manifest,
+                &archiver,
+                Some(&pw),
+                &tmp.path().join("pg_bad"),
             )
             .await,
             Err(RestoreError::ChecksumMismatch(_))

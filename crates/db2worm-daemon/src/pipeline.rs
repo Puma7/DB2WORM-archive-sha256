@@ -13,12 +13,13 @@ use db2worm_core::{
     WormProtectionLevel, check_available_space, required_staging_bytes, sanitize_identifier,
 };
 use db2worm_restore::{
-    build_mssql_plan_from_manifests, generate_mssql_restore_script, reconstruct_all_timelines,
-    stage_and_decrypt_chain,
+    build_mssql_plan_from_manifests, generate_mssql_restore_script,
+    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
+    stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
 };
 use db2worm_storage::{
-    LocalStorageBackend, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError,
-    upload_backup_atomic,
+    LocalStorageBackend, S3Config, S3ObjectLockBackend, S3ObjectLockMode, Smb3Config,
+    Smb3StorageBackend, StorageBackend, StorageError, upload_backup_atomic,
 };
 use db2worm_tailscale::{TailscaleConfig, run_preflight};
 use thiserror::Error;
@@ -79,6 +80,7 @@ pub struct ProducedBackup {
     pub backup_kind: BackupKind,
     pub is_copy_only: bool,
     pub local_file_path: PathBuf,
+    pub sidecar_files: Vec<PathBuf>,
     pub original_file_name: String,
     pub original_size_bytes: u64,
     pub mssql_lsn: Option<MsSqlLsnMetadata>,
@@ -108,6 +110,7 @@ pub struct BackupJobOutcome {
 }
 
 /// Single-source-of-truth storage factory for daemon jobs and Web UI actions.
+/// Priority: `local_path` -> `s3_endpoint` (S3 Object Lock) -> `smb_unc` (Pure-Rust SMB3).
 pub async fn open_configured_storage(
     cfg: &DaemonConfig,
     smb_password: Option<&SecretString>,
@@ -115,9 +118,79 @@ pub async fn open_configured_storage(
     if let Some(local) = &cfg.storage.local_path {
         return Ok(Box::new(LocalStorageBackend::new(local)?));
     }
+    if let Some(endpoint) = cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bucket = cfg
+            .storage
+            .s3_bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PipelineError::InvalidStorageConfig(
+                    "`storage.s3_bucket` is required for S3 Object Lock targets.".to_string(),
+                )
+            })?;
+        let region = cfg
+            .storage
+            .s3_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("us-east-1");
+        let ak_env = cfg
+            .storage
+            .s3_access_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DB2WORM_S3_ACCESS_KEY");
+        let sk_env = cfg
+            .storage
+            .s3_secret_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("DB2WORM_S3_SECRET_KEY");
+        let access_key = std::env::var(ak_env).map_err(|_| {
+            PipelineError::InvalidStorageConfig(format!(
+                "S3 access key env var '{ak_env}' is missing."
+            ))
+        })?;
+        let secret_key = std::env::var(sk_env).map_err(|_| {
+            PipelineError::InvalidStorageConfig(format!(
+                "S3 secret key env var '{sk_env}' is missing."
+            ))
+        })?;
+        let lock_mode = cfg
+            .storage
+            .s3_object_lock_mode
+            .or(if cfg.storage.worm_lock_days > 0 {
+                Some(S3ObjectLockMode::Compliance)
+            } else {
+                None
+            });
+        let s3 = S3ObjectLockBackend::new(S3Config {
+            endpoint: endpoint.to_string(),
+            region: region.to_string(),
+            bucket: bucket.to_string(),
+            prefix: String::new(),
+            access_key_id: access_key,
+            secret_access_key: SecretString::new(secret_key),
+            object_lock_mode: lock_mode,
+            retention_days: cfg.storage.worm_lock_days,
+        })?;
+        return Ok(Box::new(s3));
+    }
     let unc = cfg.storage.smb_unc.as_deref().ok_or_else(|| {
         PipelineError::InvalidStorageConfig(
-            "Configure either `storage.local_path` or `storage.smb_unc`.".to_string(),
+            "Configure `storage.local_path`, `storage.s3_endpoint`, or `storage.smb_unc`."
+                .to_string(),
         )
     })?;
     let user = cfg.storage.smb_username.as_deref().ok_or_else(|| {
@@ -226,8 +299,9 @@ pub async fn execute_backup_pipeline(
     );
     let local_archive_path = staging_dir.join(&archive_file_name);
     let packed = archiver
-        .compress_file(
+        .compress_files(
             &produced.local_file_path,
+            &produced.sidecar_files,
             &local_archive_path,
             archive_password,
         )
@@ -378,39 +452,82 @@ pub async fn execute_automated_restore_test(
             ))
         })?;
 
-    let plan = build_mssql_plan_from_manifests(&timeline.manifests, None)?;
     let extract_tmp = tempfile::tempdir()?;
-    let extracted = stage_and_decrypt_chain(
-        backend,
-        &cfg.storage.subdir,
-        &timeline.manifests,
-        &plan,
-        archiver,
-        archive_password,
-        extract_tmp.path(),
-    )
-    .await?;
+    let is_pg = timeline
+        .manifests
+        .first()
+        .is_some_and(|m| m.engine == DatabaseEngine::PostgreSql);
 
-    let test_db = format!("{}_RestoreTest", plan.database_name);
-    let sql = generate_mssql_restore_script(&test_db, false, &extracted, None)?;
-    let checkdb_ready = sql.contains("DBCC CHECKDB");
-    let duration_secs = started.elapsed().as_secs();
+    let rec = if is_pg {
+        let manifest = select_latest_postgres_manifest(&timeline.manifests, None)?;
+        let (dump_path, globals_path) = stage_and_decrypt_postgres_dump(
+            backend,
+            &cfg.storage.subdir,
+            manifest,
+            archiver,
+            archive_password,
+            extract_tmp.path(),
+        )
+        .await?;
+        let test_db = format!("{}_RestoreTest", manifest.database_name);
+        let script =
+            generate_postgres_restore_script(&test_db, false, &dump_path, globals_path.as_deref())?;
+        let dump_ok = std::fs::metadata(&dump_path).is_ok_and(|m| m.len() > 0);
+        let duration_secs = started.elapsed().as_secs();
+        RestoreTestRecord {
+            operation_id: op_id,
+            database_name: manifest.database_name.clone(),
+            tested_at_utc: Utc::now(),
+            target_point_in_time_utc: manifest.created_at_utc,
+            duration_secs,
+            files_restored: if globals_path.is_some() { 2 } else { 1 },
+            checkdb_passed: dump_ok && script.contains("pg_restore --list"),
+            passed: dump_ok && script.contains("pg_restore --clean"),
+            summary: format!(
+                "Verified & decrypted PostgreSQL dump{} from NAS; generated safe restore script for '{}' in {}s",
+                if globals_path.is_some() {
+                    " + globals.sql"
+                } else {
+                    ""
+                },
+                test_db,
+                duration_secs
+            ),
+        }
+    } else {
+        let plan = build_mssql_plan_from_manifests(&timeline.manifests, None)?;
+        let extracted = stage_and_decrypt_chain(
+            backend,
+            &cfg.storage.subdir,
+            &timeline.manifests,
+            &plan,
+            archiver,
+            archive_password,
+            extract_tmp.path(),
+        )
+        .await?;
 
-    let rec = RestoreTestRecord {
-        operation_id: op_id,
-        database_name: plan.database_name.clone(),
-        tested_at_utc: Utc::now(),
-        target_point_in_time_utc: plan.covered_until_utc,
-        duration_secs,
-        files_restored: extracted.len(),
-        checkdb_passed: checkdb_ready,
-        passed: checkdb_ready && !extracted.is_empty(),
-        summary: format!(
-            "Verified & decrypted {} archive(s) from NAS; generated safe CHECKDB script for '{}' in {}s",
-            extracted.len(),
-            test_db,
-            duration_secs
-        ),
+        let test_db = format!("{}_RestoreTest", plan.database_name);
+        let sql = generate_mssql_restore_script(&test_db, false, &extracted, None)?;
+        let checkdb_ready = sql.contains("DBCC CHECKDB");
+        let duration_secs = started.elapsed().as_secs();
+
+        RestoreTestRecord {
+            operation_id: op_id,
+            database_name: plan.database_name.clone(),
+            tested_at_utc: Utc::now(),
+            target_point_in_time_utc: plan.covered_until_utc,
+            duration_secs,
+            files_restored: extracted.len(),
+            checkdb_passed: checkdb_ready,
+            passed: checkdb_ready && !extracted.is_empty(),
+            summary: format!(
+                "Verified & decrypted {} archive(s) from NAS; generated safe CHECKDB script for '{}' in {}s",
+                extracted.len(),
+                test_db,
+                duration_secs
+            ),
+        }
     };
 
     {
@@ -463,6 +580,7 @@ mod tests {
                 backup_kind,
                 is_copy_only: copy_only,
                 local_file_path: path,
+                sidecar_files: Vec::new(),
                 original_file_name: file_name,
                 original_size_bytes: self.payload.len() as u64,
                 mssql_lsn: Some(MsSqlLsnMetadata {
@@ -553,6 +671,70 @@ mod tests {
         let recorded = catalog.lock().unwrap().list_restore_tests(5).unwrap();
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].passed);
+
+        // PostgreSQL backup pipeline (with globals.sql sidecar) + automated restore test!
+        struct MockPgProducer;
+        #[async_trait]
+        impl BackupProducer for MockPgProducer {
+            async fn produce_backup(
+                &self,
+                database_name: &str,
+                _backup_kind: BackupKind,
+                copy_only: bool,
+                staging_dir: &Path,
+            ) -> Result<ProducedBackup, PipelineError> {
+                let dump_name = format!("{database_name}_FULL.dump");
+                let dump_path = staging_dir.join(&dump_name);
+                let globals_path = staging_dir.join(format!("{database_name}_globals.sql"));
+                std::fs::write(&dump_path, b"PGDMP_TEST_STREAM".repeat(128))?;
+                std::fs::write(&globals_path, b"CREATE ROLE app_user;\n")?;
+                Ok(ProducedBackup {
+                    engine: DatabaseEngine::PostgreSql,
+                    database_name: database_name.to_string(),
+                    backup_kind: BackupKind::Full,
+                    is_copy_only: copy_only,
+                    local_file_path: dump_path,
+                    sidecar_files: vec![globals_path],
+                    original_file_name: dump_name,
+                    original_size_bytes: 2176,
+                    mssql_lsn: None,
+                })
+            }
+        }
+
+        let pg_outcome = execute_backup_pipeline(
+            &cfg,
+            &MockPgProducer,
+            &archiver,
+            &backend,
+            &catalog,
+            "shopdb",
+            BackupKind::Full,
+            false,
+            2048,
+            Some(&password),
+            WormProtectionLevel::Configured,
+            &guard,
+        )
+        .await
+        .unwrap();
+        assert!(pg_outcome.staging_cleaned);
+        assert_eq!(pg_outcome.manifest.engine, DatabaseEngine::PostgreSql);
+
+        let pg_rec = execute_automated_restore_test(
+            &cfg,
+            &backend,
+            &archiver,
+            &catalog,
+            "shopdb",
+            Some(&password),
+        )
+        .await
+        .unwrap();
+        assert!(pg_rec.passed);
+        assert!(pg_rec.checkdb_passed);
+        assert_eq!(pg_rec.files_restored, 2);
+        assert!(pg_rec.summary.contains("globals.sql"));
     }
 
     #[tokio::test]
@@ -581,6 +763,22 @@ mod tests {
         cfg.storage.smb_username = Some("sqlbackup".to_string());
         assert!(matches!(
             open_configured_storage(&cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+
+        // S3 Object Lock missing bucket / missing credentials branches
+        let mut s3_cfg = cfg.clone();
+        s3_cfg.storage.smb_unc = None;
+        s3_cfg.storage.s3_endpoint = Some("https://s3.eu-central-1.amazonaws.com".to_string());
+        s3_cfg.storage.s3_bucket = None;
+        assert!(matches!(
+            open_configured_storage(&s3_cfg, None).await,
+            Err(PipelineError::InvalidStorageConfig(_))
+        ));
+        s3_cfg.storage.s3_bucket = Some("worm-bucket".to_string());
+        s3_cfg.storage.s3_access_key_env = Some("DB2WORM_NONEXISTENT_S3_AK_TEST".to_string());
+        assert!(matches!(
+            open_configured_storage(&s3_cfg, None).await,
             Err(PipelineError::InvalidStorageConfig(_))
         ));
 

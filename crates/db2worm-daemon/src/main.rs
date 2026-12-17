@@ -366,6 +366,32 @@ mod tests {
             bad_pg_blank.validate(),
             Err(ConfigError::Validation(_))
         ));
+
+        // S3 Object Lock config validation guards (kill all new config.rs mutants)
+        let mut s3_no_bucket = cfg.clone();
+        s3_no_bucket.storage.s3_endpoint =
+            Some("https://s3.eu-central-1.amazonaws.com".to_string());
+        s3_no_bucket.storage.s3_bucket = None;
+        assert!(matches!(
+            s3_no_bucket.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut s3_blank_bucket = s3_no_bucket.clone();
+        s3_blank_bucket.storage.s3_bucket = Some("   ".to_string());
+        assert!(matches!(
+            s3_blank_bucket.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        let mut s3_blank_ep = cfg.clone();
+        s3_blank_ep.storage.s3_endpoint = Some("   ".to_string());
+        s3_blank_ep.storage.s3_bucket = None;
+        s3_blank_ep.validate().unwrap();
+
+        let mut s3_valid = s3_no_bucket;
+        s3_valid.storage.s3_bucket = Some("db2worm-immutable".to_string());
+        s3_valid.validate().unwrap();
     }
 
     #[test]
@@ -565,6 +591,35 @@ mod tests {
                 &manifest,
             )
             .unwrap();
+        let pg_manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "shopdb".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "shopdb_full.7z".to_string(),
+            archive_size_bytes: 2048,
+            archive_sha256: "b".repeat(64),
+            original_file_name: "shopdb_FULL.dump".to_string(),
+            original_size_bytes: 8192,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.1".to_string(),
+        };
+        store
+            .record_backup(
+                "primary-nas",
+                "DB2WORM/shopdb/FULL/shopdb_full.7z",
+                &pg_manifest,
+            )
+            .unwrap();
         store
             .record_audit_event(&db2worm_core::AuditEvent::success(
                 OperationId::new(),
@@ -624,6 +679,19 @@ mod tests {
             .await
             .unwrap();
         assert!(restore_html.contains("RESTORE DATABASE [eazybusiness_RestoreTest]"));
+
+        // PostgreSQL restore wizard preview
+        let pg_restore_html = client
+            .get(format!("{base}/restore?db=shopdb"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(pg_restore_html.contains("pg_restore --clean"));
+        assert!(pg_restore_html.contains("shopdb_RestoreTest"));
+        assert!(pg_restore_html.contains("shopdb_globals.sql"));
 
         // Invalid STOPAT timestamp & German restore/history views
         let bad_stop = client
@@ -879,6 +947,45 @@ mod tests {
             .await
             .unwrap();
         assert!(removed.contains("Removed database target"));
+
+        // POST /settings/save updates network profile, S3 Object Lock storage & alerting URLs!
+        let saved_ext = client
+            .post(format!("{base}/settings/save"))
+            .form(&[
+                ("locale", "en"),
+                ("theme", "light"),
+                ("mode", "test"),
+                ("quota_gb", "2048"),
+                ("retention_days", "35"),
+                ("worm_lock_days", "30"),
+                ("full_hour_utc", "1"),
+                ("full_minute_utc", "5"),
+                ("log_interval_minutes", "10"),
+                ("network_profile", "offline_lan"),
+                ("vendor_profile", "s3_object_lock"),
+                ("s3_endpoint", "https://s3.eu-central-1.amazonaws.com"),
+                ("s3_region", "eu-central-1"),
+                ("s3_bucket", "db2worm-immutable"),
+                ("subdir", "DB2WORM"),
+                ("webhook_url", "https://hooks.example.com/db2worm"),
+                ("dead_man_switch_url", "https://hc-ping.example.com/uuid"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(saved_ext.contains("Settings saved successfully"));
+        let reloaded_ext = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+        assert_eq!(
+            reloaded_ext.storage.s3_bucket.as_deref(),
+            Some("db2worm-immutable")
+        );
+        assert_eq!(
+            reloaded_ext.notify.dead_man_switch_url.as_deref(),
+            Some("https://hc-ping.example.com/uuid")
+        );
 
         let unit = render_systemd_unit(
             std::path::Path::new("/usr/local/bin/db2wormd"),

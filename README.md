@@ -18,8 +18,8 @@ Always know — with automated proof — the exact point in time your databases 
 | Binary | Crate | Purpose |
 |---|---|---|
 | **`db2wormd`** | `db2worm-daemon` | Background backup daemon (`Windows Service` SCM & Linux `systemd`) with embedded local Web UI (`Askama + HTMX`, `en`/`de`, Light default + Dark mode), UTC scheduler, 3-step cutover guard, and CSV/TOML export |
-| **`db2worm-watch`** | `db2worm-watch` | Independent NAS watcher binary & multi-stage Synology Docker image: verifies SHA-256 checksums, MS SQL LSN chains, WORM read-only lock status, quota & freshness — alerting even if the DB server dies |
-| **`db2worm-restore`** | `db2worm-restore` | Portable zero-install disaster-recovery CLI: reconstructs timelines directly from NAS manifests without SQLite, verifies SHA-256, decrypts `.7z` chains, and emits safe `STOPAT` + `DBCC CHECKDB` T-SQL scripts |
+| **`db2worm-watch`** | `db2worm-watch` | Independent NAS watcher binary & multi-stage Synology Docker image (one-shot or continuous `--interval-secs`): verifies SHA-256 checksums, MS SQL LSN chains, WORM read-only lock status, quota & freshness, writes `watcher_status.json`, and alerts via SMTP/Webhook/Dead-Man's-Switch even if the DB server dies |
+| **`db2worm-restore`** | `db2worm-restore` | Portable zero-install disaster-recovery CLI (Local, SMB3, or S3 Object Lock): reconstructs timelines directly from NAS/S3 manifests without SQLite, verifies SHA-256, decrypts `.7z` chains, and emits safe MS SQL `STOPAT` + `DBCC CHECKDB` or PostgreSQL `pg_restore` scripts |
 | **`db2worm-poc`** | `db2worm-cli` | Live diagnostic & pre-flight CLI (`self-test`, `check-tailscale`, `test-7z`, `test-smb`, `test-mssql`) |
 
 ### Supporting Library Crates
@@ -61,8 +61,9 @@ cargo run -p db2worm-daemon -- run-once --config .\db2worm.toml --action restore
 cargo run -p db2worm-daemon -- print-systemd
 cargo run -p db2worm-daemon -- print-windows-service
 
-# Scan a NAS backup folder with portable zero-SQLite disaster recovery
+# Scan a NAS or S3 Object Lock backup folder with portable zero-SQLite disaster recovery
 cargo run -p db2worm-restore -- --local-dir .\nas-root scan
+cargo run -p db2worm-restore -- --s3-endpoint https://s3.eu-central-1.amazonaws.com --s3-bucket db2worm-immutable scan
 ```
 
 ### Packaging & Releases

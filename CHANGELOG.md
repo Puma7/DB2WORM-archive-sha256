@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [1.0.0-rc.1] - 2026-12-16
 
 ### Added
+- **S3 Object Lock Full End-to-End Parity, PostgreSQL Restore & Continuous Watcher (`db2worm-storage`, `db2worm-archiver`, `db2worm-restore`, `db2worm-watch`, `db2worm-daemon`):**
+  - Implemented paginated S3 `ListObjectsV2` (`delimiter=/`) + RFC 3986 SigV4 query signing + zero-dependency XML parsing in `S3ObjectLockBackend::list_dir`, verified end-to-end against an in-memory mock S3 Object Lock HTTP server (`PUT` Compliance headers, `HEAD` -> `WormProtectionLevel::Verified`, `403` delete block, `ListObjectsV2`, and SQLite-free manifest reconstruction).
+  - Wired S3 Object Lock configuration (`s3_endpoint`, `s3_region`, `s3_bucket`, env-only access/secret keys) into `StorageTargetConfig`, `open_configured_storage()`, `db2wormd doctor`, the Web UI `/settings` form, and `db2worm-restore --s3-endpoint`.
+  - Added multi-file `SevenZipArchiver::compress_files` so PostgreSQL `globals.sql` is bundled alongside `.dump` inside encrypted `.7z` archives, added PostgreSQL support across `db2worm-restore` (`generate_postgres_restore_script` with `_RestoreTest` safety guard), the Web UI `/restore` wizard, and automated restore tests (`execute_automated_restore_test`), and wired best-effort weekly-slice `msdb` cleanup after regular MS SQL `FULL` backups.
+  - Upgraded `db2worm-watch` with continuous container daemon loop (`--interval-secs` / `DB2WORM_WATCH_INTERVAL_SECS`), full SMTP TLS CLI/env flags (`--smtp-host`, `--smtp-from`, `--smtp-to`), atomic `watcher_status.json` persistence, and `DB2WORM_SMTP_PASSWORD` hydration in `db2wormd`.
+  - Expanded Web UI `/settings` to edit Network Profile, Tailscale IP, NAS Vendor Profile, SMB/Local/S3 target paths, Webhook URL, and Dead-Man's-Switch `PING_URL` (strictly keeping secrets out of TOML).
 - **Hardening, Web UI DB Management & Doctor CLI (`db2worm-db-mssql`, `db2worm-daemon`):**
   - Added MS SQL readiness guard (`evaluate_database_readiness`: catches offline DBs, `SIMPLE` recovery model on `LOG` backups, and pseudo-simple databases before `DIFF`/`LOG`) and bounded weekly-slice `msdb` history cleanup (`plan_msdb_weekly_slices` + `MsSqlClient::cleanup_msdb_history_weekly`).
   - Added automatic `pg_dumpall --globals-only` cluster roles/tablespaces export inside `PostgresBackupProducer`.
