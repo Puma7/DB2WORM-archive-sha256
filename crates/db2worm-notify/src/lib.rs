@@ -219,11 +219,15 @@ mod tests {
         assert_eq!(diff_max_age_minutes_in_window(4, 22, 4, 180, 600), 180);
         assert_eq!(diff_max_age_minutes_in_window(5, 22, 4, 180, 600), 600);
 
-        // NotifyConfig default reminder_hours MUST be 6, not 0 (#52)!
+        // NotifyConfig default reminder_hours MUST be 6, not 0 (#52), and minimal JSON/TOML without webhook_urls MUST deserialize!
         assert_eq!(
             NotifyConfig::default().reminder_hours,
             DEFAULT_REMINDER_HOURS
         );
+        let minimal_notify: NotifyConfig =
+            serde_json::from_str(r#"{"reminder_hours": 12}"#).unwrap();
+        assert_eq!(minimal_notify.reminder_hours, 12);
+        assert!(minimal_notify.webhook_urls.is_empty());
         assert_eq!(
             resolve_smtp_tls_mode(SmtpTlsMode::Auto, 465),
             SmtpTlsMode::ImplicitTls

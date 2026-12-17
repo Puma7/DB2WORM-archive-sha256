@@ -28,7 +28,7 @@
 ---
 
 > ### Kernversprechen
-> **Jederzeit — mit automatisiertem Nachweis — genau wissen, bis zu welchem Zeitpunkt sich die eigenen Datenbanken tatsächlich wiederherstellen lassen, unveränderlich gespeichert auf eigener Hardware ohne Cloud-Abo.**
+> **Jederzeit — mit automatisiertem Nachweis — genau wissen, bis zu welchem Zeitpunkt sich die eigenen Datenbanken tatsächlich wiederherstellen lassen, unveränderlich gespeichert auf eigener Hardware ohne Cloud-Zwang.**
 
 **DB2WORM** ist ein kompakter, gehärteter **Source-Available**-Backup-Client in **100 % sicherem Rust** für **Microsoft SQL Server** und **PostgreSQL**, entwickelt für **WORM-fähige NAS- und S3-Speicher** (Synology WriteOnce, S3 Object Lock, Ubiquiti UniFi ENAS, TrueNAS, generisches SMB3 oder lokale/USB-Laufwerke) über **Tailscale** oder ein abgeschottetes **Offline-LAN**.
 
@@ -106,18 +106,26 @@ DB2WORM verspricht niemals mehr Unveränderlichkeit, als die zugrundeliegende Ha
 
 ---
 
-## Drei fokussierte Binaries & 12-Crate-Workspace
+## Drei fokussierte Binaries & 11-Crate-Workspace
 
 | Binary | Crate | Aufgabe |
 |---|---|---|
-| **`db2wormd`** | `db2worm-daemon` | Hintergrunddienst (`Windows Service` SCM & Linux `systemd`), UTC-Zeitplan, Live-MS-SQL- & PostgreSQL-Producer, automatische Restore-Tests, 6-Barrieren-`doctor`-CLI und eingebettete lokale Web-UI |
+| **`db2wormd`** | `db2worm-daemon` | Hintergrunddienst (`Windows Service` SCM & Linux `systemd`), UTC-Zeitplan, Live-MS-SQL- & PostgreSQL-Producer, automatische Restore-Tests, 6-Barrieren-`doctor`, `test-storage`-WORM-Test und eingebettete lokale Web-UI |
 | **`db2worm-watch`** | `db2worm-watch` | Unabhängiger NAS-Wächter & Synology-Docker-Container (Einzellauf oder Dauerbetrieb `--interval-secs`): Bit-Rot-Prüfung, LSN-Lücken-Audit, WORM-Zähler, `watcher_status.json`, SMTP-/Webhook-/Dead-Man's-Switch-Alarme |
 | **`db2worm-restore`** | `db2worm-restore` | Portables Notfall-Wiederherstellungswerkzeug ohne Installation (Lokal, SMB3 oder S3 Object Lock): rekonstruiert Zeitleisten ohne SQLite, prüft SHA-256, entschlüsselt `.7z` und erzeugt sichere MS-SQL- (`STOPAT` + `DBCC CHECKDB`) oder PostgreSQL-Skripte (`pg_restore` + `globals.sql`) |
-| **`db2worm-poc`** | `db2worm-cli` | Diagnose- & Vorprüfungs-CLI (`self-test`, `check-tailscale`, `test-7z`, `test-smb`, `test-mssql`) |
 
 ---
 
 ## Schnellstart
+
+### In 60 Sekunden testen (auf jedem PC — ohne Datenbankserver)
+
+1. **`db2worm-*-windows-x64.zip`** (oder Linux `.tar.gz`) aus den [GitHub Releases](https://github.com/Puma7/DB2WORM/releases) herunterladen.
+2. Entpacken und **`Start-DB2WORM.cmd`** doppelklicken (unter Linux: `./db2wormd init-config --output ./db2worm.toml && ./db2wormd serve --config ./db2worm.toml`).
+3. Der Browser öffnet **`http://127.0.0.1:8742/settings`**. NAS (`\\<ip>\<share>`, SMB-Benutzer, Unterordner) oder S3 Object Lock eintragen und **Einstellungen speichern**.
+4. Auf **WORM-Testdatei senden** klicken (optional mit Einmal-SMB-Passwort, das nie gespeichert wird) — legt atomar eine SHA-256-geprüfte Testdatei in `<subdir>/_worm_probes/` ab. Danach per **WORM-Probe ausführen** die Unveränderlichkeit prüfen.
+
+### Aus dem Quellcode bauen & prüfen
 
 ```bash
 # 1. Formatierung, striktes Clippy (-D warnings, #![forbid(unsafe_code)]) & alle Tests ausführen
@@ -143,9 +151,9 @@ db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --outp
 
 ## Paketierung, Docker & Qualitäts-Gates
 
-- **Automatisierte Releases (`.github/workflows/release.yml`):** Ein Tag `v*` baut und veröffentlicht:
-  - **Windows Server (`x64`):** WiX-v4-MSI-Installer (`installer/wix/db2worm.wxs`, registriert den Windows-Dienst `DB2WORM`) & portables `.zip` inkl. SHA-256-verifiziertem offiziellem 7-Zip `24.09`
-  - **Linux (`x64`):** `.tar.gz` mit `db2wormd`, `db2worm-watch`, `db2worm-restore`, SHA-256-verifiziertem `7zz` und gehärtetem `systemd`-Installer (`packaging/linux/install.sh`)
+- **Automatisierte Releases (`.github/workflows/release.yml`):** Ein gepushtes Tag (`v1.0.0-rc.x` -> automatisch **Pre-release**; `v1.0.0` -> automatisch **Latest**) baut und veröffentlicht:
+  - **Windows Server & Desktop (`x64`):** WiX-v4-MSI-Installer (`installer/wix/db2worm.wxs`, registriert & startet `DB2WORM` mit gehärteten `C:\ProgramData\DB2WORM`-ACLs) & portables `.zip` (inkl. `Start-DB2WORM.cmd`) mit SHA-256-verifiziertem offiziellem **7-Zip `26.06`**
+  - **Linux (`x64`):** `.tar.gz` mit `db2wormd`, `db2worm-watch`, `db2worm-restore`, SHA-256-verifiziertem **`7zz` `26.06`** und gehärtetem `systemd`-Installer (`packaging/linux/install.sh`)
   - **`SHA256SUMS.txt`** für alle veröffentlichten Dateien
 - **Multi-System-Docker-Testumgebung:** Echtes **MS SQL Server 2022**, **PostgreSQL 17**, **Samba SMB3** und **`db2worm-watch`** via [docker/docker-compose.test.yml](docker/docker-compose.test.yml) (Anleitung in [docker/README.md](docker/README.md)).
 - **10-Job-CI-Qualitätsmatrix (`.github/workflows/ci.yml`):**
@@ -155,11 +163,11 @@ db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --outp
 
 ---
 
-## Masterplan-Status (`1.0.0-rc.1`)
+## Masterplan-Status (`1.0.0-rc.4`)
 
 Alle 7 Phasen aus [docs/MASTERPLAN.md](docs/MASTERPLAN.md) sind vollständig umgesetzt und durch CI verifiziert:
 
-- [x] **Phase 0:** 6-Crate-Rust-Fundament, `db2worm-poc`-CLI, Coverage- & Mutations-CI
+- [x] **Phase 0:** Sicheres Rust-Fundament, Coverage- & Mutations-CI
 - [x] **Phase 1:** `db2wormd` (Windows SCM & Linux `systemd`), SQLite-WAL-Katalog + NAS-Rekonstruktion, eingebettete Web-UI (`en`/`de`, Hell/Dunkel)
 - [x] **Phase 2:** MS SQL `FULL`/`DIFF`/`LOG` + `VERIFYONLY` + Readiness-Guard + wochenweise `msdb`-Bereinigung + 7-Zip + Pure-Rust-SMB3 + Tailscale-Gate + geführter Cutover + `doctor`-CLI
 - [x] **Phase 3:** Unabhängiger `db2worm-watch`-Daemon/Container, Bit-Rot-Cache, LSN-Lücken-Audit, Speicherprognose, Ketten-/WORM-Retention & `db2worm-notify`

@@ -25,7 +25,7 @@ use serde::Deserialize;
 use crate::JobCoordinator;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme};
 use crate::executor::{execute_scheduled_action_with_options, save_observed_worm_level};
-use crate::pipeline::{check_network_gate, open_configured_storage};
+use crate::pipeline::{check_network_gate, open_configured_storage, upload_worm_test_file};
 use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
 };
@@ -269,6 +269,13 @@ pub struct CutoverForm {
     pub minutes_since_foreign: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TestUploadForm {
+    pub csrf_token: Option<String>,
+    pub note: Option<String>,
+    pub smb_password_once: Option<String>,
+}
+
 struct UiChrome {
     lang: String,
     theme: String,
@@ -447,6 +454,8 @@ struct SettingsTemplate {
     heading_settings: String,
     heading_databases: String,
     heading_actions: String,
+    heading_test_upload: String,
+    hint_test_upload: String,
     heading_cutover: String,
     btn_save: String,
     btn_add_db: String,
@@ -455,6 +464,7 @@ struct SettingsTemplate {
     btn_restore_test: String,
     btn_reconstruct: String,
     btn_worm_probe: String,
+    btn_test_upload: String,
     btn_cutover: String,
     configured_databases: Vec<ConfiguredDbView>,
     status_message: String,
@@ -500,6 +510,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/actions/restore-test", post(restore_test_action_handler))
         .route("/actions/reconstruct", post(reconstruct_action_handler))
         .route("/actions/worm-probe", post(worm_probe_action_handler))
+        .route("/actions/test-upload", post(test_upload_action_handler))
         .route("/actions/cutover", post(cutover_action_handler))
         .route("/jobs/{id}", get(job_status_handler))
         .route("/export/backups.csv", get(export_backups_csv))
@@ -1856,6 +1867,93 @@ async fn worm_probe_action_handler(
     }
 }
 
+async fn test_upload_action_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<TestUploadForm>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let cfg = state.config_snapshot();
+    // Prefer one-time RAM password from form if provided; otherwise fall back to DB2WORM_SMB_PASSWORD env var.
+    // Never persisted to config, catalog, or logs.
+    let smb_pw = form
+        .smb_password_once
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new)
+        .or_else(|| {
+            std::env::var("DB2WORM_SMB_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new)
+        });
+
+    match upload_worm_test_file(&cfg, smb_pw.as_ref(), None, form.note.as_deref()).await {
+        Ok(report) => {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    report.operation_id,
+                    "storage.test_upload",
+                    format!(
+                        "Uploaded & SHA-256 verified WORM test file '{}' ({} B)",
+                        report.remote_rel_path, report.size_bytes
+                    ),
+                ));
+            }
+            let msg = match cfg.locale {
+                Locale::En => format!(
+                    "WORM test file uploaded & SHA-256 verified: {} ({} B, sha256={}..., op={}). Verify on your NAS that deletion is blocked once auto-lock expires.",
+                    report.remote_rel_path,
+                    report.size_bytes,
+                    &report.sha256[..12],
+                    report.operation_id
+                ),
+                Locale::De => format!(
+                    "WORM-Testdatei hochgeladen & SHA-256 verifiziert: {} ({} B, sha256={}..., op={}). Prüfe auf dem NAS, dass Löschen nach Ablauf der Auto-Lock-Frist blockiert ist.",
+                    report.remote_rel_path,
+                    report.size_bytes,
+                    &report.sha256[..12],
+                    report.operation_id
+                ),
+            };
+            render_settings_page(
+                &cfg,
+                &state.config_path,
+                &state.csrf_token,
+                cfg.locale,
+                cfg.theme,
+                msg,
+                false,
+            )
+            .into_response()
+        }
+        Err(err) => {
+            let op_id = OperationId::new();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "storage.test_upload",
+                    "E_TEST_UPLOAD",
+                    err.to_string(),
+                ));
+            }
+            render_settings_page(
+                &cfg,
+                &state.config_path,
+                &state.csrf_token,
+                cfg.locale,
+                cfg.theme,
+                format!("WORM test file upload failed: {err} (op={op_id})"),
+                true,
+            )
+            .into_response()
+        }
+    }
+}
+
 fn render_settings_page(
     cfg: &DaemonConfig,
     config_path: &std::path::Path,
@@ -1877,6 +1975,8 @@ fn render_settings_page(
         heading_settings,
         heading_databases,
         heading_actions,
+        heading_test_upload,
+        hint_test_upload,
         heading_cutover,
         btn_save,
         btn_add_db,
@@ -1885,12 +1985,15 @@ fn render_settings_page(
         btn_restore_test,
         btn_reconstruct,
         btn_worm_probe,
+        btn_test_upload,
         btn_cutover,
     ) = match locale {
         Locale::En => (
             "Settings & Service Setup",
             "Configured Database Targets",
             "Maintenance & Manual Actions",
+            "Quick Storage & WORM Test (No Database Required)",
+            "Atomically uploads a small text file into <subdir>/_worm_probes/ and verifies its SHA-256 digest by reading it back.",
             "Guided Test -> Production Cutover",
             "Save Settings",
             "Add / Update Database",
@@ -1899,12 +2002,15 @@ fn render_settings_page(
             "Run Restore Test",
             "Reconstruct Catalog from NAS",
             "Run WORM Probe",
+            "Send WORM Test File",
             "Activate Production Mode",
         ),
         Locale::De => (
             "Einstellungen & Dienst-Einrichtung",
             "Konfigurierte Datenbankziele",
             "Wartung & Manuelle Aktionen",
+            "Schnelltest: WORM-Testdatei senden (ohne Datenbank)",
+            "Lädt atomar eine kleine Testdatei in <subdir>/_worm_probes/ hoch und verifiziert den SHA-256-Hash durch Rücklesen.",
             "Geführte Test -> Produktion-Umstellung",
             "Einstellungen speichern",
             "Datenbank hinzufügen / aktualisieren",
@@ -1913,6 +2019,7 @@ fn render_settings_page(
             "Restore-Test starten",
             "Katalog vom NAS rekonstruieren",
             "WORM-Probe ausführen",
+            "WORM-Testdatei senden",
             "Produktionsbetrieb aktivieren",
         ),
     };
@@ -1964,6 +2071,8 @@ fn render_settings_page(
         heading_settings: heading_settings.to_string(),
         heading_databases: heading_databases.to_string(),
         heading_actions: heading_actions.to_string(),
+        heading_test_upload: heading_test_upload.to_string(),
+        hint_test_upload: hint_test_upload.to_string(),
         heading_cutover: heading_cutover.to_string(),
         btn_save: btn_save.to_string(),
         btn_add_db: btn_add_db.to_string(),
@@ -1972,6 +2081,7 @@ fn render_settings_page(
         btn_restore_test: btn_restore_test.to_string(),
         btn_reconstruct: btn_reconstruct.to_string(),
         btn_worm_probe: btn_worm_probe.to_string(),
+        btn_test_upload: btn_test_upload.to_string(),
         btn_cutover: btn_cutover.to_string(),
         configured_databases,
         status_message,

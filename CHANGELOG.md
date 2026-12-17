@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Simplification, Desktop Quick-Test & CI Hygiene
+- **Database-Free WORM Test Upload & 1-Click Desktop Start:** Added `POST /actions/test-upload` in the embedded Web UI (with optional one-time in-memory SMB password, never persisted), `db2wormd test-storage [--file ...]`, and `packaging/windows/Start-DB2WORM.cmd` bundled in the portable Windows ZIP so any PC can send a SHA-256-verified probe file to `<subdir>/_worm_probes/` in 60 seconds without a database server.
+- **Streamlined 3-Binary Workspace:** Removed the redundant Phase-0 `db2worm-cli` (`db2worm-poc`) crate (leaving strictly `db2wormd`, `db2worm-watch`, and `db2worm-restore`; also resolves CodeQL alert `#5`).
+- **CI Concurrency, Minimal TOML & Native Integration Gate Fixes:** Added `concurrency: { cancel-in-progress: true }` to `ci.yml` and `integration.yml`, added `#[serde(default)]` to `NotifyConfig` so minimal `[notify]` TOML blocks deserialize cleanly, separated `CREATE DATABASE` and `CREATE TABLE` batches in `integration.yml`, bumped workspace version to `1.0.0-rc.4`, and refreshed `README.md`, `README.de.md`, and `docker/README.md` (7-Zip `26.06`, 60-second download quickstart, release strategy).
+
 ### Licensing
 - Switched DB2WORM to a **Source-Available** dual-licensing model: [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`, free for personal/private use, testing, research, education, and noncommercial organizations) paired with a commercial license draft (**€5/month per company / legal entity**, see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
 

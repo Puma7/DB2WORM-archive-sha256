@@ -239,6 +239,25 @@
       <button type="submit">{{ btn_worm_probe }}</button>
     </form>
   </div>
+  <hr style="margin:1rem 0; border:none; border-top:1px solid var(--border, #334155);">
+  <h4>{{ heading_test_upload }}</h4>
+  <p class="muted" style="margin-top:0.25rem;">{{ hint_test_upload }}</p>
+  <form method="post" action="/actions/test-upload" style="margin-top:0.5rem;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="grid">
+      <div>
+        <label>Test Note (optional)<br>
+          <input type="text" name="note" placeholder="PC -> WORM NAS test" maxlength="512">
+        </label>
+      </div>
+      <div>
+        <label>One-Time SMB Password (optional, never saved)<br>
+          <input type="password" name="smb_password_once" autocomplete="off" placeholder="Uses DB2WORM_SMB_PASSWORD if blank">
+        </label>
+      </div>
+    </div>
+    <button type="submit" style="margin-top:0.5rem;">{{ btn_test_upload }}</button>
+  </form>
 </div>
 
 <div class="card">

@@ -13,6 +13,10 @@ env:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check-and-test:
     name: Build, Lint & Test (${{ matrix.os }})
@@ -42,11 +46,12 @@ jobs:
       - name: Run full workspace unit, integration & E2E chaos tests
         run: cargo test --workspace
 
-      - name: Smoke-test all DB2WORM binaries
+      - name: Smoke-test all 3 DB2WORM binaries
         run: |
-          cargo run -p db2worm-cli -- self-test
+          cargo run -p db2worm-daemon -- --version
           cargo run -p db2worm-daemon -- print-systemd
           cargo run -p db2worm-daemon -- print-windows-service
+          cargo run -p db2worm-daemon -- test-storage --help
           cargo run -p db2worm-watch -- --help
           cargo run -p db2worm-restore -- --help
 
@@ -71,7 +76,7 @@ jobs:
         # External network/socket/SCM entrypoints are tested via docker/docker-compose.test.yml.
         run: >
           cargo llvm-cov --workspace
-          --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale/src/cli\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-cli/src/main\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web\.rs|db2worm-daemon/src/pipeline\.rs|db2worm-daemon/src/producers\.rs|db2worm-daemon/src/executor\.rs|db2worm-daemon/src/doctor\.rs)$'
+          --ignore-filename-regex '(smb3\.rs|s3\.rs|db2worm-tailscale/src/cli\.rs|db2worm-db-mssql/src/client\.rs|db2worm-db-postgres/src/client\.rs|db2worm-notify/src/channels\.rs|db2worm-watch/src/main\.rs|db2worm-restore/src/main\.rs|db2worm-daemon/src/main\.rs|db2worm-daemon/src/service\.rs|db2worm-daemon/src/lib\.rs|db2worm-daemon/src/web\.rs|db2worm-daemon/src/pipeline\.rs|db2worm-daemon/src/producers\.rs|db2worm-daemon/src/executor\.rs|db2worm-daemon/src/doctor\.rs)$'
           --fail-under-lines 95
           --summary-only
 

@@ -57,6 +57,7 @@ jobs:
           Copy-Item target\release\db2wormd.exe dist-win\
           Copy-Item target\release\db2worm-restore.exe dist-win\
           Copy-Item target\release\db2worm-watch.exe dist-win\
+          Copy-Item packaging\windows\Start-DB2WORM.cmd dist-win\
           Copy-Item $szExe dist-win\7z.exe
           Copy-Item $szDll dist-win\7z.dll
           .\target\release\db2wormd.exe init-config --output dist-win\db2worm.toml --data-dir "C:\ProgramData\DB2WORM\data"

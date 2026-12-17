@@ -32,8 +32,9 @@ pub use executor::{
 };
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, PendingUploadRecord, PipelineError, ProducedBackup,
-    check_network_gate, cleanup_stale_restore_test_dirs, execute_automated_restore_test,
-    execute_backup_pipeline, list_pending_uploads, open_configured_storage, replay_pending_uploads,
+    StorageTestUploadReport, check_network_gate, cleanup_stale_restore_test_dirs,
+    execute_automated_restore_test, execute_backup_pipeline, list_pending_uploads,
+    open_configured_storage, replay_pending_uploads, upload_worm_test_file,
 };
 pub use producers::{MsSqlBackupProducer, PostgresBackupProducer, build_producer};
 pub use scheduler::{

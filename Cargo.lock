@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-archiver"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "db2worm-core",
  "tempfile",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-catalog"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -800,28 +800,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "db2worm-cli"
-version = "1.0.0-rc.1"
-dependencies = [
- "chrono",
- "clap",
- "db2worm-archiver",
- "db2worm-core",
- "db2worm-db-mssql",
- "db2worm-storage",
- "db2worm-tailscale",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "zeroize",
-]
-
-[[package]]
 name = "db2worm-core"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "chrono",
  "hex",
@@ -837,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-daemon"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "askama",
  "async-trait",
@@ -868,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-db-mssql"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -884,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-db-postgres"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -897,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-notify"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -915,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-restore"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "chrono",
  "clap",
@@ -934,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-storage"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -958,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-tailscale"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -970,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-watch"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 dependencies = [
  "chrono",
  "clap",

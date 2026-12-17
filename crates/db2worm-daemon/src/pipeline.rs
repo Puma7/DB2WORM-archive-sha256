@@ -25,7 +25,7 @@ use db2worm_restore::{
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
     S3ObjectLockMode, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError,
-    extract_host_from_endpoint, upload_backup_atomic,
+    extract_host_from_endpoint, join_rel, normalize_rel_path, upload_backup_atomic,
 };
 use db2worm_tailscale::{PreflightReport, TailscaleConfig, run_preflight};
 use serde::{Deserialize, Serialize};
@@ -961,6 +961,138 @@ pub async fn execute_backup_pipeline(
         staging_cleaned,
         retention_deleted,
         retention_aborted_no_fresh_full: ret_plan.aborted_no_fresh_full,
+    })
+}
+
+/// Result of a database-free WORM/storage connectivity test upload into `<subdir>/_worm_probes/`.
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageTestUploadReport {
+    pub operation_id: OperationId,
+    pub remote_rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub verified_remote_sha256: bool,
+    pub preflight_warnings: Vec<String>,
+}
+
+/// Uploads a small test file (either generated or user-supplied via `--file`) atomically into
+/// `<subdir>/_worm_probes/` without needing any database server, then streams it back to verify SHA-256.
+/// `_worm_probes` is ignored by `db2worm-watch` and `db2worm-restore` so production chains stay clean.
+pub async fn upload_worm_test_file(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+    custom_file: Option<&Path>,
+    note: Option<&str>,
+) -> Result<StorageTestUploadReport, PipelineError> {
+    let op_id = OperationId::new();
+    let preflight = check_network_gate(cfg).await?;
+    let backend = open_configured_storage(cfg, smb_password).await?;
+
+    let tmp = tempfile::tempdir()?;
+    let now = Utc::now();
+    let ts = now.format("%Y%m%dT%H%M%SZ");
+
+    let (local_path, file_name): (PathBuf, String) = if let Some(src) = custom_file {
+        if !src.is_file() {
+            return Err(PipelineError::Producer(format!(
+                "Test file '{}' does not exist or is not a regular file",
+                src.display()
+            )));
+        }
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_identifier)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "file".to_string());
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(sanitize_identifier)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bin".to_string());
+        (
+            src.to_path_buf(),
+            format!("db2worm_test_{ts}_{op_id}_{stem}.{ext}"),
+        )
+    } else {
+        let clean_note: String = note
+            .unwrap_or("DB2WORM storage & WORM connectivity test")
+            .trim()
+            .chars()
+            .take(512)
+            .collect();
+        let display_note = if clean_note.is_empty() {
+            "DB2WORM storage & WORM connectivity test"
+        } else {
+            &clean_note
+        };
+        let fname = format!("db2worm_test_{ts}_{op_id}.txt");
+        let p = tmp.path().join(&fname);
+        let body = format!(
+            "DB2WORM WORM & Storage Test File\n\
+             timestamp_utc={}\n\
+             operation_id={}\n\
+             target_id={}\n\
+             vendor_profile={:?}\n\
+             note={}\n",
+            now.to_rfc3339(),
+            op_id,
+            cfg.storage.target_id,
+            cfg.storage.vendor_profile,
+            display_note,
+        );
+        std::fs::write(&p, body.as_bytes())?;
+        (p, fname)
+    };
+
+    let (local_sha, local_len) = db2worm_core::sha256_file(&local_path)?;
+    let root = normalize_rel_path(&cfg.storage.subdir)?;
+    let probe_dir = join_rel(&root, "_worm_probes");
+    backend.ensure_dir(&probe_dir).await?;
+    let final_rel = join_rel(&probe_dir, &file_name);
+
+    if backend.supports_atomic_direct_put() {
+        backend
+            .write_file_from_local(&local_path, &final_rel)
+            .await?;
+    } else {
+        let part_rel = format!("{final_rel}.part");
+        backend
+            .write_file_from_local(&local_path, &part_rel)
+            .await?;
+        let remote_part_len = backend.file_size(&part_rel).await?;
+        if remote_part_len != Some(local_len) {
+            let _ = backend.delete_file(&part_rel).await;
+            return Err(PipelineError::RemoteVerificationFailed(format!(
+                "Remote .part size mismatch for '{part_rel}': expected {local_len} B, got {remote_part_len:?}"
+            )));
+        }
+        backend.rename_no_replace(&part_rel, &final_rel).await?;
+    }
+
+    let (remote_sha, remote_len) = backend.compute_remote_sha256(&final_rel).await?;
+    if remote_sha != local_sha || remote_len != local_len {
+        return Err(PipelineError::RemoteVerificationFailed(format!(
+            "Remote SHA-256 verification failed for '{final_rel}' (expected {local_sha}/{local_len} B, got {remote_sha}/{remote_len} B)"
+        )));
+    }
+
+    info!(
+        operation_id = %op_id,
+        remote = %final_rel,
+        size_bytes = local_len,
+        sha256 = %local_sha,
+        "WORM storage test file uploaded and SHA-256 verified"
+    );
+
+    Ok(StorageTestUploadReport {
+        operation_id: op_id,
+        remote_rel_path: final_rel,
+        size_bytes: local_len,
+        sha256: local_sha,
+        verified_remote_sha256: true,
+        preflight_warnings: preflight.warnings,
     })
 }
 

@@ -2,11 +2,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
+use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, SecretString, translate};
 use db2worm_daemon::{
     CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, execute_scheduled_action,
     render_systemd_unit, render_windows_service_commands, run_daemon_server, run_doctor,
-    service::start_windows_service, validate_action_for_mode,
+    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -58,6 +58,17 @@ enum Commands {
         lang: String,
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Uploads a test file atomically into `<subdir>/_worm_probes/` and verifies remote SHA-256 (no database required).
+    TestStorage {
+        #[arg(long, default_value = "db2worm.toml")]
+        config: PathBuf,
+        /// Optional local file to upload (generates a small timestamped `.txt` probe if omitted).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Optional note written into the generated probe text file.
+        #[arg(long)]
+        note: Option<String>,
     },
     /// Prints a hardened Linux systemd unit file for `db2wormd`.
     PrintSystemd {
@@ -209,6 +220,22 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 )
                 .into());
             }
+            Ok(())
+        }
+        Commands::TestStorage {
+            config: cfg_path,
+            file,
+            note,
+        } => {
+            let cfg = DaemonConfig::load(&cfg_path)?;
+            let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new);
+            let report =
+                upload_worm_test_file(&cfg, smb_pw.as_ref(), file.as_deref(), note.as_deref())
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Commands::PrintSystemd {
@@ -1337,6 +1364,25 @@ mod tests {
             .await
             .unwrap();
         assert!(probe.contains("WORM Probe Result:"));
+
+        // POST /actions/test-upload sends a verified test file into _worm_probes without any DB & never persists the one-time password!
+        let test_upload = client
+            .post(format!("{base}/actions/test-upload"))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("note", "Desktop quick test"),
+                ("smb_password_once", "OneTimeTestSecret!99"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(test_upload.contains("_worm_probes/db2worm_test_"));
+        assert!(!test_upload.contains("OneTimeTestSecret!99"));
+        let persisted_toml = std::fs::read_to_string(dir.path().join("db2worm.toml")).unwrap();
+        assert!(!persisted_toml.contains("OneTimeTestSecret!99"));
 
         // POST /actions/backup-now & /actions/restore-test dispatch asynchronously via JobCoordinator (#61)
         let backup_now = client

@@ -42,6 +42,7 @@ fn default_reminder_hours() -> i64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotifyConfig {
     pub smtp: Option<SmtpConfig>,
     pub webhook_urls: Vec<String>,
