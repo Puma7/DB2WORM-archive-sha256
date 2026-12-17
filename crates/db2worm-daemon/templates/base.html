@@ -19,6 +19,7 @@
       --accent-soft: #eff6ff;
       --accent-border: #bfdbfe;
       --ok: #15803d;
+      --btn-ok-bg: #15803d;
       --ok-bg: #f0fdf4;
       --ok-border: #bbf7d0;
       --warn: #a16207;
@@ -48,6 +49,7 @@
       --accent-soft: rgba(59, 130, 246, 0.14);
       --accent-border: rgba(59, 130, 246, 0.35);
       --ok: #4ade80;
+      --btn-ok-bg: #15803d;
       --ok-bg: rgba(34, 197, 94, 0.12);
       --ok-border: rgba(74, 222, 128, 0.35);
       --warn: #fbbf24;
@@ -340,6 +342,13 @@
     select {
       height: 38px;
     }
+    select {
+      padding: 0 11px;
+      line-height: 36px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     textarea {
       min-height: 76px;
       resize: vertical;
@@ -401,10 +410,10 @@
       color: var(--accent);
     }
     .btn-success {
-      background: var(--ok);
+      background: var(--btn-ok-bg);
       color: #ffffff;
     }
-    .btn-success:hover { filter: brightness(0.92); background: var(--ok); }
+    .btn-success:hover { filter: brightness(1.08); background: var(--btn-ok-bg); }
     .btn-danger {
       background: var(--err-bg);
       color: var(--err);
@@ -497,7 +506,8 @@
       white-space: nowrap;
     }
     .cell-nowrap { white-space: nowrap; }
-    .cell-wrap { overflow-wrap: anywhere; word-break: break-word; min-width: 220px; }
+    .cell-wrap { overflow-wrap: anywhere; word-break: break-word; }
+    .cell-detail { overflow-wrap: anywhere; word-break: break-word; min-width: 220px; }
     .cell-mono {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 0.8rem;
@@ -732,6 +742,34 @@
     .inline-result.err { background: var(--err-bg); border-color: var(--err-border); color: var(--err); }
     .inline-result.info { background: var(--accent-soft); border-color: var(--accent-border); color: var(--text); }
     .hidden { display: none !important; }
+    .meta-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .meta-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      min-width: 0;
+    }
+    .meta-k { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; }
+    .meta-v { font-size: 0.92rem; font-weight: 700; margin-top: 2px; overflow-wrap: anywhere; }
+    .weekday-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .wd-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -746,6 +784,7 @@
       </a>
       <nav aria-label="Primary">
         <a href="/?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/" %}active{% endif %}">{{ nav_overview }}</a>
+        <a href="/backup-jobs?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/backup-jobs" %}active{% endif %}">{{ nav_jobs }}</a>
         <a href="/restore?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/restore" %}active{% endif %}">{{ nav_restore }}</a>
         <a href="/history?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/history" %}active{% endif %}">{{ nav_history }}</a>
         <a href="/settings?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/settings" %}active{% endif %}">{{ nav_settings }}</a>

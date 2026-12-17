@@ -22,6 +22,8 @@
 </div>
 
 <div class="section-nav" aria-label="Settings Sections">
+  <a href="#section-server">{% if is_de %}Server, Health &amp; SMTP{% else %}Server, Health &amp; SMTP{% endif %}</a>
+  <a href="#section-connections">{% if is_de %}DBMS-Verbindungen{% else %}DBMS Connections{% endif %}</a>
   <a href="#section-storage">1. {% if is_de %}Speicher &amp; WORM{% else %}Storage &amp; WORM{% endif %}</a>
   <a href="#section-schedule">2. {% if is_de %}Zeitplan &amp; Aufbewahrung{% else %}Schedule &amp; Retention{% endif %}</a>
   <a href="#section-alerts">3. {% if is_de %}Alarme &amp; Oberfläche{% else %}Alerts &amp; UI{% endif %}</a>
@@ -29,6 +31,196 @@
   <a href="#section-databases">5. {% if is_de %}Datenbanken{% else %}Databases{% endif %}</a>
   <a href="#section-actions">6. {% if is_de %}Aktionen &amp; Umstellung{% else %}Actions &amp; Cutover{% endif %}</a>
   <a href="#section-service">7. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
+</div>
+
+<!-- SERVER IDENTITY, HEALTH CHECKS & SMTP EMAIL -->
+<div class="card" id="section-server">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Server-Details, Health-Check &amp; E-Mail (SMTP){% else %}Server Identity, Health Checks &amp; Email (SMTP){% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Hostname, Zeitzone, lokale Festplatten-Warnung, Server-Down-Alarme sowie optionaler SMTP-Versand für Job-Bestätigungen &amp; Alarme.{% else %}Host name, timezone, local drive space alert threshold, server-down / DB health checks, and optional SMTP email delivery.{% endif %}
+      </div>
+    </div>
+    <span class="badge {% if smtp_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+      {% if smtp_password_env_set %}✓ DB2WORM_SMTP_PASSWORD OK{% else %}{% if is_de %}DB2WORM_SMTP_PASSWORD optional{% else %}DB2WORM_SMTP_PASSWORD optional{% endif %}{% endif %}
+    </span>
+  </div>
+  <form method="post" action="/settings/server/save">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <div class="field-grid-3">
+      <div class="field">
+        <label class="field-label" for="server_name">{% if is_de %}Servername{% else %}Server Name{% endif %}</label>
+        <input id="server_name" type="text" name="server_name" value="{{ cfg_server_name }}" required />
+      </div>
+      <div class="field">
+        <label class="field-label" for="server_timezone">{% if is_de %}Zeitzone{% else %}Timezone{% endif %}</label>
+        <input id="server_timezone" type="text" name="timezone" value="{{ cfg_timezone }}" placeholder="Europe/Berlin / UTC" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="min_free_disk_gb">
+          {% if is_de %}Health-Check: Min. freier Speicher (GB){% else %}Health Check: Min Free Local Drive (GB){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Warnt auf der Server-Übersicht und im Health-Check, wenn der freie Speicher auf dem lokalen Laufwerk unter diesen Wert fällt.{% else %}Flags a warning on Server Overview &amp; Health Checks when free space on the local data drive drops below this threshold.{% endif %}">?</span>
+        </label>
+        <input id="min_free_disk_gb" type="number" name="min_free_disk_gb" min="0" value="{{ cfg_min_free_disk_gb }}" />
+      </div>
+    </div>
+    <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
+      <label class="check-row"><input type="checkbox" name="health_check_enabled" value="true"{% if cfg_health_check_enabled %} checked{% endif %} /> <span>{% if is_de %}Server-Health-Check aktiv (Laufwerk &amp; Parameter){% else %}Server Health Check Enabled (Local Drive &amp; DB Params){% endif %}</span></label>
+      <label class="check-row"><input type="checkbox" name="alert_on_server_down" value="true"{% if cfg_alert_on_server_down %} checked{% endif %} /> <span>{% if is_de %}Alarm bei Server-Ausfall{% else %}Alert if Server is Down{% endif %}</span></label>
+      <label class="check-row"><input type="checkbox" name="alert_on_db_health_error" value="true"{% if cfg_alert_on_db_health_error %} checked{% endif %} /> <span>{% if is_de %}Alarm bei Datenbank-Health-Fehler{% else %}Alert on Database Health Error{% endif %}</span></label>
+    </div>
+
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>{% if is_de %}E-Mail-Benachrichtigungen (SMTP, optional — Passwort via DB2WORM_SMTP_PASSWORD){% else %}Email Notifications (SMTP, optional — password via DB2WORM_SMTP_PASSWORD){% endif %}</span></div>
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="smtp_host">SMTP Host</label>
+          <input id="smtp_host" type="text" name="smtp_host" value="{{ cfg_smtp_host }}" placeholder="smtp.example.com" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_port">SMTP Port</label>
+          <input id="smtp_port" type="number" name="smtp_port" min="1" max="65535" value="{{ cfg_smtp_port }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_tls_mode">TLS</label>
+          <select id="smtp_tls_mode" name="smtp_tls_mode">
+            <option value="auto"{% if cfg_smtp_tls_mode == "auto" %} selected{% endif %}>Auto (465 Implicit / STARTTLS)</option>
+            <option value="start_tls"{% if cfg_smtp_tls_mode == "start_tls" %} selected{% endif %}>STARTTLS</option>
+            <option value="implicit_tls"{% if cfg_smtp_tls_mode == "implicit_tls" %} selected{% endif %}>Implicit TLS (SMTPS)</option>
+            <option value="none"{% if cfg_smtp_tls_mode == "none" %} selected{% endif %}>None (Plaintext LAN relay)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_username">{% if is_de %}SMTP-Benutzername{% else %}SMTP Username{% endif %}</label>
+          <input id="smtp_username" type="text" name="smtp_username" value="{{ cfg_smtp_username }}" placeholder="alerts@example.com" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_from">{% if is_de %}Absender (From){% else %}From Address{% endif %}</label>
+          <input id="smtp_from" type="text" name="smtp_from" value="{{ cfg_smtp_from }}" placeholder="db2worm@example.com" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_to">{% if is_de %}Empfänger (kommagetrennt){% else %}Recipients (comma-separated){% endif %}</label>
+          <input id="smtp_to" type="text" name="smtp_to" value="{{ cfg_smtp_to }}" placeholder="admin@example.com, ops@example.com" />
+        </div>
+      </div>
+    </div>
+    <div class="btn-row">
+      <button type="submit">{% if is_de %}Server- &amp; SMTP-Einstellungen speichern{% else %}Save Server &amp; SMTP Settings{% endif %}</button>
+    </div>
+  </form>
+</div>
+
+<!-- DBMS CONNECTIONS MANAGER (MULTIPLE SQL SERVER / POSTGRESQL INSTANCES) -->
+<div class="card" id="section-connections">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Datenbank-Server-Verbindungen (DBMS Connections){% else %}Database Management System Connections{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Verwalte mehrere MS SQL Server- oder PostgreSQL-Instanzen auf diesem oder entfernten Servern (inkl. Encryption, Trust Certificate &amp; Live-Test) zur Auswahl in Backup-Jobs und Mirror-Tasks.{% else %}Manage multiple MS SQL Server or PostgreSQL instances (with Encryption, Trust Certificate &amp; live Test) for use in Backup Jobs and Restore/Mirror Tasks.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">{% if is_de %}+ Backup-Job erstellen →{% else %}+ Create Backup Job →{% endif %}</a>
+  </div>
+
+  {% if !connections.is_empty() %}
+  <div class="table-wrap" style="margin-bottom:16px;">
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Engine</th>
+          <th>Host / Instanz</th>
+          <th>{% if is_de %}Auth &amp; TLS{% else %}Auth &amp; TLS{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in connections %}
+        <tr>
+          <td><strong>{{ c.name }}</strong><div class="small muted mono">{{ c.id }}</div></td>
+          <td class="cell-nowrap"><span class="badge badge-info">{{ c.engine }}</span></td>
+          <td class="cell-mono">{{ c.endpoint }}</td>
+          <td>
+            <div class="small">{{ c.auth }}</div>
+            <div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
+              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}✓ Ready{% else %}Env missing{% endif %}</span>
+              {% if c.encrypt_connection %}<span class="badge badge-info">Encrypt</span>{% endif %}
+              {% if c.trust_server_certificate %}<span class="badge badge-warn">TrustCert</span>{% endif %}
+            </div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="testSavedConnection('{{ c.id }}', '{{ c.name }}', this)">{% if is_de %}Testen{% else %}Test{% endif %}</button>
+              <form method="post" action="/settings/connections/remove" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ c.id }}" />
+                <button type="submit" class="btn btn-danger btn-sm">{{ btn_remove }}</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div id="saved-conn-test-result" class="inline-result" style="margin-bottom:14px;" role="status"></div>
+  {% endif %}
+
+  <div class="sub-panel">
+    <div class="sub-panel-title"><span>{% if is_de %}Neue DBMS-Verbindung hinzufügen / bearbeiten{% else %}Add / Update DBMS Connection{% endif %}</span></div>
+    <form id="conn-editor-form" method="post" action="/settings/connections/save">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="conn_name">{% if is_de %}Verbindungsname{% else %}Connection Name{% endif %}</label>
+          <input id="conn_name" type="text" name="name" required placeholder="Local SQL Server (JTLWAWI)" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_engine">Engine</label>
+          <select id="conn_engine" name="engine">
+            <option value="mssql">Microsoft SQL Server</option>
+            <option value="postgresql">PostgreSQL</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_host">{% if is_de %}Servername / Host{% else %}Server Name / Host{% endif %}</label>
+          <input id="conn_host" type="text" name="host" value="127.0.0.1" required placeholder="localhost" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_port">{% if is_de %}Port (optional){% else %}Port (optional){% endif %}</label>
+          <input id="conn_port" type="number" name="port" min="1" max="65535" placeholder="1433 / 5432" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_instance">{% if is_de %}MS SQL Instanz (optional){% else %}MS SQL Instance (optional){% endif %}</label>
+          <input id="conn_instance" type="text" name="instance_name" placeholder="JTLWAWI" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_user">{% if is_de %}Benutzername{% else %}Username{% endif %}</label>
+          <input id="conn_user" type="text" name="username" placeholder="sa / postgres" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_pw_env">{% if is_de %}Passwort-Env-Variable{% else %}Password Env Var{% endif %}</label>
+          <input id="conn_pw_env" type="text" name="password_env" placeholder="DB2WORM_DB_PASSWORD" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_pw_once">{% if is_de %}Einmal-Passwort für Test (RAM){% else %}One-Time Test Password (RAM){% endif %}</label>
+          <input id="conn_pw_once" type="password" autocomplete="off" placeholder="{% if is_de %}Optional, nie gespeichert{% else %}Optional, never saved{% endif %}" />
+        </div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
+        <label class="check-row"><input id="conn_win_auth" type="checkbox" name="windows_auth" value="true" checked /> <span>Windows Integrated Auth (MS SQL SSPI)</span></label>
+        <label class="check-row"><input id="conn_encrypt" type="checkbox" name="encrypt_connection" value="true" checked /> <span>{% if is_de %}Verschlüsselte Verbindung (TLS Encryption){% else %}Encrypt Connection (TLS){% endif %}</span></label>
+        <label class="check-row"><input id="conn_trust" type="checkbox" name="trust_server_certificate" value="true" /> <span>Trust Server Certificate</span></label>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn-secondary" onclick="testDraftConnectionEditor(this)">{% if is_de %}Verbindung testen{% else %}Test Connection{% endif %}</button>
+        <button type="submit" class="btn-success">{% if is_de %}Speichern &amp; Schließen{% else %}Save &amp; Close{% endif %}</button>
+        <button type="reset" class="btn-secondary">{% if is_de %}Zurücksetzen{% else %}Cancel / Reset{% endif %}</button>
+      </div>
+      <div id="conn-editor-test-result" class="inline-result" role="status"></div>
+    </form>
+  </div>
 </div>
 
 <form id="settings-form" method="post" action="/settings/save">
@@ -1027,5 +1219,52 @@
   function copyConnFieldsToSingleForm() { copyConnFieldsToPrefix('single'); }
 
   toggleDbEngineFields();
+
+  async function testSavedConnection(connId, label, btn) {
+    btn.disabled = true;
+    showInlineResult('saved-conn-test-result', null, label + ': ' + (IS_DE ? 'Prüfe Verbindung…' : 'Testing connection…'), []);
+    try {
+      const resp = await fetch('/api/databases/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({ csrf_token: CSRF_TOKEN, connection_id: connId, password_once: document.getElementById('conn_pw_once')?.value || null })
+      });
+      const data = await resp.json();
+      showInlineResult('saved-conn-test-result', !!data.ok, label + ': ' + data.summary, (data.details || []).concat(['op=' + data.operation_id]));
+    } catch (e) {
+      showInlineResult('saved-conn-test-result', false, label + ': ' + e, []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function testDraftConnectionEditor(btn) {
+    btn.disabled = true;
+    showInlineResult('conn-editor-test-result', null, IS_DE ? 'Prüfe DBMS-Verbindung…' : 'Testing DBMS connection…', []);
+    try {
+      const resp = await fetch('/api/databases/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          engine: document.getElementById('conn_engine').value,
+          host: document.getElementById('conn_host').value,
+          port: document.getElementById('conn_port').value,
+          instance_name: document.getElementById('conn_instance').value,
+          username: document.getElementById('conn_user').value,
+          password_env: document.getElementById('conn_pw_env').value,
+          password_once: document.getElementById('conn_pw_once').value,
+          windows_auth: document.getElementById('conn_win_auth').checked,
+          trust_server_certificate: document.getElementById('conn_trust').checked
+        })
+      });
+      const data = await resp.json();
+      showInlineResult('conn-editor-test-result', !!data.ok, data.summary || 'Done', (data.details || []).concat(['op=' + data.operation_id]));
+    } catch (e) {
+      showInlineResult('conn-editor-test-result', false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
 </script>
 {% endblock %}

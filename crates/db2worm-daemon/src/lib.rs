@@ -1,10 +1,12 @@
 pub mod config;
 pub mod doctor;
 pub mod executor;
+pub mod jobs;
 pub mod pipeline;
 pub mod producers;
 pub mod scheduler;
 pub mod service;
+pub mod standby;
 pub mod web;
 
 use std::collections::HashMap;
@@ -27,8 +29,16 @@ pub use config::{
 };
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{
-    ActionRunSummary, execute_scheduled_action, execute_scheduled_action_with_options,
-    load_observed_worm_level, save_observed_worm_level,
+    ActionRunSummary, execute_named_backup_job, execute_scheduled_action,
+    execute_scheduled_action_with_options, load_observed_worm_level, save_observed_worm_level,
+};
+pub use jobs::{
+    ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
+    CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig, JobNotificationConfig,
+    JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode, RestoreMirrorTaskConfig,
+    ServerIdentityConfig, SqlServerCompressionMode, due_job_actions_at, due_job_actions_in_range,
+    next_job_action_after, parse_and_validate_7z_switches, render_backup_filename, slugify_id,
+    validate_multi_server_config,
 };
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
@@ -44,6 +54,10 @@ pub use scheduler::{
     next_due_action_after, validate_action_for_mode,
 };
 pub use service::{WINDOWS_SERVICE_NAME, render_systemd_unit, render_windows_service_commands};
+pub use standby::{
+    HostHealthSnapshot, StandbyRestorePlan, build_standby_restore_plan,
+    collect_host_health_snapshot, resolve_script_invocation, run_custom_os_script,
+};
 pub use web::{AppState, build_router, csv_escape_field};
 
 #[derive(Debug, Clone, Serialize)]

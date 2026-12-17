@@ -1,0 +1,1071 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use chrono::{DateTime, Datelike, Timelike, Utc};
+use db2worm_core::{BackupKind, DatabaseEngine, sanitize_identifier};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{DatabaseTargetConfig, OperatingMode};
+use crate::scheduler::ScheduledAction;
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_server_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "DB2WORM-Server".to_string())
+}
+
+fn default_timezone() -> String {
+    "UTC".to_string()
+}
+
+const fn default_min_free_disk_gb() -> u64 {
+    20
+}
+
+/// Host identity, timezone, and health-check alert thresholds displayed on the Server Overview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerIdentityConfig {
+    pub server_name: String,
+    pub timezone: String,
+    pub health_check_enabled: bool,
+    pub min_free_disk_gb: u64,
+    pub alert_on_server_down: bool,
+    pub alert_on_db_health_error: bool,
+}
+
+impl Default for ServerIdentityConfig {
+    fn default() -> Self {
+        Self {
+            server_name: default_server_name(),
+            timezone: default_timezone(),
+            health_check_enabled: true,
+            min_free_disk_gb: default_min_free_disk_gb(),
+            alert_on_server_down: true,
+            alert_on_db_health_error: true,
+        }
+    }
+}
+
+/// A named Database Management System connection on this server (supports multiple MS SQL / PostgreSQL instances per host).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbmsConnectionConfig {
+    pub id: String,
+    pub name: String,
+    pub engine: DatabaseEngine,
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub instance_name: Option<String>,
+    #[serde(default)]
+    pub windows_auth: bool,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Environment variable name holding the password (never stored plaintext in TOML).
+    #[serde(default)]
+    pub password_env: Option<String>,
+    #[serde(default = "default_true")]
+    pub encrypt_connection: bool,
+    #[serde(default)]
+    pub trust_server_certificate: bool,
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub sql_server_staging_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl DbmsConnectionConfig {
+    /// Materializes a concrete `DatabaseTargetConfig` for a single database on this DBMS connection.
+    #[must_use]
+    pub fn to_database_target(
+        &self,
+        database_name: &str,
+        options: &JobOptionsConfig,
+    ) -> DatabaseTargetConfig {
+        DatabaseTargetConfig {
+            name: database_name.trim().to_string(),
+            engine: self.engine,
+            host: self.host.clone(),
+            port: self.port,
+            instance_name: self.instance_name.clone(),
+            username: self.username.clone(),
+            password_env: self.password_env.clone(),
+            windows_auth: self.engine == DatabaseEngine::MsSql && self.windows_auth,
+            trust_server_certificate: self.trust_server_certificate,
+            ca_cert_path: self.ca_cert_path.clone(),
+            sql_server_staging_dir: self.sql_server_staging_dir.clone(),
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: options.sql_compression == SqlServerCompressionMode::Compress,
+            enabled: self.enabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseSelectionMode {
+    /// Automatically discovers and backs up every non-system database on the DBMS connection.
+    AllNonSystem,
+    /// Backs up only the explicitly checked databases in `selected_databases`.
+    #[default]
+    Selected,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveFormat {
+    /// Official external 7-Zip `.7z` (LZMA2 + AES-256 + `-mhe=on` header encryption; LGPL/BSD-3-Clause CLI).
+    #[default]
+    SevenZip,
+    /// Standard `.zip` archive via 7-Zip (`-tzip`, AES-256 when encrypted).
+    Zip,
+    /// Store native database backup uncompressed without wrapping in an archive.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionPriority {
+    Low,
+    #[default]
+    BelowNormal,
+    Normal,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqlServerCompressionMode {
+    #[default]
+    DoNotCompress,
+    Compress,
+    ServerDefault,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokenChainBehavior {
+    GenerateWarning,
+    #[default]
+    GenerateError,
+    /// Automatically self-heal a broken DIFF/LOG chain by taking a fresh regular FULL backup.
+    MakeFullBackup,
+}
+
+fn default_compression_level() -> u8 {
+    3
+}
+
+fn default_filename_template() -> String {
+    "{db}_{kind}_{timestamp}".to_string()
+}
+
+fn default_password_env() -> String {
+    "DB2WORM_7Z_PASSWORD".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompressionOptions {
+    pub format: ArchiveFormat,
+    /// Compression level `0` (Store) .. `9` (Ultra).
+    pub level: u8,
+    pub priority: CompressionPriority,
+    /// Optional split volume size in MiB (e.g., `4096` -> `-v4096m`).
+    pub split_volume_mb: Option<u64>,
+    /// Safe filename pattern supporting `{db}`, `{kind}`, `{timestamp}`, `{host}`, `{job}`.
+    pub filename_template: String,
+    /// Allowlist-validated extra 7-Zip compression tuning switches (e.g., `-m0=lzma2`, `-mmt=6`).
+    pub custom_7z_switches: Vec<String>,
+    pub encrypt: bool,
+    pub password_env: String,
+}
+
+impl Default for CompressionOptions {
+    fn default() -> Self {
+        Self {
+            format: ArchiveFormat::SevenZip,
+            level: default_compression_level(),
+            priority: CompressionPriority::BelowNormal,
+            split_volume_mb: None,
+            filename_template: default_filename_template(),
+            custom_7z_switches: Vec::new(),
+            encrypt: true,
+            password_env: default_password_env(),
+        }
+    }
+}
+
+const fn default_script_timeout_secs() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomScriptsConfig {
+    /// Explicit opt-in switch before executing any custom SQL or OS hook script.
+    pub enabled: bool,
+    pub before_backup_sql: Option<String>,
+    pub after_backup_sql: Option<String>,
+    /// Path to `.cmd`, `.bat`, `.ps1`, `.sh`, or executable script run before the job.
+    pub before_backup_script: Option<String>,
+    /// Path to `.cmd`, `.bat`, `.ps1`, `.sh`, or executable script run after the job.
+    pub after_backup_script: Option<String>,
+    pub timeout_secs: u64,
+}
+
+impl Default for CustomScriptsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            before_backup_sql: None,
+            after_backup_sql: None,
+            before_backup_script: None,
+            after_backup_script: None,
+            timeout_secs: default_script_timeout_secs(),
+        }
+    }
+}
+
+fn default_all_weekdays() -> Vec<u32> {
+    vec![1, 2, 3, 4, 5, 6, 7]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobScheduleConfig {
+    pub full_interval_hours: u32,
+    pub full_hour_utc: u32,
+    pub full_minute_utc: u32,
+    pub diff_enabled: bool,
+    pub diff_interval_hours: u32,
+    pub diff_start_hour_utc: u32,
+    pub diff_end_hour_utc: u32,
+    pub diff_minute_utc: u32,
+    pub log_enabled: bool,
+    pub log_interval_minutes: u32,
+    pub log_offset_minute: u32,
+    /// ISO weekdays (1 = Mon .. 7 = Sun).
+    pub run_weekdays: Vec<u32>,
+    /// Optional specific days of the month (1..=31). Empty means every day.
+    pub days_of_month: Vec<u32>,
+    /// Optional earliest UTC timestamp before scheduled runs begin.
+    pub first_full_start_utc: Option<DateTime<Utc>>,
+    /// Coalesced catch-up when a scheduled window was missed during downtime.
+    pub run_missed_backups: bool,
+    pub restore_test_enabled: bool,
+    pub restore_test_weekday: u32,
+    pub restore_test_hour_utc: u32,
+    pub restore_test_minute_utc: u32,
+}
+
+impl Default for JobScheduleConfig {
+    fn default() -> Self {
+        Self {
+            full_interval_hours: 24,
+            full_hour_utc: 1,
+            full_minute_utc: 5,
+            diff_enabled: true,
+            diff_interval_hours: 4,
+            diff_start_hour_utc: 5,
+            diff_end_hour_utc: 21,
+            diff_minute_utc: 5,
+            log_enabled: true,
+            log_interval_minutes: 10,
+            log_offset_minute: 5,
+            run_weekdays: default_all_weekdays(),
+            days_of_month: Vec::new(),
+            first_full_start_utc: None,
+            run_missed_backups: true,
+            restore_test_enabled: true,
+            restore_test_weekday: 7,
+            restore_test_hour_utc: 6,
+            restore_test_minute_utc: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobOptionsConfig {
+    /// Custom temporary staging folder on the server (auto-cleaned after upload).
+    pub temp_staging_dir: Option<PathBuf>,
+    /// Place each database into its own `<subdir>/<db>/` subfolder.
+    pub subfolder_per_database: bool,
+    /// Backup one DB -> compress -> encrypt -> upload -> clean -> repeat (recommended default).
+    pub one_db_at_a_time: bool,
+    pub checksum: bool,
+    pub verify_after_backup: bool,
+    pub copy_only: bool,
+    pub ignore_offline_databases: bool,
+    pub sql_compression: SqlServerCompressionMode,
+    pub broken_chain_behavior: BrokenChainBehavior,
+    /// Optional secondary local backup folder destination alongside primary WORM storage.
+    pub local_backup_copy_dir: Option<PathBuf>,
+}
+
+impl Default for JobOptionsConfig {
+    fn default() -> Self {
+        Self {
+            temp_staging_dir: None,
+            subfolder_per_database: true,
+            one_db_at_a_time: true,
+            checksum: true,
+            verify_after_backup: true,
+            copy_only: false,
+            ignore_offline_databases: false,
+            sql_compression: SqlServerCompressionMode::DoNotCompress,
+            broken_chain_behavior: BrokenChainBehavior::GenerateError,
+            local_backup_copy_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobNotificationConfig {
+    pub notify_on_failure: bool,
+    pub notify_on_success: bool,
+    pub send_email_confirmation: bool,
+    pub dead_man_switch_url: Option<String>,
+}
+
+impl Default for JobNotificationConfig {
+    fn default() -> Self {
+        Self {
+            notify_on_failure: true,
+            notify_on_success: false,
+            send_email_confirmation: false,
+            dead_man_switch_url: None,
+        }
+    }
+}
+
+/// Complete named Backup Job tying together a DBMS Connection, database checklist, destinations,
+/// schedule, compression/encryption, custom scripts, job options, and alerts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupJobConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub connection_id: String,
+    pub selection_mode: DatabaseSelectionMode,
+    pub selected_databases: Vec<String>,
+    pub show_system_databases: bool,
+    pub destination_label: String,
+    pub schedule: JobScheduleConfig,
+    pub compression: CompressionOptions,
+    pub scripts: CustomScriptsConfig,
+    pub options: JobOptionsConfig,
+    pub notifications: JobNotificationConfig,
+}
+
+impl Default for BackupJobConfig {
+    fn default() -> Self {
+        Self {
+            id: "default-job".to_string(),
+            name: "Primary WORM Backup".to_string(),
+            enabled: true,
+            connection_id: String::new(),
+            selection_mode: DatabaseSelectionMode::Selected,
+            selected_databases: Vec::new(),
+            show_system_databases: false,
+            destination_label: "primary-nas".to_string(),
+            schedule: JobScheduleConfig::default(),
+            compression: CompressionOptions::default(),
+            scripts: CustomScriptsConfig::default(),
+            options: JobOptionsConfig::default(),
+            notifications: JobNotificationConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMirrorMode {
+    /// `WITH RECOVERY` — database is immediately online and readable/writable on the target server.
+    #[default]
+    Recovery,
+    /// `WITH NORECOVERY` — warm-standby mirror ready to apply subsequent DIFF/LOG backups continuously.
+    NoRecovery,
+    /// `WITH STANDBY` — read-only warm-standby mirror that can still apply subsequent DIFF/LOG backups.
+    Standby,
+}
+
+/// Automated Restore / Warm-Standby Mirror task that restores fresh backups from WORM storage
+/// onto a secondary database or mirror DBMS server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RestoreMirrorTaskConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Optional job ID that triggers this restore task right after backup completion.
+    pub source_job_id: Option<String>,
+    /// Database name to restore (`*` for all databases found in the source folder/job).
+    pub source_database: String,
+    /// WORM storage subdirectory to monitor/restore from (defaults to primary `storage.subdir`).
+    pub source_worm_subdir: String,
+    /// Target DBMS connection ID (standby/mirror server).
+    pub target_connection_id: String,
+    /// Optional target database rename (e.g. `eazybusiness_Mirror`). Empty keeps source name.
+    pub target_database_name: Option<String>,
+    pub restore_mode: RestoreMirrorMode,
+    pub relocate_data_dir: Option<PathBuf>,
+    pub overwrite_existing: bool,
+    pub run_after_backup: bool,
+    /// Optional polling interval (minutes) when running as a dedicated standby mirror server (`0` = manual/post-backup only).
+    pub poll_interval_minutes: u32,
+}
+
+impl Default for RestoreMirrorTaskConfig {
+    fn default() -> Self {
+        Self {
+            id: "standby-mirror".to_string(),
+            name: "Warm Standby Mirror".to_string(),
+            enabled: false,
+            source_job_id: None,
+            source_database: "*".to_string(),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_connection_id: String::new(),
+            target_database_name: None,
+            restore_mode: RestoreMirrorMode::NoRecovery,
+            relocate_data_dir: None,
+            overwrite_existing: true,
+            run_after_backup: true,
+            poll_interval_minutes: 0,
+        }
+    }
+}
+
+/// Converts a free-form display name into a clean lowercase URL/config identifier.
+#[must_use]
+pub fn slugify_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('-').to_string();
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Strictly validates user-supplied 7-Zip tuning switches (e.g., `-m0=lzma2 -mmt=6 -md=64m`).
+/// Rejects password overrides (`-p`), listfiles (`@`), path traversal, and any non-method switch.
+pub fn parse_and_validate_7z_switches(raw: &str) -> Result<Vec<String>, String> {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "-m0=", "-m1=", "-m2=", "-mmt=", "-md=", "-ms=", "-mfb=", "-mx=", "-mqs=", "-mtc=",
+        "-mta=", "-mtm=", "-mm=", "-mf=",
+    ];
+    let mut switches = Vec::new();
+    for token in raw.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let allowed = ALLOWED_PREFIXES.iter().any(|p| lower.starts_with(p));
+        let chars_ok = token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '=' | ':' | '_'));
+        if !allowed || !chars_ok || token.len() > 64 {
+            return Err(format!(
+                "Unsupported or unsafe 7-Zip switch '{token}'. Allowed compression tuning switches: -m0=, -mmt=, -md=, -ms=, -mfb=, -mx=, -mqs=, -mf= (alphanumeric/=/:/_ only)."
+            ));
+        }
+        switches.push(token.to_string());
+    }
+    Ok(switches)
+}
+
+/// Renders a safe backup base filename from a template (`{db}`, `{kind}`, `{timestamp}`, `{host}`, `{job}`).
+#[must_use]
+pub fn render_backup_filename(
+    template: &str,
+    db: &str,
+    kind: BackupKind,
+    host: &str,
+    job_id: &str,
+    ts_utc: DateTime<Utc>,
+) -> String {
+    let base = if template.trim().is_empty() {
+        default_filename_template()
+    } else {
+        template.trim().to_string()
+    };
+    let rendered = base
+        .replace("{db}", &sanitize_identifier(db))
+        .replace("{kind}", kind.as_str())
+        .replace("{timestamp}", &ts_utc.format("%Y%m%dT%H%M%SZ").to_string())
+        .replace("{host}", &sanitize_identifier(host))
+        .replace("{job}", &sanitize_identifier(job_id));
+    sanitize_identifier(&rendered)
+}
+
+/// Pure, deterministic UTC evaluator for a rich `JobScheduleConfig` (supports weekdays, days of month,
+/// `first_full_start_utc`, custom `full_interval_hours`, overnight DIFF windows, and minute-of-day LOGs).
+#[must_use]
+pub fn due_job_actions_at(
+    sched: &JobScheduleConfig,
+    mode: OperatingMode,
+    now_utc: DateTime<Utc>,
+) -> Vec<ScheduledAction> {
+    if let Some(first_start) = sched.first_full_start_utc
+        && now_utc < first_start
+    {
+        return Vec::new();
+    }
+
+    let hour = now_utc.hour();
+    let minute = now_utc.minute();
+    let weekday = now_utc.weekday().number_from_monday();
+    let day = now_utc.day();
+
+    let weekday_allowed = sched.run_weekdays.is_empty() || sched.run_weekdays.contains(&weekday);
+    let dom_allowed = sched.days_of_month.is_empty() || sched.days_of_month.contains(&day);
+    let mut actions = Vec::new();
+
+    if weekday_allowed && dom_allowed {
+        let full_due = if sched.full_interval_hours <= 24 {
+            let interval = sched.full_interval_hours.max(1);
+            let hours_since_anchor = (hour + 24 - sched.full_hour_utc) % 24;
+            minute == sched.full_minute_utc && hours_since_anchor.is_multiple_of(interval)
+        } else {
+            let interval_days = i64::from(sched.full_interval_hours.div_ceil(24));
+            let epoch_days = now_utc.timestamp().div_euclid(86_400);
+            let anchor_days = sched
+                .first_full_start_utc
+                .map_or(0, |dt| dt.timestamp().div_euclid(86_400));
+            hour == sched.full_hour_utc
+                && minute == sched.full_minute_utc
+                && (epoch_days - anchor_days).rem_euclid(interval_days) == 0
+        };
+        if full_due {
+            match mode {
+                OperatingMode::Test => actions.push(ScheduledAction::FullCopyOnly),
+                OperatingMode::Production => actions.push(ScheduledAction::FullRegular),
+            }
+        }
+
+        if mode == OperatingMode::Production {
+            if sched.diff_enabled && sched.diff_interval_hours > 0 {
+                let in_window = if sched.diff_start_hour_utc <= sched.diff_end_hour_utc {
+                    hour >= sched.diff_start_hour_utc && hour <= sched.diff_end_hour_utc
+                } else {
+                    hour >= sched.diff_start_hour_utc || hour <= sched.diff_end_hour_utc
+                };
+                let hours_since_start = (hour + 24 - sched.diff_start_hour_utc) % 24;
+                if in_window
+                    && hours_since_start.is_multiple_of(sched.diff_interval_hours)
+                    && minute == sched.diff_minute_utc
+                {
+                    actions.push(ScheduledAction::Diff);
+                }
+            }
+
+            if sched.log_enabled && sched.log_interval_minutes > 0 {
+                let minute_of_day = hour * 60 + minute;
+                if minute_of_day >= sched.log_offset_minute
+                    && (minute_of_day - sched.log_offset_minute)
+                        .is_multiple_of(sched.log_interval_minutes)
+                {
+                    actions.push(ScheduledAction::Log);
+                }
+            }
+        }
+    }
+
+    if sched.restore_test_enabled
+        && weekday == sched.restore_test_weekday
+        && hour == sched.restore_test_hour_utc
+        && minute == sched.restore_test_minute_utc
+    {
+        actions.push(ScheduledAction::RestoreTest);
+    }
+
+    actions
+}
+
+/// Evaluates coalesced scheduled actions across `(after_exclusive_utc, through_inclusive_utc]`.
+/// When `run_missed_backups` is `false`, evaluates only `through_inclusive_utc`.
+#[must_use]
+pub fn due_job_actions_in_range(
+    sched: &JobScheduleConfig,
+    mode: OperatingMode,
+    after_exclusive_utc: DateTime<Utc>,
+    through_inclusive_utc: DateTime<Utc>,
+) -> Vec<ScheduledAction> {
+    if through_inclusive_utc <= after_exclusive_utc {
+        return Vec::new();
+    }
+    if !sched.run_missed_backups {
+        return due_job_actions_at(sched, mode, through_inclusive_utc);
+    }
+    let start_min = after_exclusive_utc.timestamp().div_euclid(60) + 1;
+    let end_min = through_inclusive_utc.timestamp().div_euclid(60);
+    let capped_start = start_min.max(end_min - 1439);
+    let mut actions = Vec::new();
+    for m in capped_start..=end_min {
+        if let Some(ts) = DateTime::<Utc>::from_timestamp(m * 60, 0) {
+            for act in due_job_actions_at(sched, mode, ts) {
+                if !actions.contains(&act) {
+                    actions.push(act);
+                }
+            }
+        }
+    }
+    actions
+}
+
+/// Computes the next scheduled UTC timestamp strictly after `after_utc` for `target` (searches up to 32 days).
+#[must_use]
+pub fn next_job_action_after(
+    sched: &JobScheduleConfig,
+    mode: OperatingMode,
+    target: ScheduledAction,
+    after_utc: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let base = sched
+        .first_full_start_utc
+        .filter(|t| *t > after_utc)
+        .unwrap_or(after_utc);
+    let start_min = base.timestamp().div_euclid(60) + 1;
+    for offset in 0..(32 * 1440) {
+        if let Some(ts) = DateTime::<Utc>::from_timestamp((start_min + offset) * 60, 0)
+            && due_job_actions_at(sched, mode, ts).contains(&target)
+        {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+/// Validates multi-server identity, DBMS connections, backup jobs, and restore/mirror tasks.
+pub fn validate_multi_server_config(
+    server: &ServerIdentityConfig,
+    connections: &[DbmsConnectionConfig],
+    jobs: &[BackupJobConfig],
+    restore_tasks: &[RestoreMirrorTaskConfig],
+) -> Result<(), String> {
+    if server.server_name.trim().is_empty() {
+        return Err("server.server_name must not be empty".to_string());
+    }
+
+    let mut conn_ids = HashSet::new();
+    for conn in connections {
+        if conn.id.trim().is_empty() || conn.name.trim().is_empty() || conn.host.trim().is_empty() {
+            return Err("DBMS connection id, name, and host must not be empty".to_string());
+        }
+        if !conn_ids.insert(conn.id.trim().to_ascii_lowercase()) {
+            return Err(format!("duplicate DBMS connection id '{}'", conn.id));
+        }
+        if conn.engine == DatabaseEngine::PostgreSql
+            && conn.username.as_deref().is_none_or(|u| u.trim().is_empty())
+        {
+            return Err(format!(
+                "PostgreSQL connection '{}' requires a non-empty username",
+                conn.name
+            ));
+        }
+    }
+
+    let mut job_ids = HashSet::new();
+    for job in jobs {
+        if job.id.trim().is_empty() || job.name.trim().is_empty() {
+            return Err("Backup job id and name must not be empty".to_string());
+        }
+        if !job_ids.insert(job.id.trim().to_ascii_lowercase()) {
+            return Err(format!("duplicate backup job id '{}'", job.id));
+        }
+        if !job.connection_id.trim().is_empty()
+            && !conn_ids.contains(&job.connection_id.trim().to_ascii_lowercase())
+        {
+            return Err(format!(
+                "Backup job '{}' references unknown connection_id '{}'",
+                job.name, job.connection_id
+            ));
+        }
+        validate_job_schedule(&job.name, &job.schedule)?;
+        if job.compression.level > 9 {
+            return Err(format!(
+                "Backup job '{}' compression level {} out of range (0..=9)",
+                job.name, job.compression.level
+            ));
+        }
+        if let Some(split_mb) = job.compression.split_volume_mb
+            && split_mb == 0
+        {
+            return Err(format!(
+                "Backup job '{}' split_volume_mb must be >= 1 MiB when set",
+                job.name
+            ));
+        }
+        if !job.compression.custom_7z_switches.is_empty() {
+            parse_and_validate_7z_switches(&job.compression.custom_7z_switches.join(" "))?;
+        }
+    }
+
+    let mut rt_ids = HashSet::new();
+    for task in restore_tasks {
+        if task.id.trim().is_empty() || task.name.trim().is_empty() {
+            return Err("Restore task id and name must not be empty".to_string());
+        }
+        if !rt_ids.insert(task.id.trim().to_ascii_lowercase()) {
+            return Err(format!("duplicate restore task id '{}'", task.id));
+        }
+        if !task.target_connection_id.trim().is_empty()
+            && !conn_ids.contains(&task.target_connection_id.trim().to_ascii_lowercase())
+        {
+            return Err(format!(
+                "Restore task '{}' references unknown target_connection_id '{}'",
+                task.name, task.target_connection_id
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_job_schedule(job_name: &str, s: &JobScheduleConfig) -> Result<(), String> {
+    if s.full_interval_hours == 0 || s.full_interval_hours > 744 {
+        return Err(format!(
+            "Job '{job_name}': full_interval_hours must be 1..=744"
+        ));
+    }
+    if s.full_hour_utc > 23 || s.full_minute_utc > 59 {
+        return Err(format!(
+            "Job '{job_name}': full_hour_utc/full_minute_utc out of range"
+        ));
+    }
+    if s.diff_start_hour_utc > 23 || s.diff_end_hour_utc > 23 || s.diff_minute_utc > 59 {
+        return Err(format!(
+            "Job '{job_name}': diff schedule hour/minute out of range"
+        ));
+    }
+    if s.diff_interval_hours == 0 || s.diff_interval_hours > 24 {
+        return Err(format!(
+            "Job '{job_name}': diff_interval_hours must be 1..=24"
+        ));
+    }
+    if s.log_interval_minutes == 0 || s.log_interval_minutes > 1440 || s.log_offset_minute > 59 {
+        return Err(format!(
+            "Job '{job_name}': log schedule interval/offset out of range"
+        ));
+    }
+    if s.run_weekdays.iter().any(|w| !(1..=7).contains(w)) {
+        return Err(format!("Job '{job_name}': run_weekdays must be 1..=7"));
+    }
+    if s.days_of_month.iter().any(|d| !(1..=31).contains(d)) {
+        return Err(format!("Job '{job_name}': days_of_month must be 1..=31"));
+    }
+    if !(1..=7).contains(&s.restore_test_weekday)
+        || s.restore_test_hour_utc > 23
+        || s.restore_test_minute_utc > 59
+    {
+        return Err(format!(
+            "Job '{job_name}': restore_test schedule out of range"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, m: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, m, 0).unwrap()
+    }
+
+    #[test]
+    fn slugify_filename_and_7z_switch_allowlist_work() {
+        assert_eq!(
+            slugify_id("Local SQL Server (WAWI)"),
+            "local-sql-server-wawi"
+        );
+        assert_eq!(slugify_id("   !!!  "), "item");
+
+        let ok = parse_and_validate_7z_switches("-m0=lzma2 -mmt=6 -md=64m -ms=off").unwrap();
+        assert_eq!(ok, vec!["-m0=lzma2", "-mmt=6", "-md=64m", "-ms=off"]);
+        for bad in [
+            "-pSecret",
+            "@list.txt",
+            "-o/tmp/evil",
+            "-m0=lzma2;calc",
+            "-m0=a/b",
+        ] {
+            assert!(
+                parse_and_validate_7z_switches(bad).is_err(),
+                "must reject {bad}"
+            );
+        }
+
+        let ts = utc(2026, 12, 17, 1, 5);
+        let name = render_backup_filename(
+            "{host}_{job}_{db}_{kind}_{timestamp}",
+            "eazybusiness",
+            BackupKind::Full,
+            "SRV-01",
+            "nightly",
+            ts,
+        );
+        assert_eq!(name, "SRV-01_nightly_eazybusiness_FULL_20261217T010500Z");
+        let fallback = render_backup_filename("", "db1", BackupKind::Log, "h", "j", ts);
+        assert_eq!(fallback, "db1_LOG_20261217T010500Z");
+    }
+
+    #[test]
+    fn rich_job_scheduler_honors_weekdays_days_of_month_first_start_and_missed_backups() {
+        let mut sched = JobScheduleConfig {
+            full_interval_hours: 12,
+            full_hour_utc: 1,
+            full_minute_utc: 5,
+            diff_start_hour_utc: 22,
+            diff_end_hour_utc: 4,
+            diff_interval_hours: 2,
+            diff_minute_utc: 15,
+            log_interval_minutes: 10,
+            log_offset_minute: 5,
+            run_weekdays: vec![1, 3, 5], // Mon, Wed, Fri
+            days_of_month: vec![16, 18], // 2026-12-16 is Wed, 2026-12-18 is Fri
+            first_full_start_utc: Some(utc(2026, 12, 16, 1, 0)),
+            run_missed_backups: true,
+            restore_test_enabled: true,
+            restore_test_weekday: 7,
+            restore_test_hour_utc: 6,
+            restore_test_minute_utc: 5,
+            ..Default::default()
+        };
+
+        // Before first_full_start_utc -> nothing fires
+        assert!(
+            due_job_actions_at(&sched, OperatingMode::Production, utc(2026, 12, 16, 0, 55))
+                .is_empty()
+        );
+
+        // Wed Dec 16 01:05 -> FULL + LOG (both match :05)
+        let due_am = due_job_actions_at(&sched, OperatingMode::Production, utc(2026, 12, 16, 1, 5));
+        assert!(due_am.contains(&ScheduledAction::FullRegular));
+        assert!(due_am.contains(&ScheduledAction::Log));
+
+        // 12-hour interval -> 13:05 also fires FULL!
+        assert!(
+            due_job_actions_at(&sched, OperatingMode::Production, utc(2026, 12, 16, 13, 5))
+                .contains(&ScheduledAction::FullRegular)
+        );
+
+        // Overnight DIFF window 22..04 -> 00:15 fires DIFF
+        assert!(
+            due_job_actions_at(&sched, OperatingMode::Production, utc(2026, 12, 16, 2, 15))
+                .contains(&ScheduledAction::Diff)
+        );
+
+        // Thu Dec 17 -> excluded by both weekday & day-of-month
+        assert!(
+            due_job_actions_at(&sched, OperatingMode::Production, utc(2026, 12, 17, 1, 5))
+                .is_empty()
+        );
+
+        // Test mode produces FullCopyOnly and never DIFF/LOG
+        let due_test = due_job_actions_at(&sched, OperatingMode::Test, utc(2026, 12, 16, 1, 5));
+        assert_eq!(due_test, vec![ScheduledAction::FullCopyOnly]);
+
+        // Missed backup catch-up coalesces intervening slots
+        let missed = due_job_actions_in_range(
+            &sched,
+            OperatingMode::Production,
+            utc(2026, 12, 16, 1, 0),
+            utc(2026, 12, 16, 1, 20),
+        );
+        assert!(missed.contains(&ScheduledAction::FullRegular));
+        assert!(missed.contains(&ScheduledAction::Log));
+        assert!(
+            due_job_actions_in_range(
+                &sched,
+                OperatingMode::Production,
+                utc(2026, 12, 16, 1, 20),
+                utc(2026, 12, 16, 1, 20),
+            )
+            .is_empty()
+        );
+
+        // run_missed_backups = false evaluates only the exact end minute
+        sched.run_missed_backups = false;
+        let no_catchup = due_job_actions_in_range(
+            &sched,
+            OperatingMode::Production,
+            utc(2026, 12, 16, 1, 0),
+            utc(2026, 12, 16, 1, 20),
+        );
+        assert!(no_catchup.is_empty());
+
+        // Next due action finds Fri Dec 18 01:05 and Sun Dec 20 06:05 (RestoreTest)
+        let next_full = next_job_action_after(
+            &sched,
+            OperatingMode::Production,
+            ScheduledAction::FullRegular,
+            utc(2026, 12, 16, 13, 10),
+        );
+        assert_eq!(next_full, Some(utc(2026, 12, 18, 1, 5)));
+        let next_rt = next_job_action_after(
+            &sched,
+            OperatingMode::Production,
+            ScheduledAction::RestoreTest,
+            utc(2026, 12, 16, 13, 10),
+        );
+        assert_eq!(next_rt, Some(utc(2026, 12, 20, 6, 5)));
+
+        // Multi-day interval (>24h, e.g. 48h)
+        sched.full_interval_hours = 48;
+        sched.run_weekdays.clear();
+        sched.days_of_month.clear();
+        assert!(
+            due_job_actions_at(&sched, OperatingMode::Test, utc(2026, 12, 16, 1, 5))
+                .contains(&ScheduledAction::FullCopyOnly)
+        );
+        assert!(
+            due_job_actions_at(&sched, OperatingMode::Test, utc(2026, 12, 17, 1, 5)).is_empty()
+        );
+        assert!(
+            due_job_actions_at(&sched, OperatingMode::Test, utc(2026, 12, 18, 1, 5))
+                .contains(&ScheduledAction::FullCopyOnly)
+        );
+    }
+
+    #[test]
+    fn multi_server_validation_and_target_conversion_cover_all_guardrails() {
+        let server = ServerIdentityConfig::default();
+        let conn = DbmsConnectionConfig {
+            id: "mssql-main".to_string(),
+            name: "Local SQL (WAWI)".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: None,
+            instance_name: Some("WAWI".to_string()),
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let opts = JobOptionsConfig {
+            sql_compression: SqlServerCompressionMode::Compress,
+            ..Default::default()
+        };
+        let target = conn.to_database_target("eazybusiness", &opts);
+        assert_eq!(target.name, "eazybusiness");
+        assert!(target.windows_auth);
+        assert!(target.sql_compress);
+        assert!(target.trust_server_certificate);
+
+        let mut job = BackupJobConfig {
+            id: "job-wawi".to_string(),
+            name: "WAWI Nightly".to_string(),
+            connection_id: "mssql-main".to_string(),
+            ..Default::default()
+        };
+        job.compression.custom_7z_switches = vec!["-m0=lzma2".to_string()];
+
+        let rt = RestoreMirrorTaskConfig {
+            id: "rt-1".to_string(),
+            name: "Standby Mirror".to_string(),
+            target_connection_id: "mssql-main".to_string(),
+            ..Default::default()
+        };
+
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&job),
+                std::slice::from_ref(&rt)
+            )
+            .is_ok()
+        );
+
+        // Error branches
+        let mut bad_srv = server.clone();
+        bad_srv.server_name.clear();
+        assert!(validate_multi_server_config(&bad_srv, &[], &[], &[]).is_err());
+
+        let dup_conns = vec![conn.clone(), conn.clone()];
+        assert!(validate_multi_server_config(&server, &dup_conns, &[], &[]).is_err());
+
+        let pg_no_user = DbmsConnectionConfig {
+            id: "pg-1".to_string(),
+            name: "PG".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            windows_auth: false,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        assert!(validate_multi_server_config(&server, &[pg_no_user], &[], &[]).is_err());
+
+        let mut bad_job = job.clone();
+        bad_job.connection_id = "missing-conn".to_string();
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[bad_job], &[])
+                .is_err()
+        );
+
+        let mut bad_lvl = job.clone();
+        bad_lvl.compression.level = 12;
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[bad_lvl], &[])
+                .is_err()
+        );
+
+        let mut bad_split = job.clone();
+        bad_split.compression.split_volume_mb = Some(0);
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[bad_split], &[])
+                .is_err()
+        );
+
+        let mut bad_sched = job.clone();
+        bad_sched.schedule.days_of_month = vec![32];
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[bad_sched], &[])
+                .is_err()
+        );
+
+        let mut bad_rt = rt.clone();
+        bad_rt.target_connection_id = "nope".to_string();
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[job], &[bad_rt])
+                .is_err()
+        );
+    }
+}
