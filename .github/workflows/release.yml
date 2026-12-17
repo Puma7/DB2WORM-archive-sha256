@@ -7,35 +7,36 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional version tag for dry-run packaging (e.g. v1.0.0-rc.1)"
+        description: "Optional version tag for dry-run packaging (e.g. v1.0.0-rc.2)"
         required: false
-        default: "v1.0.0-rc.1"
+        default: "v1.0.0-rc.2"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   GIT_DEFAULT_HASH: sha256
-  SEVENZIP_WIN_URL: https://github.com/ip7z/7zip/releases/download/24.09/7z2409-x64.msi
-  SEVENZIP_WIN_SHA256: ec6af1ea0367d16dde6639a89a080a524cebc4d4bedfe00ed0cac4b865a918d8
-  SEVENZIP_LINUX_URL: https://github.com/ip7z/7zip/releases/download/24.09/7z2409-linux-x64.tar.xz
-  SEVENZIP_LINUX_SHA256: 914c7e20ad5ef8e4d3cf08620ff8894b28fe11b7eb99809d6930870fbe48a281
+  SEVENZIP_VERSION: "26.06"
+  SEVENZIP_WIN_URL: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi
+  SEVENZIP_WIN_SHA256: 6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f
+  SEVENZIP_LINUX_URL: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz
+  SEVENZIP_LINUX_SHA256: 2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e
 
 jobs:
   build-windows:
     name: Package Windows MSI & ZIP
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Build release binaries
-        run: cargo build --release -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+        run: cargo build --release --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
 
-      - name: Download & SHA-256 verify official 7-Zip 24.09
+      - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-win, tmp-7z | Out-Null
@@ -44,7 +45,10 @@ jobs:
           if ($actual -ne $env:SEVENZIP_WIN_SHA256) {
             throw "7-Zip MSI SHA-256 mismatch! Expected $env:SEVENZIP_WIN_SHA256, got $actual"
           }
-          Start-Process msiexec.exe -Wait -ArgumentList "/a `"$PWD\tmp-7z\7z-x64.msi`" /qn TARGETDIR=`"$PWD\tmp-7z\extracted`""
+          $proc = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/a `"$PWD\tmp-7z\7z-x64.msi`" /qn TARGETDIR=`"$PWD\tmp-7z\extracted`""
+          if ($proc.ExitCode -ne 0) {
+            throw "msiexec administrative extraction failed with exit code $($proc.ExitCode)"
+          }
           $szExe = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.exe | Select-Object -First 1 -ExpandProperty FullName
           $szDll = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.dll | Select-Object -First 1 -ExpandProperty FullName
           if (-not $szExe -or -not $szDll) {
@@ -58,8 +62,13 @@ jobs:
 
       - name: Build Windows MSI with WiX Toolset v4 & portable ZIP
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "${{ inputs.tag }}" }
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$') {
+            throw "Invalid release tag format: '$tag'"
+          }
           $msiVer = ($tag -replace '^v', '' -replace '-.*$', '')
           if ($msiVer -notmatch '^\d+\.\d+\.\d+$') { $msiVer = "1.0.0" }
           dotnet tool update --global wix --version 4.0.5
@@ -72,7 +81,7 @@ jobs:
             -o "db2worm-$tag-windows-x64.msi"
           Compress-Archive -Path dist-win\* -DestinationPath "db2worm-$tag-windows-x64.zip"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-dist
           path: |
@@ -83,18 +92,24 @@ jobs:
     name: Package Linux TAR.GZ
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Build release binaries
-        run: cargo build --release -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+        run: cargo build --release --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
 
-      - name: Download & SHA-256 verify official 7-Zip 24.09 Linux binary
+      - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }} Linux binary
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then TAG="${{ inputs.tag }}"; fi
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then TAG="${INPUT_TAG}"; fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
           mkdir -p dist-linux tmp-7z
           curl -fsSL "${SEVENZIP_LINUX_URL}" -o tmp-7z/7z-linux.tar.xz
           echo "${SEVENZIP_LINUX_SHA256}  tmp-7z/7z-linux.tar.xz" | sha256sum -c -
@@ -105,7 +120,7 @@ jobs:
           chmod +x dist-linux/install.sh dist-linux/7zz
           tar -czf "db2worm-${TAG}-linux-x64.tar.gz" -C dist-linux .
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-dist
           path: db2worm-*-linux-x64.tar.gz
@@ -115,8 +130,10 @@ jobs:
     if: github.ref_type == 'tag'
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-files
           merge-multiple: true
@@ -126,7 +143,7 @@ jobs:
         run: sha256sum db2worm-* > SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

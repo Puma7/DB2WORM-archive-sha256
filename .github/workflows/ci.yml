@@ -10,6 +10,9 @@ env:
   CARGO_TERM_COLOR: always
   GIT_DEFAULT_HASH: sha256
 
+permissions:
+  contents: read
+
 jobs:
   check-and-test:
     name: Build, Lint & Test (${{ matrix.os }})
@@ -19,10 +22,10 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -51,10 +54,10 @@ jobs:
     name: Coverage Gate (>=95% core & logic)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain with llvm-tools
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: llvm-tools-preview
 
@@ -62,7 +65,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y 7zip
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
 
       - name: Enforce >= 95% line coverage on core, chain, storage, catalog, notify, watch, restore & scheduler modules
         # External network/socket/SCM entrypoints are tested via docker/docker-compose.test.yml.
@@ -94,13 +97,13 @@ jobs:
           - crate: db2worm-daemon
             files: "--file crates/db2worm-daemon/src/scheduler.rs --file crates/db2worm-daemon/src/config.rs"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@cargo-mutants
+        uses: taiki-e/install-action@c9e463e7e6cfa36ddea45a233b6383e7329f7747 # cargo-mutants
 
       - name: Run mutation tests on ${{ matrix.crate }}
         run: cargo mutants -p ${{ matrix.crate }} ${{ matrix.files }} --timeout 60
