@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [1.0.0-rc.1] - 2026-12-16
 
 ### Added
+- **Bilingual Showcase Documentation, Visual Assets & Governance (`README.md`, `README.de.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/`, `docs/assets/`, `db2worm-daemon`):**
+  - Added `/export/restore-tests.json` export endpoint in `db2wormd` so backup inventories (`CSV`), restore test proofs (`JSON`), and sanitized configs (`TOML`) are all exportable with 1 click.
+  - Added flagship English ([README.md](README.md)) and German ([README.de.md](README.de.md)) project pages with visual showcase assets (`docs/assets/hero-banner.jpg`, `architecture-overview.jpg`, `webui-preview.jpg`), CI/coverage/mutation badges, 4-level WORM hardware matrix, and finalized [docs/MASTERPLAN.md](docs/MASTERPLAN.md) covering all completed phases (0–6).
+  - Added bilingual [SECURITY.md](SECURITY.md) policy and structured GitHub Issue Forms (`.github/ISSUE_TEMPLATE/bug_report.yml`, `feature_request.yml`, `config.yml`) supporting the issues-only external contribution workflow.
 - **S3 Object Lock Full End-to-End Parity, PostgreSQL Restore & Continuous Watcher (`db2worm-storage`, `db2worm-archiver`, `db2worm-restore`, `db2worm-watch`, `db2worm-daemon`):**
   - Implemented paginated S3 `ListObjectsV2` (`delimiter=/`) + RFC 3986 SigV4 query signing + zero-dependency XML parsing in `S3ObjectLockBackend::list_dir`, verified end-to-end against an in-memory mock S3 Object Lock HTTP server (`PUT` Compliance headers, `HEAD` -> `WormProtectionLevel::Verified`, `403` delete block, `ListObjectsV2`, and SQLite-free manifest reconstruction).
   - Wired S3 Object Lock configuration (`s3_endpoint`, `s3_region`, `s3_bucket`, env-only access/secret keys) into `StorageTargetConfig`, `open_configured_storage()`, `db2wormd doctor`, the Web UI `/settings` form, and `db2worm-restore --s3-endpoint`.

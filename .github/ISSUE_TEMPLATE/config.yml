@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/Puma7/DB2WORM/security/advisories/new
+    about: Privately report a security vulnerability instead of opening a public issue.
+  - name: Architecture & Masterplan
+    url: https://github.com/Puma7/DB2WORM/blob/main/docs/MASTERPLAN.md
+    about: Read the full DB2WORM architecture, 6 security barriers, and roadmap.

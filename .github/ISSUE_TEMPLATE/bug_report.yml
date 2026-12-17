@@ -1,0 +1,49 @@
+name: Bug Report / Fehlerbericht
+description: Report a bug, unexpected behavior, or restore/WORM issue in DB2WORM (EN/DE)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Please redact any real passwords, tokens, or internal IPs before submitting.
+        *(Vielen Dank für deine Meldung! Bitte entferne echte Passwörter, Tokens und interne IPs vor dem Absenden.)*
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component / Betroffene Komponente
+      options:
+        - db2wormd (Daemon & Embedded Web UI)
+        - db2worm-watch (Independent NAS Watcher)
+        - db2worm-restore (Portable Disaster Recovery)
+        - MS SQL Adapter (db2worm-db-mssql)
+        - PostgreSQL Adapter (db2worm-db-postgres)
+        - Storage / WORM / SMB3 / S3 (db2worm-storage)
+        - Tailscale / Network Gate (db2worm-tailscale)
+        - Installer / Packaging (MSI / systemd / Docker)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DB2WORM Version & OS
+      placeholder: "e.g. 1.0.0-rc.1 on Windows Server 2022 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: operation_id
+    attributes:
+      label: Operation ID (ULID, if available)
+      placeholder: "e.g. 01J..."
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & how to reproduce / Beschreibung & Reproduktion
+      placeholder: Describe expected vs. actual behavior and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs or `db2wormd doctor --json` Output
+      render: text
