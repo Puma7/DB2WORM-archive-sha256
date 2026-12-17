@@ -1,36 +1,59 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="card">
-  <h2>{{ heading_history }}</h2>
-  <form method="get" action="/history" class="form-row">
+  <div class="card-header">
+    <div>
+      <h2>{{ heading_history }}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Lückenloses Audit-Protokoll aller Sicherungen, Verbindungstests, WORM-Prüfungen und Konfigurationsänderungen.{% else %}Chronological audit log of all backups, connection checks, WORM probes, and configuration changes.{% endif %}
+      </div>
+    </div>
+    <div class="toolbar-right">
+      <a class="btn btn-secondary btn-sm" href="/export/backups.csv" data-tip="{% if is_de %}Alle aktiven Sicherungen als CSV-Tabelle herunterladen{% else %}Download all active backups as CSV{% endif %}">Export CSV</a>
+      <a class="btn btn-secondary btn-sm" href="/export/restore-tests.json" data-tip="{% if is_de %}Protokoll aller Restore-Tests als JSON exportieren{% else %}Export restore test history as JSON{% endif %}">Restore JSON</a>
+      <a class="btn btn-secondary btn-sm" href="/export/config.toml" data-tip="{% if is_de %}Bereinigte Konfiguration (ohne Passwörter) als TOML exportieren{% else %}Export sanitized configuration (no passwords) as TOML{% endif %}">Config TOML</a>
+    </div>
+  </div>
+
+  <form method="get" action="/history" class="toolbar">
     <input type="hidden" name="lang" value="{{ lang }}" />
     <input type="hidden" name="theme" value="{{ theme }}" />
-    <input name="q" value="{{ search_query }}" placeholder="Search operation_id, action, detail..." style="min-width: 280px;" />
-    <button type="submit">{{ btn_search }}</button>
-    <a href="/export/backups.csv" style="margin-left:auto;">Export CSV</a>
-    <a href="/export/restore-tests.json">Export Restore JSON</a>
-    <a href="/export/config.toml">Export Config TOML</a>
+    <div class="toolbar-grow">
+      <input name="q" value="{{ search_query }}" placeholder="{% if is_de %}Nach Operation-ID, Aktion oder Detail suchen…{% else %}Search operation_id, action, detail…{% endif %}" />
+    </div>
+    <button type="submit" data-tip="{% if is_de %}Ereignisliste nach Suchbegriff filtern{% else %}Filter events by search query{% endif %}">{{ btn_search }}</button>
+    {% if !search_query.is_empty() %}
+    <a class="btn btn-secondary" href="/history?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Zurücksetzen{% else %}Clear{% endif %}</a>
+    {% endif %}
   </form>
 
   {% if events.is_empty() %}
     <p class="muted">{{ empty_events }}</p>
   {% else %}
-  <table>
-    <thead>
-      <tr><th>Time (UTC)</th><th>Operation ID</th><th>Action</th><th>Outcome</th><th>Detail</th></tr>
-    </thead>
-    <tbody>
-      {% for ev in events %}
-      <tr>
-        <td>{{ ev.time_utc }}</td>
-        <td><code>{{ ev.operation_id }}</code></td>
-        <td>{{ ev.action }}</td>
-        <td><span class="badge">{{ ev.outcome }}</span></td>
-        <td>{{ ev.detail }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>{% if is_de %}Zeitpunkt (UTC){% else %}Time (UTC){% endif %}</th>
+          <th>Operation ID</th>
+          <th>{% if is_de %}Aktion{% else %}Action{% endif %}</th>
+          <th>{% if is_de %}Status{% else %}Outcome{% endif %}</th>
+          <th>{% if is_de %}Details{% else %}Detail{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ev in events %}
+        <tr>
+          <td class="cell-nowrap">{{ ev.time_utc }}</td>
+          <td class="cell-mono cell-nowrap">{{ ev.operation_id }}</td>
+          <td class="cell-nowrap"><code>{{ ev.action }}</code></td>
+          <td class="cell-nowrap"><span class="badge {{ ev.outcome_badge_class }}">{{ ev.outcome }}</span></td>
+          <td class="cell-detail">{{ ev.detail }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
   {% endif %}
 </div>
 {% endblock %}

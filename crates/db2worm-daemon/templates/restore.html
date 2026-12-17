@@ -1,44 +1,368 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="card">
-  <h2>{{ heading_restore }}</h2>
-  <form method="get" action="/restore" class="form-row">
+  <div class="card-header">
+    <div>
+      <h2>{{ heading_restore }}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Wähle eine vorhandene Datenbank und einen echten Sicherungspunkt aus der Liste oder direkt auf dem Zeitstrahl.{% else %}Choose a backed-up database and select a real available recovery point from the list or clickable timeline.{% endif %}
+      </div>
+    </div>
+    {% if has_backups %}
+    <span class="badge badge-ok">
+      {% if is_de %}Verfügbar: {{ earliest_utc }} → {{ latest_utc }}{% else %}Available: {{ earliest_utc }} → {{ latest_utc }}{% endif %}
+    </span>
+    {% endif %}
+  </div>
+
+  {% if available_databases.is_empty() %}
+  <div class="alert alert-info">
+    <div>
+      {% if is_de %}Noch keine Datenbanken im Katalog vorhanden. Starte zuerst eine Sicherung oder rekonstruiere den Katalog vom NAS unter Einstellungen.{% else %}No databases recorded in the catalog yet. Run your first backup or reconstruct the catalog from NAS under Settings.{% endif %}
+    </div>
+    <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Zu den Einstellungen →{% else %}Open Settings →{% endif %}</a>
+  </div>
+  {% else %}
+  <form id="restore-form" method="get" action="/restore">
     <input type="hidden" name="lang" value="{{ lang }}" />
     <input type="hidden" name="theme" value="{{ theme }}" />
-    <div class="form-group">
-      <label for="db">Database</label>
-      <input id="db" name="db" value="{{ selected_db }}" placeholder="eazybusiness" />
+    <div class="field-grid-2">
+      <div class="field">
+        <label class="field-label" for="db">
+          {% if is_de %}Datenbank auswählen{% else %}Select Database{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zeigt alle Datenbanken aus dem lokalen Katalog und deiner Konfiguration inklusive Anzahl vorhandener Sicherungen.{% else %}Lists all databases in the catalog and configuration with available backup counts.{% endif %}">?</span>
+        </label>
+        <select id="db" name="db" onchange="document.getElementById('stop_at_select').value=''; this.form.submit();">
+          {% for opt in available_databases %}
+          <option value="{{ opt.name }}"{% if opt.selected %} selected{% endif %}>
+            {{ opt.name }} ({{ opt.engine }} · {% if opt.backup_count > 0 %}{{ opt.backup_count }} {% if is_de %}Backups, bis{% else %}backups, until{% endif %} {{ opt.recoverable_until }}{% else %}{% if is_de %}noch keine Backups{% else %}no backups yet{% endif %}{% endif %})
+          </option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="stop_at_select">
+          {% if is_de %}Wiederherstellungspunkt (vorhandene Sicherungen){% else %}Recovery Point (Available Backups){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle einen real existierenden FULL-, DIFF- oder LOG-Zeitpunkt. 'Neuester intakter Stand' wählt automatisch den aktuellsten vollständig prüfbaren Stand.{% else %}Pick an actual recorded FULL, DIFF, or LOG backup timestamp. 'Latest intact point' automatically selects the newest verifiable recovery point.{% endif %}">?</span>
+        </label>
+        <select id="stop_at_select" name="stop_at" onchange="this.form.submit();">
+          <option value=""{% if stop_at.is_empty() %} selected{% endif %}>
+            {% if is_de %}Neuester intakter Stand{% else %}Latest intact recovery point{% endif %}{% if !latest_utc.is_empty() %} ({{ latest_utc }}){% endif %}
+          </option>
+          {% for pt in recovery_points %}
+          <option value="{{ pt.timestamp_rfc3339 }}"{% if pt.selected %} selected{% endif %}>{{ pt.display_label }}</option>
+          {% endfor %}
+        </select>
+      </div>
     </div>
-    <div class="form-group">
-      <label for="stop_at">Point in Time (UTC, optional)</label>
-      <input id="stop_at" name="stop_at" value="{{ stop_at }}" placeholder="2026-12-16T13:42:00Z" />
+
+    {% if !timeline_points.is_empty() %}
+    <div class="sub-panel">
+      <div class="sub-panel-title">
+        <span>
+          {% if is_de %}Interaktiver Zeitstrahl (Klick wählt Zeitpunkt){% else %}Interactive Recovery Timeline (Click any point){% endif %}
+        </span>
+        <span class="small muted">
+          <span style="color:#2563eb;">●</span> FULL &nbsp;
+          <span style="color:#d97706;">●</span> DIFF &nbsp;
+          <span style="color:#16a34a;">●</span> LOG
+        </span>
+      </div>
+      <div class="timeline-track">
+        <a class="tl-node {% if stop_at.is_empty() %}selected{% endif %}" href="/restore?db={{ selected_db }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Neuesten vollständig wiederherstellbaren Stand wählen{% else %}Select latest intact recovery point{% endif %}">
+          {% if is_de %}★ Neuester Stand{% else %}★ Latest{% endif %}
+        </a>
+        {% for pt in timeline_points %}
+        <a class="tl-node {{ pt.kind_class }} {% if pt.selected %}selected{% endif %}" href="/restore?db={{ selected_db }}&stop_at={{ pt.timestamp_rfc3339 }}&lang={{ lang }}&theme={{ theme }}" data-tip="{{ pt.display_label }}">
+          <span class="tl-dot"></span>
+          <span>{{ pt.kind }}</span>
+          <span class="small">{{ pt.short_time }}</span>
+        </a>
+        {% endfor %}
+      </div>
     </div>
-    <button type="submit">{{ btn_calculate }}</button>
+    {% endif %}
+
+    {% if !is_postgres && has_backups %}
+    <details style="margin-top:12px;">
+      <summary class="small muted" style="cursor:pointer; font-weight:600;">
+        {% if is_de %}Erweitert: Sekundengenauer STOPAT-Zeitpunkt innerhalb des LOG-Fensters (optional){% else %}Advanced: Exact-second STOPAT timestamp within the LOG window (optional){% endif %}
+      </summary>
+      <div class="sub-panel">
+        <div class="field-grid-2">
+          <div class="field">
+            <label class="field-label" for="stop_at_custom">
+              {% if is_de %}Genauer Zeitpunkt (UTC, RFC3339){% else %}Exact Point in Time (UTC, RFC3339){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nur für MS SQL Point-in-Time Recovery zwischen zwei Transaktionsprotokollen nötig (z. B. 1 Minute vor versehentlichem DELETE).{% else %}Only needed for MS SQL second-accurate recovery between two transaction log backups (e.g., 1 minute before an accidental DELETE).{% endif %}">?</span>
+            </label>
+            <input id="stop_at_custom" type="text" value="{{ stop_at }}" placeholder="2026-12-17T13:42:00Z" />
+          </div>
+          <div class="field" style="justify-content:flex-end;">
+            <button type="button" class="btn-secondary" onclick="applyCustomStopAt()">
+              {% if is_de %}Mit diesem Zeitpunkt berechnen{% else %}Calculate with exact timestamp{% endif %}
+            </button>
+          </div>
+        </div>
+      </div>
+    </details>
+    {% endif %}
+
+    <div class="btn-row">
+      <button type="submit" data-tip="{% if is_de %}Berechnet die minimale, lückenlose Backup-Kette und generiert das Wiederherstellungsskript{% else %}Computes the verified minimal backup chain and renders the restore script{% endif %}">{{ btn_calculate }}</button>
+    </div>
   </form>
+  {% endif %}
 
   {% if !plan_error.is_empty() %}
-    <p class="badge badge-err">{{ plan_error }}</p>
+    <div class="alert alert-err" style="margin-top:16px;">
+      <strong>{{ plan_error }}</strong>
+    </div>
   {% endif %}
 
   {% if !plan_steps.is_empty() %}
-    <h3>{{ heading_chain }} ({{ plan_steps.len() }} files, covered until {{ covered_until }})</h3>
+  <div style="margin-top:20px;">
+    <div class="card-header">
+      <div>
+        <h3>{{ heading_chain }} ({{ plan_steps.len() }} {% if is_de %}Dateien, abgedeckt bis{% else %}files, covered until{% endif %} {{ covered_until }})</h3>
+      </div>
+      <span class="badge badge-ok">{% if is_de %}Kette vollständig{% else %}Chain Intact{% endif %}</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>{% if is_de %}Typ{% else %}Type{% endif %}</th>
+            <th>{% if is_de %}Abgeschlossen (UTC){% else %}Finished (UTC){% endif %}</th>
+            <th>{% if is_de %}Archivdatei{% else %}Archive{% endif %}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for step in plan_steps %}
+          <tr>
+            <td class="cell-nowrap">{{ loop.index }}</td>
+            <td class="cell-nowrap"><span class="badge badge-info">{{ step.kind }}</span></td>
+            <td class="cell-nowrap">{{ step.finished_utc }}</td>
+            <td class="cell-mono">{{ step.archive }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card-header" style="margin-top:20px;">
+      <h3>{% if is_de %}Wiederherstellungsskript-Vorschau (_RestoreTest){% else %}Restore Script Preview (_RestoreTest){% endif %}</h3>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="copyRestoreScript(this)" data-tip="{% if is_de %}Generiertes Skript in die Zwischenablage kopieren{% else %}Copy generated restore script to clipboard{% endif %}">
+        {% if is_de %}Skript kopieren{% else %}Copy Script{% endif %}
+      </button>
+    </div>
+    <pre id="restore-script-preview">{{ sql_preview }}</pre>
+  </div>
+  {% endif %}
+</div>
+
+<!-- AUTOMATED RESTORE / WARM-STANDBY MIRROR TASKS -->
+<div class="card" id="section-standby">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Automatisierte Restore- &amp; Warm-Standby-Mirror-Tasks{% else %}Automated Restore &amp; Warm-Standby Mirror Tasks{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Stellt neue Backups direkt aus dem WORM-Speicher auf einer anderen Datenbank oder einem Standby-/Mirror-Server wieder her — für sofortige Ausfallsicherheit (<code>NORECOVERY</code>, <code>STANDBY</code> oder <code>RECOVERY</code>).{% else %}Automatically restores newly created WORM backups onto a secondary database or mirror DBMS server so your failover target stays permanently warm (<code>NORECOVERY</code>, <code>STANDBY</code>, or <code>RECOVERY</code>).{% endif %}
+      </div>
+    </div>
+    <span class="badge badge-info">{{ restore_tasks.len() }} {% if is_de %}Tasks{% else %}tasks{% endif %}</span>
+  </div>
+
+  {% if !status_message.is_empty() %}
+  <div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}">
+    <strong>{{ status_message }}</strong>
+  </div>
+  {% endif %}
+
+  {% if !restore_tasks.is_empty() %}
+  <div class="table-wrap" style="margin-bottom:16px;">
     <table>
       <thead>
-        <tr><th>#</th><th>Type</th><th>Finished (UTC)</th><th>Archive</th></tr>
+        <tr>
+          <th>Task</th>
+          <th>{% if is_de %}Quelle (WORM / DB){% else %}Source (WORM / DB){% endif %}</th>
+          <th>{% if is_de %}Ziel-Server &amp; Ziel-DB{% else %}Target Mirror &amp; DB{% endif %}</th>
+          <th>{% if is_de %}Modus &amp; Auslöser{% else %}Mode &amp; Trigger{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
       </thead>
       <tbody>
-        {% for step in plan_steps %}
+        {% for t in restore_tasks %}
         <tr>
-          <td>{{ loop.index }}</td>
-          <td>{{ step.kind }}</td>
-          <td>{{ step.finished_utc }}</td>
-          <td><code>{{ step.archive }}</code></td>
+          <td>
+            <strong>{{ t.name }}</strong>
+            <div><span class="badge {% if t.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if t.enabled %}{% if is_de %}Aktiv{% else %}Active{% endif %}{% else %}{% if is_de %}Pausiert{% else %}Paused{% endif %}{% endif %}</span></div>
+          </td>
+          <td class="cell-wrap">
+            <div><code>{{ t.source_worm_subdir }}</code> · <strong>{{ t.source_database }}</strong></div>
+            {% if !t.source_job_id.is_empty() %}<div class="small muted">Job: {{ t.source_job_id }}</div>{% endif %}
+          </td>
+          <td class="cell-wrap">
+            <div><strong>{{ t.target_connection_name }}</strong></div>
+            <div class="small muted">DB: {% if t.target_database_name.is_empty() %}{{ t.source_database }}{% else %}{{ t.target_database_name }}{% endif %}</div>
+          </td>
+          <td class="cell-nowrap">
+            <span class="badge badge-info">{{ t.restore_mode }}</span>
+            <div class="small muted" style="margin-top:4px;">
+              {% if t.run_after_backup %}{% if is_de %}Nach Backup{% else %}After backup{% endif %}{% endif %}
+              {% if t.poll_interval_minutes > 0 %} · Poll /{{ t.poll_interval_minutes }}m{% endif %}
+            </div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="previewStandbyTask('{{ t.id }}', this)" data-tip="{% if is_de %}Berechnet die aktuelle WORM-Kette und zeigt das fertige Mirror-Restore-Skript{% else %}Computes the live WORM chain and previews the exact standby restore script{% endif %}">
+                {% if is_de %}Plan prüfen{% else %}Preview Plan{% endif %}
+              </button>
+              <form method="post" action="/restore/tasks/delete" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ t.id }}" />
+                <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Entfernen{% else %}Delete{% endif %}</button>
+              </form>
+            </div>
+          </td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
-    <h3>Restore Script Preview (_RestoreTest)</h3>
-    <pre>{{ sql_preview }}</pre>
+  </div>
+  <div id="standby-preview-box" class="inline-result" style="margin-bottom:16px;" role="status"></div>
+  <pre id="standby-preview-script" class="hidden"></pre>
   {% endif %}
+
+  <div class="sub-panel">
+    <div class="sub-panel-title"><span>{% if is_de %}Neuen Restore- / Mirror-Task anlegen{% else %}Add Restore / Warm-Standby Mirror Task{% endif %}</span></div>
+    <form method="post" action="/restore/tasks/save">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="rt_name">{% if is_de %}Task-Name{% else %}Task Name{% endif %}</label>
+          <input id="rt_name" type="text" name="name" required placeholder="{% if is_de %}ERP Standby Mirror{% else %}ERP Standby Mirror{% endif %}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="rt_source_job">
+            {% if is_de %}Quell-Backup-Job (optional){% else %}Source Backup Job (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Verknüpfe einen Backup-Job für sofortige Spiegelung nach dem Backup, oder lass das Feld leer, um einen WORM-Ordner direkt als Mirror-Server zu überwachen.{% else %}Link a backup job to trigger mirroring immediately after backups, or leave blank to watch a WORM folder directly from a standby server.{% endif %}">?</span>
+          </label>
+          <select id="rt_source_job" name="source_job_id">
+            <option value="">{% if is_de %}— Nur WORM-Ordner überwachen —{% else %}— Watch WORM folder directly —{% endif %}</option>
+            {% for j in jobs %}
+            <option value="{{ j.id }}">{{ j.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="rt_source_subdir">{% if is_de %}Quell-WORM-Ordner{% else %}Source WORM Subdirectory{% endif %}</label>
+          <input id="rt_source_subdir" type="text" name="source_worm_subdir" value="DB2WORM" placeholder="DB2WORM" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="rt_source_db">{% if is_de %}Quell-Datenbank (* = alle){% else %}Source Database (* = all){% endif %}</label>
+          <input id="rt_source_db" type="text" name="source_database" value="*" placeholder="eazybusiness oder *" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="rt_target_conn">
+            {% if is_de %}Ziel-DBMS-Verbindung (Mirror-Server){% else %}Target DBMS Connection (Mirror Server){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle die SQL-Server- oder PostgreSQL-Verbindung des Ziel-/Standby-Servers (anlegen unter Einstellungen).{% else %}Select the standby/mirror SQL Server or PostgreSQL connection configured under Settings.{% endif %}">?</span>
+          </label>
+          <select id="rt_target_conn" name="target_connection_id" required>
+            <option value="">{% if is_de %}— Ziel-Server wählen —{% else %}— Select target server —{% endif %}</option>
+            {% for c in connections %}
+            <option value="{{ c.id }}">{{ c.name }} ({{ c.engine }} · {{ c.endpoint }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="rt_target_db">{% if is_de %}Ziel-Datenbankname (optional){% else %}Target Database Name (optional){% endif %}</label>
+          <input id="rt_target_db" type="text" name="target_database_name" placeholder="{% if is_de %}Leer = gleicher Name wie Quelle{% else %}Blank = same name as source{% endif %}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="rt_mode">
+            {% if is_de %}Wiederherstellungsmodus{% else %}Restore Mode{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}NORECOVERY hält die Mirror-DB bereit für fortlaufende DIFF/LOG-Spiegelung; STANDBY erlaubt zusätzlich lesenden Zugriff; RECOVERY schaltet die Ziel-DB sofort online.{% else %}NORECOVERY keeps the mirror ready for continuous DIFF/LOG log shipping; STANDBY adds read-only access; RECOVERY brings the target online immediately.{% endif %}">?</span>
+          </label>
+          <select id="rt_mode" name="restore_mode">
+            <option value="no_recovery">WITH NORECOVERY (Warm-Standby Mirror)</option>
+            <option value="standby">WITH STANDBY (Read-Only Warm Mirror)</option>
+            <option value="recovery">WITH RECOVERY (Online Copy / Failover)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="rt_relocate">{% if is_de %}Ziel-Datenordner (WITH MOVE, optional){% else %}Relocate Data Dir (WITH MOVE, optional){% endif %}</label>
+          <input id="rt_relocate" type="text" name="relocate_data_dir" placeholder="D:\SQLData\Mirror" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="rt_poll">{% if is_de %}WORM-Polling-Intervall (Min., 0 = aus){% else %}WORM Poll Interval (min, 0 = off){% endif %}</label>
+          <input id="rt_poll" type="number" name="poll_interval_minutes" min="0" value="10" />
+        </div>
+      </div>
+
+      <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
+        <label class="check-row"><input type="checkbox" name="enabled" value="true" checked /> <span>{% if is_de %}Task aktiv{% else %}Task Enabled{% endif %}</span></label>
+        <label class="check-row"><input type="checkbox" name="run_after_backup" value="true" checked /> <span>{% if is_de %}Sofort nach neuem Backup ausführen{% else %}Run automatically after backup{% endif %}</span></label>
+        <label class="check-row"><input type="checkbox" name="overwrite_existing" value="true" checked /> <span>{% if is_de %}Bestehende Ziel-DB überschreiben (REPLACE){% else %}Overwrite existing target DB (REPLACE){% endif %}</span></label>
+      </div>
+
+      <div class="btn-row">
+        <button type="submit" class="btn-success">{% if is_de %}Restore-/Mirror-Task speichern{% else %}Save Restore / Mirror Task{% endif %}</button>
+      </div>
+    </form>
+  </div>
 </div>
+
+<script>
+  async function previewStandbyTask(taskId, btn) {
+    btn.disabled = true;
+    const box = document.getElementById('standby-preview-box');
+    const pre = document.getElementById('standby-preview-script');
+    box.className = 'inline-result show info';
+    box.textContent = '{% if is_de %}Berechne Standby-Restore-Plan…{% else %}Computing standby mirror plan…{% endif %}';
+    try {
+      const resp = await fetch('/api/restore/tasks/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': '{{ csrf_token }}' },
+        body: JSON.stringify({ csrf_token: '{{ csrf_token }}', task_id: taskId })
+      });
+      const data = await resp.json();
+      if (!data.ok || !data.plan) {
+        box.className = 'inline-result show err';
+        box.textContent = data.error || 'Preview failed';
+        pre.classList.add('hidden');
+        return;
+      }
+      box.className = 'inline-result show ok';
+      box.textContent = data.plan.task_name + ': ' + data.plan.source_database + ' → ' + data.plan.target_database + ' (' + data.plan.step_count + ' step(s), covered until ' + data.plan.covered_until_utc + ', op=' + data.operation_id + ')';
+      pre.textContent = data.plan.script_preview;
+      pre.classList.remove('hidden');
+    } catch (e) {
+      box.className = 'inline-result show err';
+      box.textContent = String(e);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  function applyCustomStopAt() {
+    const db = document.getElementById('db')?.value || '';
+    const custom = (document.getElementById('stop_at_custom')?.value || '').trim();
+    const url = new URL(window.location.origin + '/restore');
+    url.searchParams.set('db', db);
+    if (custom) url.searchParams.set('stop_at', custom);
+    url.searchParams.set('lang', '{{ lang }}');
+    url.searchParams.set('theme', '{{ theme }}');
+    window.location.href = url.toString();
+  }
+  function copyRestoreScript(btn) {
+    const text = document.getElementById('restore-script-preview')?.textContent || '';
+    if (!navigator.clipboard) return;
+    navigator.clipboard.writeText(text).then(function () {
+      const orig = btn.textContent;
+      btn.textContent = '{% if is_de %}✓ Kopiert{% else %}✓ Copied{% endif %}';
+      setTimeout(function () { btn.textContent = orig; }, 1600);
+    });
+  }
+</script>
 {% endblock %}

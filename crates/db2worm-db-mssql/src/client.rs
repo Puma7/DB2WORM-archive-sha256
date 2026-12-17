@@ -62,6 +62,32 @@ pub struct ForeignBackupRecord {
     pub is_copy_only: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlCompressionArg {
+    DoNotCompress,
+    Compress,
+    ServerDefault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsSqlBackupOptions {
+    pub copy_only: bool,
+    pub compression: SqlCompressionArg,
+    pub checksum: bool,
+    pub verify_after_backup: bool,
+}
+
+impl Default for MsSqlBackupOptions {
+    fn default() -> Self {
+        Self {
+            copy_only: false,
+            compression: SqlCompressionArg::DoNotCompress,
+            checksum: true,
+            verify_after_backup: true,
+        }
+    }
+}
+
 pub struct MsSqlClient {
     inner: Client<Compat<TcpStream>>,
     metadata_timeout: Duration,
@@ -386,20 +412,53 @@ impl MsSqlClient {
         copy_only: bool,
         compress: bool,
     ) -> Result<BackupHeaderInfo, MsSqlError> {
+        self.backup_with_options(
+            database_name,
+            kind,
+            target_file_path,
+            MsSqlBackupOptions {
+                copy_only,
+                compression: if compress {
+                    SqlCompressionArg::Compress
+                } else {
+                    SqlCompressionArg::DoNotCompress
+                },
+                checksum: true,
+                verify_after_backup: true,
+            },
+        )
+        .await
+    }
+
+    /// Executes native SQL Server `BACKUP` with full job options (`CHECKSUM`, `VERIFYONLY`, `COPY_ONLY`,
+    /// and tri-state SQL Server backup compression: `DoNotCompress` / `Compress` / `ServerDefault`).
+    pub async fn backup_with_options(
+        &mut self,
+        database_name: &str,
+        kind: BackupKind,
+        target_file_path: &str,
+        opts: MsSqlBackupOptions,
+    ) -> Result<BackupHeaderInfo, MsSqlError> {
         let quoted_db = quote_ident(database_name)?;
         let quoted_path = quote_literal(target_file_path)?;
 
-        let mut options = vec!["CHECKSUM", "FORMAT", "INIT", "STATS = 10"];
+        let mut options = Vec::new();
+        if opts.checksum {
+            options.push("CHECKSUM");
+        }
+        options.push("FORMAT");
+        options.push("INIT");
+        options.push("STATS = 10");
         if kind == BackupKind::Diff {
             options.push("DIFFERENTIAL");
         }
-        if copy_only && kind != BackupKind::Diff {
+        if opts.copy_only && kind != BackupKind::Diff {
             options.push("COPY_ONLY");
         }
-        if compress {
-            options.push("COMPRESSION");
-        } else {
-            options.push("NO_COMPRESSION");
+        match opts.compression {
+            SqlCompressionArg::Compress => options.push("COMPRESSION"),
+            SqlCompressionArg::DoNotCompress => options.push("NO_COMPRESSION"),
+            SqlCompressionArg::ServerDefault => {}
         }
 
         let backup_verb = match kind {
@@ -415,8 +474,9 @@ impl MsSqlClient {
             db = database_name,
             kind = kind.as_str(),
             target = target_file_path,
-            copy_only,
-            compress,
+            copy_only = opts.copy_only,
+            compression = ?opts.compression,
+            checksum = opts.checksum,
             "Executing native SQL Server backup"
         );
         let b_timeout_secs = self.backup_timeout.as_secs();
@@ -433,20 +493,26 @@ impl MsSqlClient {
             timeout_secs: b_timeout_secs,
         })??;
 
-        let verify_sql = format!("RESTORE VERIFYONLY FROM DISK = {quoted_path} WITH CHECKSUM;");
-        info!(target = target_file_path, "Running RESTORE VERIFYONLY");
-        tokio::time::timeout(self.backup_timeout, async {
-            self.inner
-                .simple_query(&verify_sql)
-                .await?
-                .into_results()
-                .await
-        })
-        .await
-        .map_err(|_| MsSqlError::Timeout {
-            operation: format!("RESTORE VERIFYONLY {database_name}"),
-            timeout_secs: b_timeout_secs,
-        })??;
+        if opts.verify_after_backup {
+            let verify_sql = if opts.checksum {
+                format!("RESTORE VERIFYONLY FROM DISK = {quoted_path} WITH CHECKSUM;")
+            } else {
+                format!("RESTORE VERIFYONLY FROM DISK = {quoted_path};")
+            };
+            info!(target = target_file_path, "Running RESTORE VERIFYONLY");
+            tokio::time::timeout(self.backup_timeout, async {
+                self.inner
+                    .simple_query(&verify_sql)
+                    .await?
+                    .into_results()
+                    .await
+            })
+            .await
+            .map_err(|_| MsSqlError::Timeout {
+                operation: format!("RESTORE VERIFYONLY {database_name}"),
+                timeout_secs: b_timeout_secs,
+            })??;
+        }
 
         let offset_mins = self.server_utc_offset_minutes().await.unwrap_or(0);
         let mut header = self
@@ -456,6 +522,20 @@ impl MsSqlClient {
             header.logical_files = self.read_backup_filelist(target_file_path).await?;
         }
         Ok(header)
+    }
+
+    /// Executes an operator-configured T-SQL script (custom Pre/Post hook or standby RESTORE batch).
+    pub async fn execute_sql_batch(&mut self, sql: &str) -> Result<(), MsSqlError> {
+        let timeout_secs = self.backup_timeout.as_secs();
+        tokio::time::timeout(self.backup_timeout, async {
+            self.inner.simple_query(sql).await?.into_results().await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "execute_sql_batch".to_string(),
+            timeout_secs,
+        })??;
+        Ok(())
     }
 
     /// Reads `RESTORE HEADERONLY` strictly by column name (version-independent across SQL 2019/2022/2025)

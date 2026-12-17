@@ -1,287 +1,1270 @@
 {% extends "base.html" %}
 {% block content %}
 {% if !status_message.is_empty() %}
-<div class="card" style="border-left: 4px solid {% if status_is_error %}#b91c1c{% else %}#15803d{% endif %};">
+<div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}">
   <strong>{{ status_message }}</strong>
 </div>
 {% endif %}
 
-<div class="card">
-  <h2>{{ heading_settings }}</h2>
-  <form method="post" action="/settings/save">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="grid">
-      <div>
-        <label>Language<br>
-          <select name="locale">
-            <option value="en"{% if cfg_locale == "en" %} selected{% endif %}>English (en)</option>
-            <option value="de"{% if cfg_locale == "de" %} selected{% endif %}>Deutsch (de)</option>
-          </select>
-        </label>
-      </div>
-      <div>
-        <label>Theme<br>
-          <select name="theme">
-            <option value="light"{% if cfg_theme == "light" %} selected{% endif %}>Light</option>
-            <option value="dark"{% if cfg_theme == "dark" %} selected{% endif %}>Dark</option>
-          </select>
-        </label>
-      </div>
-      <div>
-        <label>Operating Mode<br>
-          <select name="mode">
-            <option value="test"{% if cfg_mode == "test" %} selected{% endif %}>Test (COPY_ONLY FULL)</option>
-            <option value="production"{% if cfg_mode == "production" %} selected{% endif %}>Production (FULL + DIFF + LOG)</option>
-          </select>
-        </label>
-      </div>
-      <div>
-        <label>NAS Quota (GB)<br>
-          <input type="number" name="quota_gb" min="1" value="{{ cfg_quota_gb }}">
-        </label>
-      </div>
-      <div>
-        <label>Retention (Days)<br>
-          <input type="number" name="retention_days" min="1" value="{{ cfg_retention_days }}">
-        </label>
-      </div>
-      <div>
-        <label>WORM Lock (Days)<br>
-          <input type="number" name="worm_lock_days" min="0" value="{{ cfg_worm_lock_days }}">
-        </label>
-      </div>
-      <div>
-        <label>FULL Hour (UTC)<br>
-          <input type="number" name="full_hour_utc" min="0" max="23" value="{{ cfg_full_hour_utc }}">
-        </label>
-      </div>
-      <div>
-        <label>FULL Minute (UTC)<br>
-          <input type="number" name="full_minute_utc" min="0" max="59" value="{{ cfg_full_minute_utc }}">
-        </label>
-      </div>
-      <div>
-        <label>LOG Interval (min)<br>
-          <input type="number" name="log_interval_minutes" min="1" max="60" value="{{ cfg_log_interval_minutes }}">
-        </label>
-      </div>
-      <div>
-        <label>Network Profile<br>
-          <select name="network_profile">
-            <option value="tailscale_strict"{% if cfg_network_profile == "tailscale_strict" %} selected{% endif %}>Tailscale Strict (100.64/10)</option>
-            <option value="offline_lan"{% if cfg_network_profile == "offline_lan" %} selected{% endif %}>Air-Gapped Offline LAN</option>
-          </select>
-        </label>
-      </div>
-      <div>
-        <label>Tailscale Target IP<br>
-          <input type="text" name="tailscale_target_ip" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.0.10">
-        </label>
-      </div>
-      <div>
-        <label>Storage Vendor Profile<br>
-          <select name="vendor_profile">
-            <option value="synology_write_once"{% if cfg_vendor_profile == "synology_write_once" %} selected{% endif %}>Synology DSM WriteOnce (WORM)</option>
-            <option value="s3_object_lock"{% if cfg_vendor_profile == "s3_object_lock" %} selected{% endif %}>S3 Object Lock (Compliance)</option>
-            <option value="ubiquiti_unifi_enas"{% if cfg_vendor_profile == "ubiquiti_unifi_enas" %} selected{% endif %}>Ubiquiti UniFi ENAS (WORM)</option>
-            <option value="ubiquiti_unifi_unas"{% if cfg_vendor_profile == "ubiquiti_unifi_unas" %} selected{% endif %}>Ubiquiti UniFi UNAS (Snapshots)</option>
-            <option value="truenas"{% if cfg_vendor_profile == "truenas" %} selected{% endif %}>TrueNAS (ZFS Snapshots)</option>
-            <option value="generic_smb"{% if cfg_vendor_profile == "generic_smb" %} selected{% endif %}>Generic SMB3 NAS</option>
-            <option value="local_usb_offline"{% if cfg_vendor_profile == "local_usb_offline" %} selected{% endif %}>Local / USB Offline Disk</option>
-          </select>
-        </label>
-      </div>
-      <div>
-        <label>Backup Subdirectory<br>
-          <input type="text" name="subdir" value="{{ cfg_subdir }}" placeholder="DB2WORM">
-        </label>
-      </div>
-      <div>
-        <label>SMB UNC Share (optional)<br>
-          <input type="text" name="smb_unc" value="{{ cfg_smb_unc }}" placeholder="\\100.64.0.10\sqlbackup">
-        </label>
-      </div>
-      <div>
-        <label>SMB Username (optional)<br>
-          <input type="text" name="smb_username" value="{{ cfg_smb_username }}" placeholder="sqlbackup">
-        </label>
-      </div>
-      <div>
-        <label>Local / Mounted Path (optional)<br>
-          <input type="text" name="local_path" value="{{ cfg_local_path }}" placeholder="/mnt/worm-backup">
-        </label>
-      </div>
-      <div>
-        <label>S3 Endpoint URL (optional)<br>
-          <input type="text" name="s3_endpoint" value="{{ cfg_s3_endpoint }}" placeholder="https://s3.eu-central-1.amazonaws.com">
-        </label>
-      </div>
-      <div>
-        <label>S3 Region (optional)<br>
-          <input type="text" name="s3_region" value="{{ cfg_s3_region }}" placeholder="eu-central-1">
-        </label>
-      </div>
-      <div>
-        <label>S3 Bucket (optional)<br>
-          <input type="text" name="s3_bucket" value="{{ cfg_s3_bucket }}" placeholder="db2worm-immutable">
-        </label>
-      </div>
-      <div>
-        <label>Alert Webhook URLs (one per line, optional)<br>
-          <textarea name="webhook_urls" rows="2" placeholder="https://hooks.example.com/...">{{ cfg_webhook_urls }}</textarea>
-        </label>
-      </div>
-      <div>
-        <label>Dead-Man's-Switch PING URL (optional)<br>
-          <input type="text" name="dead_man_switch_url" value="{{ cfg_dead_man_switch_url }}" placeholder="https://hc-ping.com/...">
-        </label>
+<div style="margin-bottom:14px;">
+  <h1 style="font-size:1.45rem;">{{ heading_settings }}</h1>
+</div>
+
+<div class="alert alert-info">
+  <div>
+    <strong>{% if is_de %}So funktioniert DB2WORM:{% else %}How DB2WORM works:{% endif %}</strong>
+    {% if is_de %}
+      DB2WORM löst nach deinem Zeitplan <strong>selbstständig</strong> native Sicherungen direkt auf Microsoft SQL Server (<code>BACKUP DATABASE</code> / <code>BACKUP LOG</code>) bzw. PostgreSQL (<code>pg_dump</code> / <code>pg_dumpall</code>) aus, prüft und verschlüsselt sie mit 7-Zip und überträgt sie atomar auf deinen WORM-Speicher. Es ist kein externes Backup-Tool erforderlich.
+    {% else %}
+      DB2WORM <strong>actively triggers</strong> native backups directly on Microsoft SQL Server (<code>BACKUP DATABASE</code> / <code>BACKUP LOG</code>) or PostgreSQL (<code>pg_dump</code> / <code>pg_dumpall</code>) on your schedule, verifies and encrypts them with 7-Zip, and uploads them atomically to your WORM storage. No external backup tool is needed.
+    {% endif %}
+  </div>
+</div>
+
+<div class="section-nav" aria-label="Settings Sections">
+  <a href="#section-server">{% if is_de %}Server, Health &amp; SMTP{% else %}Server, Health &amp; SMTP{% endif %}</a>
+  <a href="#section-connections">{% if is_de %}DBMS-Verbindungen{% else %}DBMS Connections{% endif %}</a>
+  <a href="#section-storage">1. {% if is_de %}Speicher &amp; WORM{% else %}Storage &amp; WORM{% endif %}</a>
+  <a href="#section-schedule">2. {% if is_de %}Zeitplan &amp; Aufbewahrung{% else %}Schedule &amp; Retention{% endif %}</a>
+  <a href="#section-alerts">3. {% if is_de %}Alarme &amp; Oberfläche{% else %}Alerts &amp; UI{% endif %}</a>
+  <a href="#section-worm-test">4. {% if is_de %}WORM-Schnelltest{% else %}WORM Quick Test{% endif %}</a>
+  <a href="#section-databases">5. {% if is_de %}Datenbanken{% else %}Databases{% endif %}</a>
+  <a href="#section-actions">6. {% if is_de %}Aktionen &amp; Umstellung{% else %}Actions &amp; Cutover{% endif %}</a>
+  <a href="#section-service">7. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
+</div>
+
+<!-- SERVER IDENTITY, HEALTH CHECKS & SMTP EMAIL -->
+<div class="card" id="section-server">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Server-Details, Health-Check &amp; E-Mail (SMTP){% else %}Server Identity, Health Checks &amp; Email (SMTP){% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Hostname, Zeitzone, lokale Festplatten-Warnung, Server-Down-Alarme sowie optionaler SMTP-Versand für Job-Bestätigungen &amp; Alarme.{% else %}Host name, timezone, local drive space alert threshold, server-down / DB health checks, and optional SMTP email delivery.{% endif %}
       </div>
     </div>
-    <p style="margin-top:0.75rem;">
-      <label>
-        <input type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %}>
-        7-Zip Recovery Key exported &amp; verified (required for encrypted Production mode)
-      </label>
-    </p>
-    <button type="submit">{{ btn_save }}</button>
+    <span class="badge {% if smtp_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+      {% if smtp_password_env_set %}✓ DB2WORM_SMTP_PASSWORD OK{% else %}{% if is_de %}DB2WORM_SMTP_PASSWORD optional{% else %}DB2WORM_SMTP_PASSWORD optional{% endif %}{% endif %}
+    </span>
+  </div>
+  <form method="post" action="/settings/server/save">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <div class="field-grid-3">
+      <div class="field">
+        <label class="field-label" for="server_name">{% if is_de %}Servername{% else %}Server Name{% endif %}</label>
+        <input id="server_name" type="text" name="server_name" value="{{ cfg_server_name }}" required />
+      </div>
+      <div class="field">
+        <label class="field-label" for="server_timezone">{% if is_de %}Zeitzone{% else %}Timezone{% endif %}</label>
+        <input id="server_timezone" type="text" name="timezone" value="{{ cfg_timezone }}" placeholder="Europe/Berlin / UTC" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="min_free_disk_gb">
+          {% if is_de %}Health-Check: Min. freier Speicher (GB){% else %}Health Check: Min Free Local Drive (GB){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Warnt auf der Server-Übersicht und im Health-Check, wenn der freie Speicher auf dem lokalen Laufwerk unter diesen Wert fällt.{% else %}Flags a warning on Server Overview &amp; Health Checks when free space on the local data drive drops below this threshold.{% endif %}">?</span>
+        </label>
+        <input id="min_free_disk_gb" type="number" name="min_free_disk_gb" min="0" value="{{ cfg_min_free_disk_gb }}" />
+      </div>
+    </div>
+    <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
+      <label class="check-row"><input type="checkbox" name="health_check_enabled" value="true"{% if cfg_health_check_enabled %} checked{% endif %} /> <span>{% if is_de %}Server-Health-Check aktiv (Laufwerk &amp; Parameter){% else %}Server Health Check Enabled (Local Drive &amp; DB Params){% endif %}</span></label>
+      <label class="check-row"><input type="checkbox" name="alert_on_server_down" value="true"{% if cfg_alert_on_server_down %} checked{% endif %} /> <span>{% if is_de %}Alarm bei Server-Ausfall{% else %}Alert if Server is Down{% endif %}</span></label>
+      <label class="check-row"><input type="checkbox" name="alert_on_db_health_error" value="true"{% if cfg_alert_on_db_health_error %} checked{% endif %} /> <span>{% if is_de %}Alarm bei Datenbank-Health-Fehler{% else %}Alert on Database Health Error{% endif %}</span></label>
+    </div>
+
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>{% if is_de %}E-Mail-Benachrichtigungen (SMTP, optional — Passwort via DB2WORM_SMTP_PASSWORD){% else %}Email Notifications (SMTP, optional — password via DB2WORM_SMTP_PASSWORD){% endif %}</span></div>
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="smtp_host">SMTP Host</label>
+          <input id="smtp_host" type="text" name="smtp_host" value="{{ cfg_smtp_host }}" placeholder="smtp.example.com" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_port">SMTP Port</label>
+          <input id="smtp_port" type="number" name="smtp_port" min="1" max="65535" value="{{ cfg_smtp_port }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_tls_mode">TLS</label>
+          <select id="smtp_tls_mode" name="smtp_tls_mode">
+            <option value="auto"{% if cfg_smtp_tls_mode == "auto" %} selected{% endif %}>Auto (465 Implicit / STARTTLS)</option>
+            <option value="start_tls"{% if cfg_smtp_tls_mode == "start_tls" %} selected{% endif %}>STARTTLS</option>
+            <option value="implicit_tls"{% if cfg_smtp_tls_mode == "implicit_tls" %} selected{% endif %}>Implicit TLS (SMTPS)</option>
+            <option value="none"{% if cfg_smtp_tls_mode == "none" %} selected{% endif %}>None (Plaintext LAN relay)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_username">{% if is_de %}SMTP-Benutzername{% else %}SMTP Username{% endif %}</label>
+          <input id="smtp_username" type="text" name="smtp_username" value="{{ cfg_smtp_username }}" placeholder="alerts@example.com" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_from">{% if is_de %}Absender (From){% else %}From Address{% endif %}</label>
+          <input id="smtp_from" type="text" name="smtp_from" value="{{ cfg_smtp_from }}" placeholder="db2worm@example.com" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smtp_to">{% if is_de %}Empfänger (kommagetrennt){% else %}Recipients (comma-separated){% endif %}</label>
+          <input id="smtp_to" type="text" name="smtp_to" value="{{ cfg_smtp_to }}" placeholder="admin@example.com, ops@example.com" />
+        </div>
+      </div>
+    </div>
+    <div class="btn-row">
+      <button type="submit">{% if is_de %}Server- &amp; SMTP-Einstellungen speichern{% else %}Save Server &amp; SMTP Settings{% endif %}</button>
+    </div>
   </form>
 </div>
 
-<div class="card">
-  <h3>{{ heading_databases }}</h3>
-  {% if configured_databases.is_empty() %}
-    <p class="muted">No database targets configured yet. Add an MS SQL or PostgreSQL database below.</p>
-  {% else %}
-  <table>
-    <thead>
-      <tr>
-        <th>Name</th>
-        <th>Engine</th>
-        <th>Host / Instance</th>
-        <th>Auth</th>
-        <th></th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for db in configured_databases %}
-      <tr>
-        <td><strong>{{ db.name }}</strong></td>
-        <td>{{ db.engine }}</td>
-        <td>{{ db.endpoint }}</td>
-        <td>{{ db.auth }}</td>
-        <td>
-          <form method="post" action="/settings/databases/remove" style="margin:0;">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <input type="hidden" name="name" value="{{ db.name }}">
-            <button type="submit">{{ btn_remove }}</button>
-          </form>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+<!-- DBMS CONNECTIONS MANAGER (MULTIPLE SQL SERVER / POSTGRESQL INSTANCES) -->
+<div class="card" id="section-connections">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Datenbank-Server-Verbindungen (DBMS Connections){% else %}Database Management System Connections{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Verwalte mehrere MS SQL Server- oder PostgreSQL-Instanzen auf diesem oder entfernten Servern (inkl. Encryption, Trust Certificate &amp; Live-Test) zur Auswahl in Backup-Jobs und Mirror-Tasks.{% else %}Manage multiple MS SQL Server or PostgreSQL instances (with Encryption, Trust Certificate &amp; live Test) for use in Backup Jobs and Restore/Mirror Tasks.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">{% if is_de %}+ Backup-Job erstellen →{% else %}+ Create Backup Job →{% endif %}</a>
+  </div>
+
+  {% if !connections.is_empty() %}
+  <div class="table-wrap" style="margin-bottom:16px;">
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Engine</th>
+          <th>Host / Instanz</th>
+          <th>{% if is_de %}Auth &amp; TLS{% else %}Auth &amp; TLS{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in connections %}
+        <tr>
+          <td><strong>{{ c.name }}</strong><div class="small muted mono">{{ c.id }}</div></td>
+          <td class="cell-nowrap"><span class="badge badge-info">{{ c.engine }}</span></td>
+          <td class="cell-mono">{{ c.endpoint }}</td>
+          <td>
+            <div class="small">{{ c.auth }}</div>
+            <div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
+              <span class="badge {% if c.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if c.secret_ready %}✓ Ready{% else %}Env missing{% endif %}</span>
+              {% if c.encrypt_connection %}<span class="badge badge-info">Encrypt</span>{% endif %}
+              {% if c.trust_server_certificate %}<span class="badge badge-warn">TrustCert</span>{% endif %}
+            </div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="testSavedConnection('{{ c.id }}', '{{ c.name }}', this)">{% if is_de %}Testen{% else %}Test{% endif %}</button>
+              <form method="post" action="/settings/connections/remove" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ c.id }}" />
+                <button type="submit" class="btn btn-danger btn-sm">{{ btn_remove }}</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div id="saved-conn-test-result" class="inline-result" style="margin-bottom:14px;" role="status"></div>
   {% endif %}
 
-  <form method="post" action="/settings/databases/add" style="margin-top:1rem;">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="grid">
-      <div>
-        <label>Database Name<br><input type="text" name="name" placeholder="eazybusiness" required></label>
-      </div>
-      <div>
-        <label>Engine<br>
-          <select name="engine">
+  <div class="sub-panel">
+    <div class="sub-panel-title"><span>{% if is_de %}Neue DBMS-Verbindung hinzufügen / bearbeiten{% else %}Add / Update DBMS Connection{% endif %}</span></div>
+    <form id="conn-editor-form" method="post" action="/settings/connections/save">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="conn_name">{% if is_de %}Verbindungsname{% else %}Connection Name{% endif %}</label>
+          <input id="conn_name" type="text" name="name" required placeholder="Local SQL Server (JTLWAWI)" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_engine">Engine</label>
+          <select id="conn_engine" name="engine">
             <option value="mssql">Microsoft SQL Server</option>
             <option value="postgresql">PostgreSQL</option>
           </select>
-        </label>
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_host">{% if is_de %}Servername / Host{% else %}Server Name / Host{% endif %}</label>
+          <input id="conn_host" type="text" name="host" value="127.0.0.1" required placeholder="localhost" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_port">{% if is_de %}Port (optional){% else %}Port (optional){% endif %}</label>
+          <input id="conn_port" type="number" name="port" min="1" max="65535" placeholder="1433 / 5432" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_instance">{% if is_de %}MS SQL Instanz (optional){% else %}MS SQL Instance (optional){% endif %}</label>
+          <input id="conn_instance" type="text" name="instance_name" placeholder="JTLWAWI" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_user">{% if is_de %}Benutzername{% else %}Username{% endif %}</label>
+          <input id="conn_user" type="text" name="username" placeholder="sa / postgres" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_pw_env">{% if is_de %}Passwort-Env-Variable{% else %}Password Env Var{% endif %}</label>
+          <input id="conn_pw_env" type="text" name="password_env" placeholder="DB2WORM_DB_PASSWORD" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_pw_once">{% if is_de %}Einmal-Passwort für Test (RAM){% else %}One-Time Test Password (RAM){% endif %}</label>
+          <input id="conn_pw_once" type="password" autocomplete="off" placeholder="{% if is_de %}Optional, nie gespeichert{% else %}Optional, never saved{% endif %}" />
+        </div>
       </div>
-      <div>
-        <label>Host<br><input type="text" name="host" value="127.0.0.1" required></label>
+      <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
+        <label class="check-row"><input id="conn_win_auth" type="checkbox" name="windows_auth" value="true" checked /> <span>Windows Integrated Auth (MS SQL SSPI)</span></label>
+        <label class="check-row"><input id="conn_encrypt" type="checkbox" name="encrypt_connection" value="true" checked /> <span>{% if is_de %}Verschlüsselte Verbindung (TLS Encryption){% else %}Encrypt Connection (TLS){% endif %}</span></label>
+        <label class="check-row"><input id="conn_trust" type="checkbox" name="trust_server_certificate" value="true" /> <span>Trust Server Certificate</span></label>
       </div>
-      <div>
-        <label>Port (optional)<br><input type="number" name="port" min="1" max="65535" placeholder="1433 / 5432"></label>
+      <div class="btn-row">
+        <button type="button" class="btn-secondary" onclick="testDraftConnectionEditor(this)">{% if is_de %}Verbindung testen{% else %}Test Connection{% endif %}</button>
+        <button type="submit" class="btn-success">{% if is_de %}Speichern &amp; Schließen{% else %}Save &amp; Close{% endif %}</button>
+        <button type="reset" class="btn-secondary">{% if is_de %}Zurücksetzen{% else %}Cancel / Reset{% endif %}</button>
       </div>
-      <div>
-        <label>MS SQL Instance (optional)<br><input type="text" name="instance_name" placeholder="WAWI"></label>
-      </div>
-      <div>
-        <label>Username (SQL / Postgres)<br><input type="text" name="username" placeholder="postgres"></label>
-      </div>
-      <div>
-        <label>Password Env Var (never plaintext)<br><input type="text" name="password_env" placeholder="DB2WORM_DB_PASSWORD"></label>
-      </div>
-    </div>
-    <p style="margin-top:0.5rem;">
-      <label><input type="checkbox" name="windows_auth" value="true" checked> Use Windows Integrated Auth (MS SQL SSPI)</label>
-    </p>
-    <button type="submit">{{ btn_add_db }}</button>
-  </form>
-</div>
-
-<div class="card">
-  <h3>{{ heading_actions }}</h3>
-  <div style="display:flex; gap:0.75rem; flex-wrap:wrap;">
-    <form method="post" action="/actions/backup-now">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit">{{ btn_backup_now }}</button>
-    </form>
-    <form method="post" action="/actions/restore-test">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit">{{ btn_restore_test }}</button>
-    </form>
-    <form method="post" action="/actions/reconstruct">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit">{{ btn_reconstruct }}</button>
+      <div id="conn-editor-test-result" class="inline-result" role="status"></div>
     </form>
   </div>
-  <hr style="margin:1rem 0; border:none; border-top:1px solid var(--border, #334155);">
-  <h4>{{ heading_test_upload }}</h4>
-  <p class="muted" style="margin-top:0.25rem;">{{ hint_test_upload }}</p>
-  <form method="post" action="/actions/test-upload" style="margin-top:0.5rem;">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="grid">
+</div>
+
+<form id="settings-form" method="post" action="/settings/save">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+  <input type="hidden" id="storage_type_input" name="storage_type" value="{{ active_storage_type }}" />
+
+  <!-- SECTION 1: STORAGE & WORM -->
+  <div class="card" id="section-storage">
+    <div class="card-header">
       <div>
-        <label>Test Note (optional)<br>
-          <input type="text" name="note" placeholder="PC -> WORM NAS test" maxlength="512">
-        </label>
+        <h2>1. {% if is_de %}Zielspeicher &amp; Netzwerk{% else %}Storage Target &amp; Network{% endif %}</h2>
+        <div class="card-subtitle">
+          {% if is_de %}Wähle dein NAS oder S3-Ziel und prüfe die Verbindung direkt vor dem Speichern.{% else %}Configure your NAS or S3 WORM target and verify connectivity live before saving.{% endif %}
+        </div>
       </div>
-      <div>
-        <label>One-Time SMB Password (optional, never saved)<br>
-          <input type="password" name="smb_password_once" autocomplete="off" placeholder="Uses DB2WORM_SMB_PASSWORD if blank">
+      <span class="badge {% if smb_password_env_set || s3_keys_env_set || active_storage_type == "local" %}badge-ok{% else %}badge-warn{% endif %}">
+        {% if active_storage_type == "local" %}
+          {% if is_de %}Lokaler Pfad aktiv{% else %}Local Path Active{% endif %}
+        {% else if active_storage_type == "s3" %}
+          {% if s3_keys_env_set %}✓ S3 Keys Env OK{% else %}{% if is_de %}S3 Env-Variablen fehlen{% else %}S3 Env Vars Missing{% endif %}{% endif %}
+        {% else %}
+          {% if smb_password_env_set %}✓ DB2WORM_SMB_PASSWORD OK{% else %}{% if is_de %}DB2WORM_SMB_PASSWORD nicht gesetzt{% else %}DB2WORM_SMB_PASSWORD not set{% endif %}{% endif %}
+        {% endif %}
+      </span>
+    </div>
+
+    <div class="type-tabs" role="tablist" aria-label="Storage Backend">
+      <button type="button" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-storage-tab="smb" onclick="selectStorageType('smb')" data-tip="{% if is_de %}Synology WriteOnce, UniFi ENAS, TrueNAS oder generische SMB3-Freigabe{% else %}Synology WriteOnce, UniFi ENAS, TrueNAS, or generic SMB3 share{% endif %}">
+        SMB / NAS Share
+      </button>
+      <button type="button" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-storage-tab="s3" onclick="selectStorageType('s3')" data-tip="{% if is_de %}S3-kompatibler Objektspeicher mit Object Lock (Compliance/Governance){% else %}S3-compatible object storage with Object Lock (Compliance/Governance){% endif %}">
+        S3 Object Lock
+      </button>
+      <button type="button" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-storage-tab="local" onclick="selectStorageType('local')" data-tip="{% if is_de %}Lokales Verzeichnis, eingehängtes Netzlaufwerk oder Offline-USB-Festplatte{% else %}Local directory, mounted network share, or offline USB disk{% endif %}">
+        {% if is_de %}Lokal / Gemountet{% else %}Local / Mounted{% endif %}
+      </button>
+    </div>
+
+    <div class="field-grid-2">
+      <div class="field">
+        <label class="field-label" for="vendor_profile">
+          {% if is_de %}Speicher-Herstellerprofil{% else %}Storage Vendor Profile{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Bestimmt die WORM-Einstufung und empfohlene Auto-Lock-Wartezeit (z. B. Synology WriteOnce 600s, S3 Object Lock sofort).{% else %}Controls honest WORM protection classification and recommended auto-lock grace period (e.g., Synology WriteOnce 600s, S3 Object Lock immediate).{% endif %}">?</span>
         </label>
+        <select id="vendor_profile" name="vendor_profile">
+          <option value="synology_write_once"{% if cfg_vendor_profile == "synology_write_once" %} selected{% endif %}>Synology DSM WriteOnce (WORM)</option>
+          <option value="s3_object_lock"{% if cfg_vendor_profile == "s3_object_lock" %} selected{% endif %}>S3 Object Lock (Compliance)</option>
+          <option value="ubiquiti_unifi_enas"{% if cfg_vendor_profile == "ubiquiti_unifi_enas" %} selected{% endif %}>Ubiquiti UniFi ENAS (WORM)</option>
+          <option value="ubiquiti_unifi_unas"{% if cfg_vendor_profile == "ubiquiti_unifi_unas" %} selected{% endif %}>Ubiquiti UniFi UNAS (Snapshots)</option>
+          <option value="truenas"{% if cfg_vendor_profile == "truenas" %} selected{% endif %}>TrueNAS (ZFS Snapshots)</option>
+          <option value="generic_smb"{% if cfg_vendor_profile == "generic_smb" %} selected{% endif %}>Generic SMB3 NAS</option>
+          <option value="local_usb_offline"{% if cfg_vendor_profile == "local_usb_offline" %} selected{% endif %}>Local / USB Offline Disk</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="subdir">
+          {% if is_de %}Backup-Unterordner{% else %}Backup Subdirectory{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Relativer Ordnername innerhalb der Freigabe/des Buckets (z. B. DB2WORM). Trennt DB2WORM sauber von anderen Tools.{% else %}Relative folder inside the share or bucket (e.g. DB2WORM) to keep DB2WORM archives cleanly isolated.{% endif %}">?</span>
+        </label>
+        <input id="subdir" type="text" name="subdir" value="{{ cfg_subdir }}" placeholder="DB2WORM" />
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="network_profile">
+          {% if is_de %}Netzwerkprofil{% else %}Network Profile{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}'Tailscale Strict' prüft vor jeder Verbindung, ob Tailscale aktiv ist und die Ziel-IP passt. Ohne Tailscale (lokales LAN) 'Air-Gapped Offline LAN' wählen.{% else %}'Tailscale Strict' verifies Tailscale tunnel & target IP before every transfer. Choose 'Air-Gapped Offline LAN' when testing without Tailscale.{% endif %}">?</span>
+        </label>
+        <select id="network_profile" name="network_profile">
+          <option value="tailscale_strict"{% if cfg_network_profile == "tailscale_strict" %} selected{% endif %}>Tailscale Strict (100.64/10)</option>
+          <option value="offline_lan"{% if cfg_network_profile == "offline_lan" %} selected{% endif %}>Air-Gapped Offline LAN</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="tailscale_target_ip">
+          {% if is_de %}Tailscale Ziel-IP{% else %}Tailscale Target IP{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Tailscale-IP (100.x.y.z) deines NAS. Muss bei 'Tailscale Strict' mit dem Host in SMB UNC / S3 Endpoint übereinstimmen.{% else %}Tailscale IP (100.x.y.z) of your NAS. Under 'Tailscale Strict' this must match the host in SMB UNC / S3 Endpoint.{% endif %}">?</span>
+        </label>
+        <input id="tailscale_target_ip" type="text" name="tailscale_target_ip" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.0.10" />
       </div>
     </div>
-    <div style="display:flex; gap:0.75rem; flex-wrap:wrap; margin-top:0.5rem;">
-      <button type="submit" formaction="/actions/test-upload">{{ btn_test_upload }}</button>
-      <button type="submit" formaction="/actions/worm-probe">{{ btn_worm_probe }}</button>
+
+    <!-- SMB Fields -->
+    <div id="panel-storage-smb" class="sub-panel {% if active_storage_type != "smb" %}hidden{% endif %}">
+      <div class="sub-panel-title">
+        <span>{% if is_de %}SMB3 / NAS-Zugangsdaten{% else %}SMB3 / NAS Credentials{% endif %}</span>
+        <span class="badge {% if smb_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+          {% if smb_password_env_set %}
+            {% if is_de %}✓ DB2WORM_SMB_PASSWORD im System gesetzt{% else %}✓ DB2WORM_SMB_PASSWORD set in environment{% endif %}
+          {% else %}
+            {% if is_de %}Für Dauerbetrieb: Umgebungsvariable DB2WORM_SMB_PASSWORD setzen{% else %}For unattended service: set DB2WORM_SMB_PASSWORD env var{% endif %}
+          {% endif %}
+        </span>
+      </div>
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="smb_unc">
+            SMB UNC Share
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Netzwerkpfad der Freigabe im Format \\IP-oder-Host\Freigabe (z. B. \\100.64.0.10\sqlbackup).{% else %}UNC path to your SMB3 share in format \\host-or-ip\share (e.g. \\100.64.0.10\sqlbackup).{% endif %}">?</span>
+          </label>
+          <input id="smb_unc" type="text" name="smb_unc" value="{{ cfg_smb_unc }}" placeholder="\\100.64.0.10\sqlbackup" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="smb_username">
+            {% if is_de %}SMB-Benutzername{% else %}SMB Username{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Dedizierter NAS-Benutzer mit Schreibrecht (ohne Löschrecht im WORM-Ordner), z. B. sqlbackup.{% else %}Dedicated NAS account with write access to the WORM share, e.g. sqlbackup.{% endif %}">?</span>
+          </label>
+          <input id="smb_username" type="text" name="smb_username" value="{{ cfg_smb_username }}" placeholder="sqlbackup" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="storage_smb_password_once">
+            {% if is_de %}SMB-Passwort (Einmal-Test, nur im RAM){% else %}SMB Password (One-Time Test, RAM only){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aus Sicherheitsgründen speichert DB2WORM keine Passwörter im Klartext in db2worm.toml. Gib hier optional dein Passwort für den sofortigen Verbindungstest & WORM-Test ein; für geplante Hintergrund-Backups setze DB2WORM_SMB_PASSWORD als System-/Dienst-Umgebungsvariable.{% else %}By design, DB2WORM never writes plaintext passwords into db2worm.toml. Enter your SMB password here for immediate connection & WORM testing; for unattended background backups set DB2WORM_SMB_PASSWORD as a service environment variable.{% endif %}">?</span>
+          </label>
+          <input id="storage_smb_password_once" type="password" autocomplete="off" placeholder="{% if is_de %}Leer lassen = nutzt DB2WORM_SMB_PASSWORD{% else %}Leave blank to use DB2WORM_SMB_PASSWORD{% endif %}" oninput="syncSmbTestPw(this.value)" />
+        </div>
+      </div>
+    </div>
+
+    <!-- S3 Fields -->
+    <div id="panel-storage-s3" class="sub-panel {% if active_storage_type != "s3" %}hidden{% endif %}">
+      <div class="sub-panel-title">
+        <span>S3 Object Lock</span>
+        <span class="badge {% if s3_keys_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+          {% if s3_keys_env_set %}
+            {% if is_de %}✓ DB2WORM_S3_ACCESS_KEY &amp; SECRET_KEY gesetzt{% else %}✓ DB2WORM_S3_ACCESS_KEY &amp; SECRET_KEY set{% endif %}
+          {% else %}
+            {% if is_de %}Bitte DB2WORM_S3_ACCESS_KEY &amp; DB2WORM_S3_SECRET_KEY als Umgebungsvariablen setzen{% else %}Set DB2WORM_S3_ACCESS_KEY &amp; DB2WORM_S3_SECRET_KEY in environment{% endif %}
+          {% endif %}
+        </span>
+      </div>
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="s3_endpoint">
+            S3 Endpoint URL
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}HTTPS-URL deines S3-Endpunkts (AWS, MinIO, Wasabi, Backblaze B2, Cloudflare R2).{% else %}HTTPS endpoint URL of your S3 Object Lock provider (AWS, MinIO, Wasabi, B2, etc.).{% endif %}">?</span>
+          </label>
+          <input id="s3_endpoint" type="text" name="s3_endpoint" value="{{ cfg_s3_endpoint }}" placeholder="https://s3.eu-central-1.amazonaws.com" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="s3_region">
+            S3 Region
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Region für SigV4-Signierung (z. B. eu-central-1 oder us-east-1 für MinIO).{% else %}Region name used for SigV4 signing (e.g. eu-central-1 or us-east-1 for MinIO).{% endif %}">?</span>
+          </label>
+          <input id="s3_region" type="text" name="s3_region" value="{{ cfg_s3_region }}" placeholder="eu-central-1" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="s3_bucket">
+            S3 Bucket
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Name des Buckets mit aktiviertem Object Lock (Compliance-Modus empfohlen).{% else %}Target bucket name with Object Lock enabled (Compliance mode recommended).{% endif %}">?</span>
+          </label>
+          <input id="s3_bucket" type="text" name="s3_bucket" value="{{ cfg_s3_bucket }}" placeholder="db2worm-immutable" />
+        </div>
+      </div>
+    </div>
+
+    <!-- Local Fields -->
+    <div id="panel-storage-local" class="sub-panel {% if active_storage_type != "local" %}hidden{% endif %}">
+      <div class="sub-panel-title">
+        <span>{% if is_de %}Lokaler / Eingehängter Speicherpfad{% else %}Local / Mounted Storage Path{% endif %}</span>
+      </div>
+      <div class="field">
+        <label class="field-label" for="local_path">
+          {% if is_de %}Lokaler Pfad{% else %}Local Path{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Absoluter lokaler Ordnerpfad (z. B. /mnt/worm-backup oder E:\DB2WORM).{% else %}Absolute local or mounted folder path (e.g. /mnt/worm-backup or E:\DB2WORM).{% endif %}">?</span>
+        </label>
+        <input id="local_path" type="text" name="local_path" value="{{ cfg_local_path }}" placeholder="/mnt/worm-backup" />
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button type="button" class="btn-secondary" id="btn-test-storage" onclick="testStorageConnection()" data-tip="{% if is_de %}Prüft Netzwerk-Gate, Anmeldung und Ordnerzugriff mit den aktuell eingetragenen Werten (ohne WORM-Dateien anzulegen){% else %}Tests network gate, credentials, and folder access using the current form values (without creating locked WORM files){% endif %}">
+        {% if is_de %}Speicherverbindung testen{% else %}Test Storage Connection{% endif %}
+      </button>
+      <button type="submit" data-tip="{% if is_de %}Speichert alle Einstellungen atomar in db2worm.toml (Passwörter werden nie gespeichert){% else %}Atomically saves all settings into db2worm.toml (passwords are never persisted){% endif %}">{{ btn_save }}</button>
+    </div>
+    <div id="storage-test-result" class="inline-result" role="status"></div>
+  </div>
+
+  <!-- SECTION 2: SCHEDULE & RETENTION (still inside #settings-form so Save saves everything atomically) -->
+  <div class="card" id="section-schedule">
+    <div class="card-header">
+      <div>
+        <h2>2. {% if is_de %}Zeitplan, Aufbewahrung &amp; Verschlüsselung{% else %}Schedule, Retention &amp; Encryption{% endif %}</h2>
+        <div class="card-subtitle">
+          {% if is_de %}Alle Uhrzeiten in UTC. DB2WORM startet geplante Sicherungen vollautomatisch im Hintergrund.{% else %}All times are in UTC. DB2WORM automatically executes scheduled backups in the background.{% endif %}
+        </div>
+      </div>
+      <span class="badge {% if seven_zip_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+        {% if seven_zip_password_env_set %}✓ DB2WORM_7Z_PASSWORD OK{% else %}{% if is_de %}DB2WORM_7Z_PASSWORD nicht gesetzt{% else %}DB2WORM_7Z_PASSWORD not set{% endif %}{% endif %}
+      </span>
+    </div>
+
+    <div class="alert alert-info" style="margin-bottom:16px;">
+      <div class="small"><strong>{{ next_runs_summary }}</strong></div>
+    </div>
+
+    <div class="field-grid-4">
+      <div class="field">
+        <label class="field-label" for="mode">
+          {% if is_de %}Betriebsmodus{% else %}Operating Mode{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Test-Modus macht nur tägliche COPY_ONLY-Vollsicherungen und stört keine bestehende Backup-Lösung (z. B. SqlBak). Produktion aktiviert FULL + DIFF + LOG. Wechsel erfolgt über Schritt 6 (Umstellung).{% else %}Test mode runs COPY_ONLY FULL backups only so it never interferes with an existing tool. Production runs full FULL + DIFF + LOG chains. Switch via Guided Cutover below.{% endif %}">?</span>
+        </label>
+        <select id="mode" name="mode">
+          <option value="test"{% if cfg_mode == "test" %} selected{% endif %}>Test (COPY_ONLY FULL)</option>
+          <option value="production"{% if cfg_mode == "production" %} selected{% endif %}>Production (FULL + DIFF + LOG)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="quota_gb">
+          {% if is_de %}NAS-Kontingent (GB){% else %}NAS Quota (GB){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Maximal eingeplanter Speicherplatz auf dem NAS in GB für die Speicher-Prognose und Frühwarnung.{% else %}Planned storage capacity on the NAS in GB, used for capacity forecasting and early alerts.{% endif %}">?</span>
+        </label>
+        <input id="quota_gb" type="number" name="quota_gb" min="1" value="{{ cfg_quota_gb }}" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="retention_days">
+          {% if is_de %}Aufbewahrung (Tage){% else %}Retention (Days){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wie viele Tage intakte Backup-Ketten vorgehalten werden, bevor ältere abgelaufene Archive bereinigt werden. Muss >= WORM-Sperrdauer sein.{% else %}Days to retain intact backup chains before pruning expired archives. Must be >= WORM lock days.{% endif %}">?</span>
+        </label>
+        <input id="retention_days" type="number" name="retention_days" min="1" value="{{ cfg_retention_days }}" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="worm_lock_days">
+          {% if is_de %}WORM-Sperrdauer (Tage){% else %}WORM Lock (Days){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Dauer der Unveränderlichkeitssperre auf dem NAS bzw. S3 Object Lock. Gesperrte Dateien können vorher nicht gelöscht werden.{% else %}Immutability lock duration configured on your WORM NAS or S3 Object Lock bucket.{% endif %}">?</span>
+        </label>
+        <input id="worm_lock_days" type="number" name="worm_lock_days" min="0" value="{{ cfg_worm_lock_days }}" />
+      </div>
+    </div>
+
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>{% if is_de %}Tägliche Vollsicherung (FULL) &amp; Transaktionsprotokoll (LOG){% else %}Daily Full Backup (FULL) &amp; Transaction Log (LOG){% endif %}</span></div>
+      <div class="field-grid-4">
+        <div class="field">
+          <label class="field-label" for="full_hour_utc">
+            {% if is_de %}FULL Stunde (UTC){% else %}FULL Hour (UTC){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Stunde (0–23 UTC), zu der die tägliche Vollsicherung startet (z. B. 1 = 01:xx UTC).{% else %}Hour (0–23 UTC) when the daily FULL backup starts (e.g. 1 = 01:xx UTC).{% endif %}">?</span>
+          </label>
+          <input id="full_hour_utc" type="number" name="full_hour_utc" min="0" max="23" value="{{ cfg_full_hour_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="full_minute_utc">
+            {% if is_de %}FULL Minute (UTC){% else %}FULL Minute (UTC){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Minute (0–59) der täglichen Vollsicherung (z. B. 5 = :05).{% else %}Minute (0–59) when the daily FULL backup starts (e.g. 5 = :05).{% endif %}">?</span>
+          </label>
+          <input id="full_minute_utc" type="number" name="full_minute_utc" min="0" max="59" value="{{ cfg_full_minute_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="log_interval_minutes">
+            {% if is_de %}LOG Intervall (Min.){% else %}LOG Interval (min){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Abstand zwischen Transaktionsprotokoll-Sicherungen im Produktionsmodus (z. B. 10 = alle 10 Minuten).{% else %}Interval in minutes between MS SQL transaction log backups in Production mode (e.g. 10).{% endif %}">?</span>
+          </label>
+          <input id="log_interval_minutes" type="number" name="log_interval_minutes" min="1" max="1440" value="{{ cfg_log_interval_minutes }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="log_offset_minute">
+            {% if is_de %}LOG Versatz (Min.){% else %}LOG Offset (min){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Minutenversatz innerhalb der Stunde (z. B. 5 bei 10-Min-Intervall -> :05, :15, :25 …).{% else %}Minute offset for LOG runs (e.g. 5 with 10-min interval -> :05, :15, :25 …).{% endif %}">?</span>
+          </label>
+          <input id="log_offset_minute" type="number" name="log_offset_minute" min="0" max="59" value="{{ cfg_log_offset_minute }}" />
+        </div>
+      </div>
+    </div>
+
+    <div class="sub-panel">
+      <div class="sub-panel-title"><span>{% if is_de %}Differenzielle Sicherungen (DIFF, Produktion) &amp; Wöchentlicher Restore-Test{% else %}Differential Backups (DIFF, Production) &amp; Weekly Restore Test{% endif %}</span></div>
+      <div class="field-grid-4">
+        <div class="field">
+          <label class="field-label" for="diff_start_hour_utc">
+            {% if is_de %}DIFF Start-Stunde (UTC){% else %}DIFF Start Hour (UTC){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Beginn des DIFF-Zeitfensters (0–23 UTC). Übernacht-Fenster (z. B. 22 bis 4) werden unterstützt.{% else %}Start hour (0–23 UTC) of the DIFF window. Overnight windows (e.g. 22 to 4) are supported.{% endif %}">?</span>
+          </label>
+          <input id="diff_start_hour_utc" type="number" name="diff_start_hour_utc" min="0" max="23" value="{{ cfg_diff_start_hour_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="diff_end_hour_utc">
+            {% if is_de %}DIFF End-Stunde (UTC){% else %}DIFF End Hour (UTC){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ende des DIFF-Zeitfensters (0–23 UTC, inklusiv).{% else %}End hour (0–23 UTC, inclusive) of the DIFF window.{% endif %}">?</span>
+          </label>
+          <input id="diff_end_hour_utc" type="number" name="diff_end_hour_utc" min="0" max="23" value="{{ cfg_diff_end_hour_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="diff_interval_hours">
+            {% if is_de %}DIFF Intervall (Std.){% else %}DIFF Interval (hours){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Stundenabstand zwischen DIFF-Sicherungen innerhalb des Fensters (z. B. 4 Stunden).{% else %}Hours between DIFF backups inside the active window (e.g. 4 hours).{% endif %}">?</span>
+          </label>
+          <input id="diff_interval_hours" type="number" name="diff_interval_hours" min="1" max="24" value="{{ cfg_diff_interval_hours }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="diff_minute_utc">
+            {% if is_de %}DIFF Minute (UTC){% else %}DIFF Minute (UTC){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) für jede DIFF-Sicherung.{% else %}Start minute (0–59) for each DIFF backup.{% endif %}">?</span>
+          </label>
+          <input id="diff_minute_utc" type="number" name="diff_minute_utc" min="0" max="59" value="{{ cfg_diff_minute_utc }}" />
+        </div>
+      </div>
+
+      <div class="field-grid-3" style="margin-top:14px;">
+        <div class="field">
+          <label class="field-label" for="restore_test_weekday">
+            {% if is_de %}Restore-Test Wochentag{% else %}Restore Test Weekday{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wochentag für die automatische wöchentliche Wiederherstellungsprüfung.{% else %}Day of the week for the automated weekly restore verification test.{% endif %}">?</span>
+          </label>
+          <select id="restore_test_weekday" name="restore_test_weekday">
+            <option value="1"{% if cfg_restore_test_weekday == 1 %} selected{% endif %}>{% if is_de %}Montag{% else %}Monday{% endif %}</option>
+            <option value="2"{% if cfg_restore_test_weekday == 2 %} selected{% endif %}>{% if is_de %}Dienstag{% else %}Tuesday{% endif %}</option>
+            <option value="3"{% if cfg_restore_test_weekday == 3 %} selected{% endif %}>{% if is_de %}Mittwoch{% else %}Wednesday{% endif %}</option>
+            <option value="4"{% if cfg_restore_test_weekday == 4 %} selected{% endif %}>{% if is_de %}Donnerstag{% else %}Thursday{% endif %}</option>
+            <option value="5"{% if cfg_restore_test_weekday == 5 %} selected{% endif %}>{% if is_de %}Freitag{% else %}Friday{% endif %}</option>
+            <option value="6"{% if cfg_restore_test_weekday == 6 %} selected{% endif %}>{% if is_de %}Samstag{% else %}Saturday{% endif %}</option>
+            <option value="7"{% if cfg_restore_test_weekday == 7 %} selected{% endif %}>{% if is_de %}Sonntag{% else %}Sunday{% endif %}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="restore_test_hour_utc">
+            {% if is_de %}Restore-Test Stunde (UTC){% else %}Restore Test Hour (UTC){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startstunde (0–23 UTC) des wöchentlichen Restore-Tests.{% else %}Start hour (0–23 UTC) for the weekly restore test.{% endif %}">?</span>
+          </label>
+          <input id="restore_test_hour_utc" type="number" name="restore_test_hour_utc" min="0" max="23" value="{{ cfg_restore_test_hour_utc }}" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="restore_test_minute_utc">
+            {% if is_de %}Restore-Test Minute (UTC){% else %}Restore Test Minute (UTC){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) des wöchentlichen Restore-Tests.{% else %}Start minute (0–59) for the weekly restore test.{% endif %}">?</span>
+          </label>
+          <input id="restore_test_minute_utc" type="number" name="restore_test_minute_utc" min="0" max="59" value="{{ cfg_restore_test_minute_utc }}" />
+        </div>
+      </div>
+    </div>
+
+    <label class="check-row" style="margin-top:12px;">
+      <input type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
+      <span>
+        {% if is_de %}7-Zip-Wiederherstellungsschlüssel (<code>DB2WORM_7Z_PASSWORD</code>) sicher außerhalb des Servers hinterlegt &amp; geprüft (Pflicht für verschlüsselten Produktionsbetrieb){% else %}7-Zip Recovery Key (<code>DB2WORM_7Z_PASSWORD</code>) exported &amp; verified off-server (required for encrypted Production mode){% endif %}
+      </span>
+    </label>
+
+    <div class="btn-row">
+      <button type="submit">{{ btn_save }}</button>
+    </div>
+  </div>
+
+  <!-- SECTION 3: ALERTS & APPEARANCE -->
+  <div class="card" id="section-alerts">
+    <div class="card-header">
+      <div>
+        <h2>3. {% if is_de %}Alarme &amp; Darstellung{% else %}Alerts &amp; Appearance{% endif %}</h2>
+        <div class="card-subtitle">
+          {% if is_de %}Sprache, Farbschema und externe Benachrichtigungen (Webhooks &amp; Dead-Man's-Switch).{% else %}Language, color theme, and external alerting channels (webhooks &amp; dead-man's switch).{% endif %}
+        </div>
+      </div>
+    </div>
+
+    <div class="field-grid-2">
+      <div class="field">
+        <label class="field-label" for="locale">
+          {% if is_de %}Standardsprache{% else %}Default Language{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Standard-Oberflächensprache für Dashboard, Meldungen und Diagnose.{% else %}Default UI language for dashboard, alerts, and diagnostics.{% endif %}">?</span>
+        </label>
+        <select id="locale" name="locale">
+          <option value="en"{% if cfg_locale == "en" %} selected{% endif %}>English (en)</option>
+          <option value="de"{% if cfg_locale == "de" %} selected{% endif %}>Deutsch (de)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="theme">
+          {% if is_de %}Standard-Design{% else %}Default Theme{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Helles (Standard) oder dunkles Farbschema.{% else %}Light (default) or Dark color theme.{% endif %}">?</span>
+        </label>
+        <select id="theme" name="theme">
+          <option value="light"{% if cfg_theme == "light" %} selected{% endif %}>{% if is_de %}Hell (Light){% else %}Light{% endif %}</option>
+          <option value="dark"{% if cfg_theme == "dark" %} selected{% endif %}>{% if is_de %}Dunkel (Dark){% else %}Dark{% endif %}</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="webhook_urls">
+          {% if is_de %}Alarm-Webhook-URLs (eine pro Zeile, optional){% else %}Alert Webhook URLs (one per line, optional){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}HTTPS-Endpunkte (z. B. Slack, Teams, ntfy, Discord, Uptime Kuma) für Fehler- und Entwarnungsmeldungen.{% else %}HTTPS webhook endpoints (Slack, Teams, ntfy, Discord, etc.) for failure and recovery alerts.{% endif %}">?</span>
+        </label>
+        <textarea id="webhook_urls" name="webhook_urls" rows="2" placeholder="https://hooks.example.com/...">{{ cfg_webhook_urls }}</textarea>
+      </div>
+      <div class="field">
+        <label class="field-label" for="dead_man_switch_url">
+          {% if is_de %}Dead-Man's-Switch Ping-URL (optional){% else %}Dead-Man's-Switch Ping URL (optional){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Externer Heartbeat (z. B. Healthchecks.io oder Uptime Kuma Push). Schlägt Alarm, falls der gesamte Server ausfällt.{% else %}External heartbeat URL (e.g. Healthchecks.io or Uptime Kuma Push) that alerts if this entire server goes offline.{% endif %}">?</span>
+        </label>
+        <input id="dead_man_switch_url" type="text" name="dead_man_switch_url" value="{{ cfg_dead_man_switch_url }}" placeholder="https://hc-ping.com/..." />
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button type="submit">{{ btn_save }}</button>
+    </div>
+  </div>
+</form>
+
+<!-- SECTION 4: QUICK WORM TEST FILE & PROBE -->
+<div class="card" id="section-worm-test">
+  <div class="card-header">
+    <div>
+      <h2>4. {{ heading_test_upload }}</h2>
+      <div class="card-subtitle">{{ hint_test_upload }}</div>
+    </div>
+  </div>
+  <form method="post" action="/actions/test-upload">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <div class="field-grid-2">
+      <div class="field">
+        <label class="field-label" for="test_note">
+          {% if is_de %}Test-Notiz (optional){% else %}Test Note (optional){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler Text, der in die erzeugte WORM-Testdatei unter _worm_probes/ geschrieben wird.{% else %}Optional text embedded into the probe file uploaded under _worm_probes/.{% endif %}">?</span>
+        </label>
+        <input id="test_note" type="text" name="note" placeholder="{% if is_de %}PC -> WORM NAS Test{% else %}PC -> WORM NAS test{% endif %}" maxlength="512" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="worm_smb_password_once">
+          {% if is_de %}Einmal-SMB-Passwort (optional, nie gespeichert){% else %}One-Time SMB Password (optional, never saved){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wird nur im Arbeitsspeicher für Test-Upload und WORM-Probe genutzt (übernimmt automatisch Eingaben aus Abschnitt 1). Leer lassen nutzt DB2WORM_SMB_PASSWORD.{% else %}Used in RAM only for both Test Upload and WORM Probe (automatically synced with Section 1). Leave blank to use DB2WORM_SMB_PASSWORD.{% endif %}">?</span>
+        </label>
+        <input id="worm_smb_password_once" type="password" name="smb_password_once" autocomplete="off" placeholder="{% if is_de %}Nutzt DB2WORM_SMB_PASSWORD falls leer{% else %}Uses DB2WORM_SMB_PASSWORD if blank{% endif %}" oninput="syncStoragePwFromProbe(this.value)" />
+      </div>
+    </div>
+    <div class="btn-row">
+      <button type="submit" formaction="/actions/test-upload" data-tip="{% if is_de %}Lädt eine kleine Testdatei atomar (.part -> Rename) in _worm_probes/ hoch und prüft sie per SHA-256-Rücklesetest{% else %}Uploads a small probe file atomically (.part -> rename) into _worm_probes/ and verifies SHA-256 read-back{% endif %}">{{ btn_test_upload }}</button>
+      <button type="submit" class="btn-secondary" formaction="/actions/worm-probe" data-tip="{% if is_de %}Prüft aktiv, ob das Ziel Überschreiben/Löschen blockiert (bei Synology WriteOnce inkl. verzögerter Nachprüfung nach der Auto-Lock-Frist){% else %}Actively tests whether the target blocks overwrite/delete (for Synology WriteOnce also schedules a delayed follow-up after auto-lock grace){% endif %}">{{ btn_worm_probe }}</button>
     </div>
   </form>
 </div>
 
-<div class="card">
-  <h3>{{ heading_cutover }}</h3>
-  <form method="post" action="/actions/cutover">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <p><label><input type="checkbox" name="nas_restore_verified" value="true"> NAS restore test verified</label></p>
-    <p><label><input type="checkbox" name="foreign_tool_disabled" value="true"> Competing backup tool (e.g., SqlBak) disabled</label></p>
-    <p><label>Minutes since last foreign backup: <input type="number" name="minutes_since_foreign" min="0" value="15" style="width:6rem;"></label></p>
-    <button type="submit">{{ btn_cutover }}</button>
-  </form>
+<!-- SECTION 5: DATABASES — LIVE CONNECTION TEST & SERVER DISCOVERY -->
+<div class="card" id="section-databases">
+  <div class="card-header">
+    <div>
+      <h2>5. {{ heading_databases }}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Verbinde dich mit deinem MS SQL- oder PostgreSQL-Server, teste Zugangsdaten live und wähle einzelne, mehrere oder alle Datenbanken per Checkbox aus.{% else %}Connect to your MS SQL or PostgreSQL server, test credentials live, and select single, multiple, or all server databases via checkboxes.{% endif %}
+      </div>
+    </div>
+    <span class="badge badge-info">{{ configured_databases.len() }} {% if is_de %}konfiguriert{% else %}configured{% endif %}</span>
+  </div>
+
+  {% if configured_databases.is_empty() %}
+    <p class="muted" style="margin-bottom:14px;">
+      {% if is_de %}Noch keine Datenbankziele konfiguriert. Nutze unten die Server-Erkennung oder füge eine Datenbank manuell hinzu.{% else %}No database targets configured yet. Use Server Discovery below or add a database manually.{% endif %}
+    </p>
+  {% else %}
+  <div class="table-wrap" style="margin-bottom:18px;">
+    <table>
+      <thead>
+        <tr>
+          <th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th>
+          <th>Engine</th>
+          <th>Host / Instanz</th>
+          <th>{% if is_de %}Anmeldung &amp; Secret{% else %}Auth &amp; Secret{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for db in configured_databases %}
+        <tr>
+          <td><strong>{{ db.name }}</strong></td>
+          <td class="cell-nowrap"><span class="badge badge-info">{{ db.engine }}</span></td>
+          <td class="cell-mono">{{ db.endpoint }}</td>
+          <td>
+            <div class="small">{{ db.auth }}</div>
+            <div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap;">
+              <span class="badge {% if db.enabled %}badge-ok{% else %}badge-warn{% endif %}">
+                {% if db.enabled %}{% if is_de %}Aktiv{% else %}Enabled{% endif %}{% else %}{% if is_de %}Pausiert{% else %}Disabled{% endif %}{% endif %}
+              </span>
+              <span class="badge {% if db.secret_ready %}badge-ok{% else %}badge-warn{% endif %}">
+                {% if db.secret_ready %}{% if is_de %}✓ Secret bereit{% else %}✓ Secret ready{% endif %}{% else %}{% if is_de %}Env-Variable fehlt{% else %}Env var missing{% endif %}{% endif %}
+              </span>
+            </div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="testConfiguredDb('{{ db.name }}', this)" data-tip="{% if is_de %}Live-Verbindung, Online-Status, Recovery-Modell und BACKUP-Rechte prüfen{% else %}Run live connection, readiness, recovery model, and BACKUP privilege check{% endif %}">
+                {% if is_de %}Testen{% else %}Test{% endif %}
+              </button>
+              <form method="post" action="/settings/databases/remove" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="name" value="{{ db.name }}" />
+                <button type="submit" class="btn btn-danger btn-sm" data-tip="{% if is_de %}Datenbank aus der Sicherungsliste entfernen (bestehende NAS-Backups bleiben erhalten){% else %}Remove database from backup targets (existing NAS archives stay untouched){% endif %}">{{ btn_remove }}</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div id="configured-db-test-result" class="inline-result" style="margin-bottom:16px;" role="status"></div>
+  {% endif %}
+
+  <div class="sub-panel">
+    <div class="sub-panel-title">
+      <span>{% if is_de %}Server verbinden, testen &amp; Datenbanken laden{% else %}Connect Server, Test &amp; Discover Databases{% endif %}</span>
+    </div>
+
+    <div class="field-grid-3">
+      <div class="field">
+        <label class="field-label" for="db_engine">
+          {% if is_de %}Datenbank-Typ (Engine){% else %}Database Engine{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle Microsoft SQL Server oder PostgreSQL.{% else %}Select Microsoft SQL Server or PostgreSQL.{% endif %}">?</span>
+        </label>
+        <select id="db_engine" onchange="toggleDbEngineFields()">
+          <option value="mssql">Microsoft SQL Server</option>
+          <option value="postgresql">PostgreSQL</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="db_host">
+          Host / IP
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Hostname oder IP des Datenbankservers (z. B. 127.0.0.1 für lokalen Server).{% else %}Hostname or IP of the database server (e.g. 127.0.0.1 for local server).{% endif %}">?</span>
+        </label>
+        <input id="db_host" type="text" value="127.0.0.1" placeholder="127.0.0.1" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="db_port">
+          {% if is_de %}Port (optional){% else %}Port (optional){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Standard: 1433 für MS SQL (oder leer bei benannter Instanz), 5432 für PostgreSQL.{% else %}Defaults to 1433 for MS SQL (leave blank for named instance via SQL Browser), 5432 for PostgreSQL.{% endif %}">?</span>
+        </label>
+        <input id="db_port" type="number" min="1" max="65535" placeholder="1433 / 5432" />
+      </div>
+      <div class="field" id="field-db-instance">
+        <label class="field-label" for="db_instance">
+          {% if is_de %}MS SQL Instanzname (optional){% else %}MS SQL Instance Name (optional){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nur für benannte SQL-Server-Instanzen, z. B. JTLWAWI oder SQLEXPRESS. Für Standardinstanz leer lassen.{% else %}Only for named SQL Server instances such as JTLWAWI or SQLEXPRESS. Leave blank for default instance.{% endif %}">?</span>
+        </label>
+        <input id="db_instance" type="text" placeholder="JTLWAWI" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="db_username">
+          {% if is_de %}Benutzername (SQL / Postgres){% else %}Username (SQL / Postgres){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Login mit BACKUP-Berechtigung (bei Windows Integrated Auth für MS SQL nicht nötig).{% else %}Database login with backup privileges (not needed when Windows Integrated Auth is checked for MS SQL).{% endif %}">?</span>
+        </label>
+        <input id="db_username" type="text" placeholder="sa / postgres" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="db_password_env">
+          {% if is_de %}Passwort-Umgebungsvariable{% else %}Password Env Variable{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Name der Umgebungsvariable, aus der der Dienst im Dauerbetrieb das Passwort liest (nie Klartext in db2worm.toml), z. B. DB2WORM_DB_PASSWORD.{% else %}Environment variable name read by the background service at runtime (never plaintext in db2worm.toml), e.g. DB2WORM_DB_PASSWORD.{% endif %}">?</span>
+        </label>
+        <input id="db_password_env" type="text" placeholder="DB2WORM_DB_PASSWORD" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="db_password_once">
+          {% if is_de %}Einmal-Passwort für Test &amp; DB-Laden (RAM){% else %}One-Time Password for Test &amp; Discovery (RAM){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionales Einmal-Passwort zum sofortigen Testen und Laden der Datenbankliste, falls die Env-Variable noch nicht gesetzt ist. Wird niemals gespeichert.{% else %}Optional one-time password for immediate connection testing &amp; database discovery if the env var is not set yet. Never saved.{% endif %}">?</span>
+        </label>
+        <input id="db_password_once" type="password" autocomplete="off" placeholder="{% if is_de %}Optional, nur im RAM{% else %}Optional, RAM only{% endif %}" />
+      </div>
+    </div>
+
+    <div id="mssql-auth-options" style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
+      <label class="check-row">
+        <input id="db_windows_auth" type="checkbox" checked />
+        <span>{% if is_de %}Windows Integrated Auth (MS SQL SSPI){% else %}Use Windows Integrated Auth (MS SQL SSPI){% endif %}</span>
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nutzt das Windows-Dienstkonto für die Anmeldung am lokalen SQL Server (kein SQL-Passwort nötig).{% else %}Authenticates via Windows service account (SSPI); no SQL login password needed.{% endif %}">?</span>
+      </label>
+      <label class="check-row">
+        <input id="db_trust_cert" type="checkbox" />
+        <span>{% if is_de %}Selbstsigniertes Server-Zertifikat vertrauen (TLS){% else %}Trust self-signed server certificate (TLS){% endif %}</span>
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aktivieren, falls dein lokaler SQL Server ein selbstsigniertes TLS-Zertifikat ohne eigene CA nutzt.{% else %}Enable if your local SQL Server uses a self-signed TLS certificate without a configured CA.{% endif %}">?</span>
+      </label>
+    </div>
+
+    <div class="btn-row">
+      <button type="button" class="btn-secondary" id="btn-test-db" onclick="testDraftDbConnection()" data-tip="{% if is_de %}Prüft sofort Erreichbarkeit, Anmeldung, Version und Berechtigungen des Datenbankservers{% else %}Immediately tests server reachability, authentication, version, and permissions{% endif %}">
+        {% if is_de %}Datenbankverbindung testen{% else %}Test Database Connection{% endif %}
+      </button>
+      <button type="button" id="btn-discover-dbs" onclick="discoverServerDatabases()" data-tip="{% if is_de %}Liest alle verfügbaren Datenbanken direkt vom Server aus, sodass du eine, mehrere oder alle per Checkbox auswählen kannst{% else %}Loads all available databases directly from the server so you can pick one, multiple, or all via checkboxes{% endif %}">
+        {% if is_de %}Datenbanken vom Server laden{% else %}Load Databases from Server{% endif %}
+      </button>
+    </div>
+
+    <div id="draft-db-test-result" class="inline-result" role="status"></div>
+
+    <!-- Discovered Databases Interactive Checklist -->
+    <form id="bulk-db-form" method="post" action="/settings/databases/bulk-add" class="sub-panel hidden" style="margin-top:14px; background:var(--surface);">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="engine" id="bulk_engine" />
+      <input type="hidden" name="host" id="bulk_host" />
+      <input type="hidden" name="port" id="bulk_port" />
+      <input type="hidden" name="instance_name" id="bulk_instance" />
+      <input type="hidden" name="username" id="bulk_username" />
+      <input type="hidden" name="password_env" id="bulk_password_env" />
+      <input type="hidden" name="windows_auth" id="bulk_windows_auth" />
+      <input type="hidden" name="trust_server_certificate" id="bulk_trust_cert" />
+
+      <div class="sub-panel-title">
+        <span id="discovered-server-title">{% if is_de %}Gefundene Datenbanken{% else %}Discovered Databases{% endif %}</span>
+        <span class="badge badge-info" id="discovered-count-badge">0 {% if is_de %}ausgewählt{% else %}selected{% endif %}</span>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-grow">
+          <input id="discover-filter" type="text" placeholder="{% if is_de %}Datenbanken filtern…{% else %}Filter databases…{% endif %}" oninput="filterDiscoveredDbs(this.value)" />
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="selectDiscoveredDbs('user')" data-tip="{% if is_de %}Wählt alle Benutzerdatenbanken (ohne master/model/msdb){% else %}Select all user databases (skips master/model/msdb){% endif %}">
+          {% if is_de %}Alle Benutzer-DBs{% else %}All User DBs{% endif %}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="selectDiscoveredDbs('all')" data-tip="{% if is_de %}Wählt wirklich alle Datenbanken des Servers (Ganzer Server){% else %}Select every database on the server (Full Server){% endif %}">
+          {% if is_de %}Ganzer Server (Alle){% else %}Full Server (All){% endif %}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="selectDiscoveredDbs('none')">
+          {% if is_de %}Keine{% else %}None{% endif %}
+        </button>
+      </div>
+
+      <div id="discovered-db-list" style="max-height:280px; overflow-y:auto; border:1px solid var(--border); border-radius:8px; padding:8px 12px; display:flex; flex-direction:column; gap:6px;"></div>
+
+      <div class="btn-row">
+        <button type="submit" class="btn-success" onclick="copyConnFieldsToBulkForm()">
+          {% if is_de %}Ausgewählte Datenbanken hinzufügen{% else %}Add Selected Databases{% endif %}
+        </button>
+      </div>
+    </form>
+
+    <!-- Manual Single-Database Fallback -->
+    <form id="single-db-form" method="post" action="/settings/databases/add" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);" onsubmit="copyConnFieldsToSingleForm()">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="engine" id="single_engine" />
+      <input type="hidden" name="host" id="single_host" />
+      <input type="hidden" name="port" id="single_port" />
+      <input type="hidden" name="instance_name" id="single_instance" />
+      <input type="hidden" name="username" id="single_username" />
+      <input type="hidden" name="password_env" id="single_password_env" />
+      <input type="hidden" name="windows_auth" id="single_windows_auth" />
+      <input type="hidden" name="trust_server_certificate" id="single_trust_cert" />
+      <div class="field-grid-2" style="align-items:end;">
+        <div class="field">
+          <label class="field-label" for="single_db_name">
+            {% if is_de %}Oder einzelne Datenbank manuell eintragen{% else %}Or Add a Single Database Manually{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Nutzt automatisch die oben eingetragenen Server-Verbindungsdaten und legt genau diese eine Datenbank an.{% else %}Uses the server connection details entered above to add or update this single database target.{% endif %}">?</span>
+          </label>
+          <input id="single_db_name" type="text" name="name" placeholder="eazybusiness" required />
+        </div>
+        <div class="field">
+          <button type="submit" class="btn-secondary">{{ btn_add_db }}</button>
+        </div>
+      </div>
+    </form>
+  </div>
 </div>
 
-<div class="card">
-  <h3>Active Configuration (sanitized, no passwords)</h3>
-  <pre>{{ config_toml }}</pre>
+<!-- SECTION 6: MANUAL ACTIONS & GUIDED CUTOVER -->
+<div class="card" id="section-actions">
+  <div class="card-header">
+    <div>
+      <h2>6. {{ heading_actions }}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Alle manuellen Jobs laufen sicher im Hintergrund — das Schließen des Browser-Tabs bricht laufende Backups nicht ab.{% else %}Manual jobs execute in the background daemon — closing your browser tab never aborts an active backup.{% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="field-grid-3">
+    <div class="sub-panel" style="margin-top:0;">
+      <h4>{{ btn_backup_now }}</h4>
+      <p class="small muted" style="margin-bottom:12px;">
+        {% if is_de %}Startet sofort eine native Datenbanksicherung (Test: COPY_ONLY FULL, Produktion: FULL) für alle aktivierten Datenbanken.{% else %}Immediately runs a native backup (Test: COPY_ONLY FULL, Production: FULL) for all enabled databases.{% endif %}
+      </p>
+      <form method="post" action="/actions/backup-now">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <button type="submit" data-tip="{% if is_de %}Startet jetzt einen vollständigen Backup-Durchlauf im Hintergrund (inkl. 7-Zip-Verschlüsselung, SHA-256 &amp; WORM-Upload){% else %}Triggers an immediate background backup job (native backup, 7-Zip encryption, SHA-256 verification &amp; WORM upload){% endif %}">{{ btn_backup_now }}</button>
+      </form>
+    </div>
+
+    <div class="sub-panel" style="margin-top:0;">
+      <h4>{{ btn_restore_test }}</h4>
+      <p class="small muted" style="margin-bottom:12px;">
+        {% if is_de %}Lädt die neueste Backup-Kette vom NAS, prüft SHA-256 &amp; 7-Zip-Entschlüsselung und verifiziert die Wiederherstellbarkeit.{% else %}Downloads the newest backup chain from NAS, verifies SHA-256 &amp; 7-Zip decryption, and validates recoverability.{% endif %}
+      </p>
+      <form method="post" action="/actions/restore-test">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Lädt echte Archive vom Zielspeicher herunter, entpackt sie isoliert und protokolliert das Prüfergebnis im Verlauf{% else %}Downloads real archives from target storage, extracts them in isolation, and records the verification result in History{% endif %}">{{ btn_restore_test }}</button>
+      </form>
+    </div>
+
+    <div class="sub-panel" style="margin-top:0;">
+      <h4>{{ btn_reconstruct }}</h4>
+      <p class="small muted" style="margin-bottom:12px;">
+        {% if is_de %}Scannt alle <code>.manifest.json</code>-Dateien auf dem NAS und baut den lokalen SQLite-Katalog komplett neu auf (z. B. nach Serverwechsel).{% else %}Scans all <code>.manifest.json</code> files on the NAS and rebuilds the local SQLite catalog from scratch (e.g., on a replacement server).{% endif %}
+      </p>
+      <form method="post" action="/actions/reconstruct">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <button type="submit" class="btn-secondary" data-tip="{% if is_de %}Liest alle Backup-Manifeste vom NAS ein, ohne bestehende Daten zu verändern{% else %}Scans and indexes all backup manifests from the NAS without modifying remote archives{% endif %}">{{ btn_reconstruct }}</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="sub-panel" style="margin-top:18px;">
+    <div class="sub-panel-title">
+      <span>{{ heading_cutover }}</span>
+      <span class="badge {% if cfg_mode == "production" %}badge-ok{% else %}badge-warn{% endif %}">{{ mode_label }}</span>
+    </div>
+    <p class="small muted" style="margin-bottom:10px;">
+      {% if is_de %}Sichere 3-Schritt-Umstellung von Test auf Produktion: Führt automatisch eine reguläre Vollsicherung (FULL) und das erste Transaktionsprotokoll (LOG) aus und schaltet erst bei Erfolg um (bei Fehler automatisches Rollback auf Test).{% else %}Safe 3-step switch from Test to Production: automatically runs a regular FULL and first LOG backup and activates Production only if both succeed (automatic rollback to Test on failure).{% endif %}
+    </p>
+    <form method="post" action="/actions/cutover">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <label class="check-row">
+        <input type="checkbox" name="nas_restore_verified" value="true" />
+        <span>{% if is_de %}Wiederherstellungstest vom NAS wurde erfolgreich durchgeführt{% else %}NAS restore test verified{% endif %}</span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="foreign_tool_disabled" value="true" />
+        <span>{% if is_de %}Konkurrierendes Backup-Tool (z. B. SqlBak) wurde deaktiviert{% else %}Competing backup tool (e.g., SqlBak) disabled{% endif %}</span>
+      </label>
+      <div class="field" style="max-width:300px; margin-top:8px;">
+        <label class="field-label" for="minutes_since_foreign">
+          {% if is_de %}Minuten seit letztem Fremd-Backup{% else %}Minutes since last foreign backup{% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Sicherheitsabstand, damit keine parallelen Log-Backups zweier Tools die LSN-Kette zerreißen.{% else %}Safety buffer ensuring no concurrent foreign LOG backup breaks the SQL Server LSN chain.{% endif %}">?</span>
+        </label>
+        <input id="minutes_since_foreign" type="number" name="minutes_since_foreign" min="0" value="15" />
+      </div>
+      <div class="btn-row">
+        <button type="submit" class="btn-success" data-tip="{% if is_de %}Startet die geführte 3-Schritt-Umstellung auf den Produktionsbetrieb{% else %}Executes the guided 3-step cutover into Production mode{% endif %}">{{ btn_cutover }}</button>
+      </div>
+    </form>
+  </div>
 </div>
 
-<div class="card">
-  <h3>Linux systemd Unit</h3>
-  <pre>{{ systemd_unit }}</pre>
+<!-- SECTION 7: COLLAPSIBLE SERVICE & CONFIG PANELS -->
+<div id="section-service">
+  <details class="card-details">
+    <summary>{% if is_de %}7. Aktive Konfiguration (db2worm.toml, ohne Passwörter){% else %}7. Active Configuration (db2worm.toml, sanitized, no passwords){% endif %}</summary>
+    <pre>{{ config_toml }}</pre>
+  </details>
+  <details class="card-details">
+    <summary>{% if is_de %}Linux systemd-Dienst (Einrichtung){% else %}Linux systemd Unit{% endif %}</summary>
+    <pre>{{ systemd_unit }}</pre>
+  </details>
+  <details class="card-details">
+    <summary>{% if is_de %}Windows-Dienst (Einrichtung){% else %}Windows Service Setup{% endif %}</summary>
+    <pre>{{ windows_cmds }}</pre>
+  </details>
 </div>
 
-<div class="card">
-  <h3>Windows Service Setup</h3>
-  <pre>{{ windows_cmds }}</pre>
-</div>
+<script>
+  const CSRF_TOKEN = "{{ csrf_token }}";
+  const IS_DE = {% if is_de %}true{% else %}false{% endif %};
+
+  function selectStorageType(kind) {
+    document.getElementById('storage_type_input').value = kind;
+    document.querySelectorAll('[data-storage-tab]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-storage-tab') === kind);
+    });
+    ['smb', 's3', 'local'].forEach(function (k) {
+      const panel = document.getElementById('panel-storage-' + k);
+      if (panel) panel.classList.toggle('hidden', k !== kind);
+    });
+  }
+
+  function syncSmbTestPw(val) {
+    const el = document.getElementById('worm_smb_password_once');
+    if (el && el.value !== val) el.value = val;
+  }
+  function syncStoragePwFromProbe(val) {
+    const el = document.getElementById('storage_smb_password_once');
+    if (el && el.value !== val) el.value = val;
+  }
+
+  function showInlineResult(id, ok, title, details) {
+    const box = document.getElementById(id);
+    if (!box) return;
+    box.className = 'inline-result show ' + (ok === null ? 'info' : (ok ? 'ok' : 'err'));
+    box.textContent = '';
+    const strong = document.createElement('strong');
+    strong.textContent = title;
+    box.appendChild(strong);
+    if (details && details.length) {
+      const ul = document.createElement('ul');
+      ul.style.margin = '6px 0 0 18px';
+      ul.style.padding = '0';
+      details.forEach(function (line) {
+        const li = document.createElement('li');
+        li.textContent = line;
+        ul.appendChild(li);
+      });
+      box.appendChild(ul);
+    }
+  }
+
+  async function testStorageConnection() {
+    const btn = document.getElementById('btn-test-storage');
+    btn.disabled = true;
+    showInlineResult('storage-test-result', null, IS_DE ? 'Prüfe Speicherverbindung…' : 'Testing storage connection…', []);
+    try {
+      const payload = {
+        csrf_token: CSRF_TOKEN,
+        storage_type: document.getElementById('storage_type_input').value,
+        network_profile: document.getElementById('network_profile').value,
+        tailscale_target_ip: document.getElementById('tailscale_target_ip').value,
+        vendor_profile: document.getElementById('vendor_profile').value,
+        smb_unc: document.getElementById('smb_unc').value,
+        smb_username: document.getElementById('smb_username').value,
+        smb_password_once: document.getElementById('storage_smb_password_once').value,
+        local_path: document.getElementById('local_path').value,
+        s3_endpoint: document.getElementById('s3_endpoint').value,
+        s3_region: document.getElementById('s3_region').value,
+        s3_bucket: document.getElementById('s3_bucket').value,
+        subdir: document.getElementById('subdir').value
+      };
+      const resp = await fetch('/api/storage/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      const extra = (data.warnings || []).map(function (w) { return (IS_DE ? 'Warnung: ' : 'Warning: ') + w; });
+      extra.push('op=' + data.operation_id + ' · ' + data.elapsed_ms + ' ms');
+      showInlineResult('storage-test-result', !!data.ok, data.summary || 'Done', extra);
+    } catch (e) {
+      showInlineResult('storage-test-result', false, (IS_DE ? 'Verbindungstest fehlgeschlagen: ' : 'Connection test failed: ') + e, []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function toggleDbEngineFields() {
+    const isPg = document.getElementById('db_engine').value === 'postgresql';
+    document.getElementById('field-db-instance').classList.toggle('hidden', isPg);
+    document.getElementById('mssql-auth-options').classList.toggle('hidden', isPg);
+  }
+
+  function readDraftDbPayload() {
+    return {
+      csrf_token: CSRF_TOKEN,
+      engine: document.getElementById('db_engine').value,
+      host: document.getElementById('db_host').value,
+      port: document.getElementById('db_port').value,
+      instance_name: document.getElementById('db_instance').value,
+      username: document.getElementById('db_username').value,
+      password_env: document.getElementById('db_password_env').value,
+      password_once: document.getElementById('db_password_once').value,
+      windows_auth: document.getElementById('db_windows_auth').checked,
+      trust_server_certificate: document.getElementById('db_trust_cert').checked,
+      database_name: (document.getElementById('single_db_name')?.value || '').trim() || null
+    };
+  }
+
+  async function testConfiguredDb(dbName, btn) {
+    btn.disabled = true;
+    showInlineResult('configured-db-test-result', null, (IS_DE ? 'Teste Datenbank ' : 'Testing database ') + dbName + '…', []);
+    try {
+      const resp = await fetch('/api/databases/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          configured_name: dbName,
+          password_once: document.getElementById('db_password_once')?.value || null
+        })
+      });
+      const data = await resp.json();
+      const details = (data.details || []).concat(['op=' + data.operation_id]);
+      showInlineResult('configured-db-test-result', !!data.ok, dbName + ': ' + data.summary, details);
+    } catch (e) {
+      showInlineResult('configured-db-test-result', false, dbName + ': ' + e, []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function testDraftDbConnection() {
+    const btn = document.getElementById('btn-test-db');
+    btn.disabled = true;
+    showInlineResult('draft-db-test-result', null, IS_DE ? 'Teste Datenbankverbindung…' : 'Testing database connection…', []);
+    try {
+      const resp = await fetch('/api/databases/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify(readDraftDbPayload())
+      });
+      const data = await resp.json();
+      const details = (data.details || []).concat(['op=' + data.operation_id]);
+      showInlineResult('draft-db-test-result', !!data.ok, data.summary || 'Done', details);
+    } catch (e) {
+      showInlineResult('draft-db-test-result', false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function discoverServerDatabases() {
+    const btn = document.getElementById('btn-discover-dbs');
+    btn.disabled = true;
+    showInlineResult('draft-db-test-result', null, IS_DE ? 'Lade Datenbanken vom Server…' : 'Loading databases from server…', []);
+    try {
+      const resp = await fetch('/api/databases/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify(readDraftDbPayload())
+      });
+      const data = await resp.json();
+      if (!data.ok) {
+        showInlineResult('draft-db-test-result', false, data.error || 'Discovery failed', ['op=' + data.operation_id]);
+        return;
+      }
+      showInlineResult('draft-db-test-result', true,
+        (IS_DE ? 'Datenbanken geladen: ' : 'Databases loaded: ') + data.databases.length + ' (' + data.server_banner + ')',
+        ['op=' + data.operation_id]
+      );
+      renderDiscoveredList(data.databases, data.server_banner);
+    } catch (e) {
+      showInlineResult('draft-db-test-result', false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function renderDiscoveredList(items, banner) {
+    const form = document.getElementById('bulk-db-form');
+    const list = document.getElementById('discovered-db-list');
+    document.getElementById('discovered-server-title').textContent =
+      (IS_DE ? 'Gefundene Datenbanken' : 'Discovered Databases') + ' (' + items.length + ') — ' + banner;
+    list.textContent = '';
+    items.forEach(function (db) {
+      const row = document.createElement('label');
+      row.className = 'check-row discovered-item';
+      row.setAttribute('data-name', db.name.toLowerCase());
+      row.setAttribute('data-system', db.is_system ? '1' : '0');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.name = 'names';
+      cb.value = db.name;
+      cb.checked = !db.is_system;
+      cb.addEventListener('change', updateDiscoveredCount);
+      const nameSpan = document.createElement('strong');
+      nameSpan.textContent = db.name;
+      const meta = document.createElement('span');
+      meta.className = 'small muted';
+      meta.textContent = db.recovery_model + ' · ' + db.state + ' · ' + db.size_mib + ' MiB';
+      row.appendChild(cb);
+      row.appendChild(nameSpan);
+      row.appendChild(meta);
+      if (db.is_system) {
+        const b = document.createElement('span');
+        b.className = 'badge badge-warn';
+        b.textContent = 'System';
+        row.appendChild(b);
+      }
+      if (db.already_configured) {
+        const b = document.createElement('span');
+        b.className = 'badge badge-ok';
+        b.textContent = IS_DE ? 'Bereits aktiv' : 'Already added';
+        row.appendChild(b);
+      }
+      list.appendChild(row);
+    });
+    form.classList.remove('hidden');
+    updateDiscoveredCount();
+  }
+
+  function updateDiscoveredCount() {
+    const checked = document.querySelectorAll('#discovered-db-list input[type="checkbox"]:checked').length;
+    document.getElementById('discovered-count-badge').textContent =
+      checked + (IS_DE ? ' ausgewählt' : ' selected');
+  }
+
+  function selectDiscoveredDbs(mode) {
+    document.querySelectorAll('#discovered-db-list .discovered-item').forEach(function (row) {
+      if (row.classList.contains('hidden')) return;
+      const cb = row.querySelector('input[type="checkbox"]');
+      const isSys = row.getAttribute('data-system') === '1';
+      if (mode === 'all') cb.checked = true;
+      else if (mode === 'user') cb.checked = !isSys;
+      else cb.checked = false;
+    });
+    updateDiscoveredCount();
+  }
+
+  function filterDiscoveredDbs(q) {
+    const needle = (q || '').trim().toLowerCase();
+    document.querySelectorAll('#discovered-db-list .discovered-item').forEach(function (row) {
+      const name = row.getAttribute('data-name') || '';
+      row.classList.toggle('hidden', needle !== '' && !name.includes(needle));
+    });
+  }
+
+  function copyConnFieldsToPrefix(prefix) {
+    document.getElementById(prefix + '_engine').value = document.getElementById('db_engine').value;
+    document.getElementById(prefix + '_host').value = document.getElementById('db_host').value;
+    document.getElementById(prefix + '_port').value = document.getElementById('db_port').value;
+    document.getElementById(prefix + '_instance').value = document.getElementById('db_instance').value;
+    document.getElementById(prefix + '_username').value = document.getElementById('db_username').value;
+    document.getElementById(prefix + '_password_env').value = document.getElementById('db_password_env').value;
+    document.getElementById(prefix + '_windows_auth').value = document.getElementById('db_windows_auth').checked ? 'true' : 'false';
+    document.getElementById(prefix + '_trust_cert').value = document.getElementById('db_trust_cert').checked ? 'true' : 'false';
+  }
+  function copyConnFieldsToBulkForm() { copyConnFieldsToPrefix('bulk'); }
+  function copyConnFieldsToSingleForm() { copyConnFieldsToPrefix('single'); }
+
+  toggleDbEngineFields();
+
+  async function testSavedConnection(connId, label, btn) {
+    btn.disabled = true;
+    showInlineResult('saved-conn-test-result', null, label + ': ' + (IS_DE ? 'Prüfe Verbindung…' : 'Testing connection…'), []);
+    try {
+      const resp = await fetch('/api/databases/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({ csrf_token: CSRF_TOKEN, connection_id: connId, password_once: document.getElementById('conn_pw_once')?.value || null })
+      });
+      const data = await resp.json();
+      showInlineResult('saved-conn-test-result', !!data.ok, label + ': ' + data.summary, (data.details || []).concat(['op=' + data.operation_id]));
+    } catch (e) {
+      showInlineResult('saved-conn-test-result', false, label + ': ' + e, []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function testDraftConnectionEditor(btn) {
+    btn.disabled = true;
+    showInlineResult('conn-editor-test-result', null, IS_DE ? 'Prüfe DBMS-Verbindung…' : 'Testing DBMS connection…', []);
+    try {
+      const resp = await fetch('/api/databases/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          engine: document.getElementById('conn_engine').value,
+          host: document.getElementById('conn_host').value,
+          port: document.getElementById('conn_port').value,
+          instance_name: document.getElementById('conn_instance').value,
+          username: document.getElementById('conn_user').value,
+          password_env: document.getElementById('conn_pw_env').value,
+          password_once: document.getElementById('conn_pw_once').value,
+          windows_auth: document.getElementById('conn_win_auth').checked,
+          trust_server_certificate: document.getElementById('conn_trust').checked
+        })
+      });
+      const data = await resp.json();
+      showInlineResult('conn-editor-test-result', !!data.ok, data.summary || 'Done', (data.details || []).concat(['op=' + data.operation_id]));
+    } catch (e) {
+      showInlineResult('conn-editor-test-result', false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+</script>
 {% endblock %}
