@@ -24,7 +24,7 @@ use serde::Deserialize;
 
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme};
 use crate::executor::execute_scheduled_action;
-use crate::pipeline::open_configured_storage;
+use crate::pipeline::{check_network_gate, open_configured_storage};
 use crate::scheduler::{CutoverPreconditions, CutoverStateMachine, ScheduledAction};
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 
@@ -372,23 +372,21 @@ async fn dashboard_handler(
     let (locale, theme) = resolve_ui_prefs(&cfg, &params);
     let chrome = UiChrome::build(locale, theme, cfg.mode);
 
-    let (summaries, all_rows, last_test) = if let Ok(cat) = state.catalog.lock() {
+    let (summaries, all_rows, (_, used_bytes), last_test) = if let Ok(cat) = state.catalog.lock() {
         (
             cat.database_summaries().unwrap_or_default(),
             cat.list_backups(None, 5_000).unwrap_or_default(),
+            cat.active_storage_totals().unwrap_or((0, 0)),
             cat.list_restore_tests(1)
                 .unwrap_or_default()
                 .into_iter()
                 .next(),
         )
     } else {
-        (Vec::new(), Vec::new(), None)
+        (Vec::new(), Vec::new(), (0, 0), None)
     };
 
     let manifests: Vec<_> = all_rows.iter().map(|r| r.manifest.clone()).collect();
-    let used_bytes: u64 = manifests
-        .iter()
-        .fold(0u64, |acc, m| acc.saturating_add(m.archive_size_bytes));
     let quota_bytes = cfg.storage.quota_gb.saturating_mul(GIB);
     let forecast = compute_storage_forecast(
         &manifests,
@@ -569,7 +567,7 @@ async fn restore_handler(
                     .catalog
                     .lock()
                     .map(|c| {
-                        c.list_backups(Some(selected_db.trim()), 5_000)
+                        c.list_all_active_for_database(selected_db.trim())
                             .unwrap_or_default()
                     })
                     .unwrap_or_default();
@@ -1189,6 +1187,7 @@ async fn reconstruct_action_handler(State(state): State<Arc<AppState>>) -> impl 
         .map(SecretString::new);
 
     let result: Result<usize, String> = async {
+        check_network_gate(&cfg).await.map_err(|e| e.to_string())?;
         let backend = open_configured_storage(&cfg, smb_pw.as_ref())
             .await
             .map_err(|e| e.to_string())?;
@@ -1256,6 +1255,7 @@ async fn worm_probe_action_handler(State(state): State<Arc<AppState>>) -> impl I
         .map(SecretString::new);
 
     let result: Result<WormProtectionLevel, String> = async {
+        check_network_gate(&cfg).await.map_err(|e| e.to_string())?;
         let backend = open_configured_storage(&cfg, smb_pw.as_ref())
             .await
             .map_err(|e| e.to_string())?;

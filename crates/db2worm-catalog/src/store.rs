@@ -13,7 +13,12 @@ use tracing::{info, warn};
 
 use crate::error::CatalogError;
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+/// Lifecycle state of a cataloged backup archive (#30).
+pub const LIFECYCLE_ACTIVE: &str = "active";
+pub const LIFECYCLE_PENDING_DELETE: &str = "pending_delete";
+pub const LIFECYCLE_DELETED: &str = "deleted";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogBackupRow {
@@ -108,7 +113,7 @@ impl CatalogStore {
                 |row| row.get(0),
             )?;
 
-            if current < CURRENT_SCHEMA_VERSION {
+            if current < 1 {
                 self.conn.execute_batch(
                     "CREATE TABLE IF NOT EXISTS backups (
                          backup_id TEXT NOT NULL,
@@ -153,6 +158,17 @@ impl CatalogStore {
                 )?;
                 self.conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
+                    params![1i64, Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current < 2 {
+                self.conn.execute_batch(
+                    "ALTER TABLE backups ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'active';
+                     CREATE INDEX IF NOT EXISTS idx_backups_active_db_time
+                         ON backups (database_name, lifecycle_state, created_at_epoch DESC);",
+                )?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
                     params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
                 )?;
             }
@@ -194,11 +210,12 @@ impl CatalogStore {
             "INSERT INTO backups (
                  backup_id, target_id, database_name, engine, backup_kind, is_copy_only,
                  created_at_epoch, archive_size_bytes, archive_sha256, rel_path,
-                 verified_worm_level, manifest_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 verified_worm_level, manifest_json, lifecycle_state
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active')
              ON CONFLICT(backup_id, target_id) DO UPDATE SET
                  rel_path = excluded.rel_path,
-                 manifest_json = excluded.manifest_json",
+                 manifest_json = excluded.manifest_json,
+                 lifecycle_state = 'active'",
             params![
                 manifest.backup_id.to_string(),
                 target_id,
@@ -215,6 +232,81 @@ impl CatalogStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Updates a catalog row's lifecycle (`active` -> `pending_delete` -> `deleted`) so pruned
+    /// archives disappear immediately from restore selection and active storage totals (#30).
+    pub fn mark_backup_lifecycle(
+        &self,
+        backup_id: BackupId,
+        target_id: &str,
+        lifecycle_state: &str,
+    ) -> Result<usize, CatalogError> {
+        let updated = self.conn.execute(
+            "UPDATE backups SET lifecycle_state = ?1 WHERE backup_id = ?2 AND target_id = ?3",
+            params![lifecycle_state, backup_id.to_string(), target_id],
+        )?;
+        Ok(updated)
+    }
+
+    /// Lists all `active` and `pending_delete` backups for a target database without a hard 10k row cap
+    /// so high-frequency LOG histories never hide older expired backups from retention (#30).
+    pub fn list_backups_for_retention(
+        &self,
+        database_name: &str,
+        target_id: &str,
+    ) -> Result<Vec<CatalogBackupRow>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT target_id, rel_path, verified_worm_level, manifest_json
+             FROM backups
+             WHERE database_name = ?1
+               AND target_id = ?2
+               AND lifecycle_state IN ('active', 'pending_delete')
+             ORDER BY created_at_epoch ASC",
+        )?;
+        let rows = stmt.query_map(params![database_name, target_id], parse_backup_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Lists `pending_delete` rows whose archive or manifest cleanup was partially interrupted (#30).
+    pub fn list_pending_deletes(
+        &self,
+        database_name: &str,
+        target_id: &str,
+    ) -> Result<Vec<CatalogBackupRow>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT target_id, rel_path, verified_worm_level, manifest_json
+             FROM backups
+             WHERE database_name = ?1
+               AND target_id = ?2
+               AND lifecycle_state = 'pending_delete'
+             ORDER BY created_at_epoch ASC",
+        )?;
+        let rows = stmt.query_map(params![database_name, target_id], parse_backup_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Exact SQL aggregate of total active backup count and archive bytes without row-limit truncation (#30).
+    pub fn active_storage_totals(&self) -> Result<(usize, u64), CatalogError> {
+        let (cnt, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(archive_size_bytes), 0)
+             FROM backups
+             WHERE lifecycle_state = 'active'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((
+            usize::try_from(cnt.max(0)).unwrap_or(0),
+            bytes.max(0).cast_unsigned(),
+        ))
     }
 
     pub fn update_worm_level(
@@ -243,7 +335,7 @@ impl CatalogStore {
             let mut stmt = self.conn.prepare(
                 "SELECT target_id, rel_path, verified_worm_level, manifest_json
                  FROM backups
-                 WHERE database_name = ?1
+                 WHERE database_name = ?1 AND lifecycle_state = 'active'
                  ORDER BY created_at_epoch DESC
                  LIMIT ?2",
             )?;
@@ -255,6 +347,7 @@ impl CatalogStore {
             let mut stmt = self.conn.prepare(
                 "SELECT target_id, rel_path, verified_worm_level, manifest_json
                  FROM backups
+                 WHERE lifecycle_state = 'active'
                  ORDER BY created_at_epoch DESC
                  LIMIT ?1",
             )?;
@@ -266,10 +359,18 @@ impl CatalogStore {
         Ok(out)
     }
 
+    /// Lists all active backups for a database without any arbitrary row limit (for restore selection, #30).
+    pub fn list_all_active_for_database(
+        &self,
+        database_name: &str,
+    ) -> Result<Vec<CatalogBackupRow>, CatalogError> {
+        self.list_backups(Some(database_name), usize::MAX)
+    }
+
     /// Computes per-database dashboard summaries ("Recoverable up to HH:MM", WORM level, totals).
-    /// Distinguishes `latest_uploaded_utc` from `recoverable_until_utc` using real chain/anchor checks (#9).
+    /// Reads all active backups without truncation (#30) and computes honest chain/anchor recovery (#9).
     pub fn database_summaries(&self) -> Result<Vec<DatabaseSummary>, CatalogError> {
-        let rows = self.list_backups(None, 50_000)?;
+        let rows = self.list_backups(None, usize::MAX)?;
         let mut grouped: std::collections::BTreeMap<
             String,
             (DatabaseSummary, Vec<BackupManifest>),

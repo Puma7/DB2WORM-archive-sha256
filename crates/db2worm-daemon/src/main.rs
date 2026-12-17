@@ -653,7 +653,10 @@ mod tests {
             ))
             .unwrap();
 
-        let mut cfg = DaemonConfig::default();
+        let mut cfg = DaemonConfig {
+            network_profile: db2worm_core::NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
         cfg.storage.local_path = Some(dir.path().join("nas"));
         cfg.storage.smb_unc = None;
         let state = Arc::new(AppState {

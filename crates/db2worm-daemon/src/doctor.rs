@@ -109,19 +109,37 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }),
     }
 
-    // 3. Network Pre-Flight Gate (TailscaleStrict or OfflineLan)
-    match check_network_gate(cfg).await {
-        Ok(()) => checks.push(DoctorCheck {
-            name: "network_gate".to_string(),
-            status: CheckStatus::Ok,
-            detail: format!("Passed ({:?})", cfg.network_profile),
-        }),
-        Err(err) => checks.push(DoctorCheck {
-            name: "network_gate".to_string(),
-            status: CheckStatus::Fail,
-            detail: err.to_string(),
-        }),
-    }
+    // 3. Network Pre-Flight Gate (TailscaleStrict or OfflineLan) — surfaces warnings (#70)
+    let network_gate_ok = match check_network_gate(cfg).await {
+        Ok(report) if report.warnings.is_empty() => {
+            checks.push(DoctorCheck {
+                name: "network_gate".to_string(),
+                status: CheckStatus::Ok,
+                detail: format!("Passed ({:?})", cfg.network_profile),
+            });
+            true
+        }
+        Ok(report) => {
+            checks.push(DoctorCheck {
+                name: "network_gate".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "Passed with warnings ({:?}): {}",
+                    cfg.network_profile,
+                    report.warnings.join("; ")
+                ),
+            });
+            true
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "network_gate".to_string(),
+                status: CheckStatus::Fail,
+                detail: err.to_string(),
+            });
+            false
+        }
+    };
 
     // 4. Local staging DiskGuard
     let disk_cfg = DiskGuardConfig::default();
@@ -144,25 +162,35 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }),
     }
 
-    // 5. Storage target & honest WORM profile assessment
+    // 5. Storage target & honest WORM profile assessment (skipped when network gate failed, #70!)
     let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
         .ok()
         .map(SecretString::new);
     let assessment = cfg.storage.vendor_profile.assess(locale);
-    match open_configured_storage(cfg, smb_pw.as_ref()).await {
-        Ok(_) => checks.push(DoctorCheck {
-            name: "storage".to_string(),
-            status: CheckStatus::Ok,
-            detail: format!(
-                "Reachable (profile={:?}, max_worm={:?}): {}",
-                cfg.storage.vendor_profile, assessment.max_achievable_level, assessment.guidance
-            ),
-        }),
-        Err(err) => checks.push(DoctorCheck {
+    if !network_gate_ok {
+        checks.push(DoctorCheck {
             name: "storage".to_string(),
             status: CheckStatus::Fail,
-            detail: err.to_string(),
-        }),
+            detail: "Skipped storage connection because network_gate failed (#70)".to_string(),
+        });
+    } else {
+        match open_configured_storage(cfg, smb_pw.as_ref()).await {
+            Ok(_) => checks.push(DoctorCheck {
+                name: "storage".to_string(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "Reachable (profile={:?}, max_worm={:?}): {}",
+                    cfg.storage.vendor_profile,
+                    assessment.max_achievable_level,
+                    assessment.guidance
+                ),
+            }),
+            Err(err) => checks.push(DoctorCheck {
+                name: "storage".to_string(),
+                status: CheckStatus::Fail,
+                detail: err.to_string(),
+            }),
+        }
     }
 
     // 6. Secret presence check (NEVER prints secret values!)
@@ -285,12 +313,9 @@ mod tests {
 
         let report = run_doctor(&cfg, Locale::En).await;
         assert_eq!(report.checks.len(), 6);
-        assert!(
-            report
-                .checks
-                .iter()
-                .any(|c| c.name == "network_gate" && c.status == CheckStatus::Ok)
-        );
+        assert!(report.checks.iter().any(|c| c.name == "network_gate"
+            && matches!(c.status, CheckStatus::Ok | CheckStatus::Warn)
+            && c.detail.contains("OfflineLan")));
         assert!(
             report
                 .checks

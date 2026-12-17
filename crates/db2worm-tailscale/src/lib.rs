@@ -9,12 +9,17 @@ use db2worm_core::{DEFAULT_KEY_EXPIRY_WARNING_DAYS, NetworkProfile};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use cli::{find_tailscale_binary, run_preflight};
+pub use cli::{
+    TAILSCALE_CLI_TIMEOUT_SECS, find_tailscale_binary, parse_debug_prefs_unattended, run_preflight,
+};
 
 #[derive(Debug, Error)]
 pub enum TailscaleError {
     #[error("Tailscale binary not found")]
     BinaryNotFound,
+
+    #[error("Tailscale CLI timed out after {0}s")]
+    Timeout(u64),
 
     #[error("Tailscale CLI failed with status {code:?}: {stderr}")]
     CommandFailed { code: Option<i32>, stderr: String },
@@ -61,13 +66,22 @@ pub struct PreflightReport {
     pub errors: Vec<String>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RawTailscaleStatus {
     backend_state: Option<String>,
     #[serde(rename = "Self")]
     self_node: Option<RawNode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     peer: HashMap<String, RawNode>,
 }
 
@@ -77,7 +91,11 @@ struct RawNode {
     host_name: Option<String>,
     #[serde(rename = "DNSName")]
     dns_name: Option<String>,
-    #[serde(rename = "TailscaleIPs", default)]
+    #[serde(
+        rename = "TailscaleIPs",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     tailscale_ips: Vec<String>,
     online: Option<bool>,
     key_expiry: Option<String>,
@@ -130,53 +148,77 @@ pub fn evaluate_status_json(
     }
 
     let self_dns_name = raw.self_node.as_ref().and_then(|n| n.dns_name.clone());
-    let self_key_expiry = raw
-        .self_node
-        .as_ref()
-        .and_then(|n| parse_expiry(n.key_expiry.as_deref()));
-    check_key_expiry(
-        "Local server",
-        self_key_expiry,
-        now_utc,
-        config.key_expiry_warning_days,
-        &mut warnings,
-        &mut errors,
-    );
-
-    let target_str = target_ip.to_string();
-    let matched_peer = raw
-        .peer
-        .values()
-        .find(|peer| peer.tailscale_ips.iter().any(|ip| ip == &target_str));
-
-    let (target_peer_hostname, target_peer_online, target_peer_key_expiry) =
-        if let Some(peer) = matched_peer {
-            let expiry = parse_expiry(peer.key_expiry.as_deref());
-            let name = peer
-                .host_name
-                .clone()
-                .or_else(|| peer.dns_name.clone())
-                .unwrap_or_else(|| target_str.clone());
-            if peer.online != Some(true) {
-                errors.push(format!(
-                    "Tailscale target peer '{name}' ({target_ip}) is offline."
-                ));
-            }
+    let self_expiry_res =
+        parse_expiry(raw.self_node.as_ref().and_then(|n| n.key_expiry.as_deref()));
+    let self_key_expiry = match self_expiry_res {
+        ExpiryParse::Valid(dt) => {
             check_key_expiry(
-                &format!("Target NAS '{name}'"),
-                expiry,
+                "Local server",
+                Some(dt),
                 now_utc,
                 config.key_expiry_warning_days,
                 &mut warnings,
                 &mut errors,
             );
-            (Some(name), peer.online, expiry)
-        } else {
+            Some(dt)
+        }
+        ExpiryParse::NeverExpires => None,
+        ExpiryParse::Unparseable(raw_val) => {
             errors.push(format!(
-                "No Tailscale peer with target IP {target_ip} found in the active tailnet."
+                "Local server: unparseable Tailscale KeyExpiry timestamp '{raw_val}' (failing closed)."
             ));
-            (None, None, None)
+            None
+        }
+    };
+
+    let target_str = target_ip.to_string();
+    // Compare parsed `IpAddr` values so IPv6 casing & zero-compression variants match accurately (#53).
+    let matched_peer = raw.peer.values().find(|peer| {
+        peer.tailscale_ips
+            .iter()
+            .any(|ip| ip.trim().parse::<IpAddr>().ok() == Some(target_ip))
+    });
+
+    let (target_peer_hostname, target_peer_online, target_peer_key_expiry) = if let Some(peer) =
+        matched_peer
+    {
+        let name = peer
+            .host_name
+            .clone()
+            .or_else(|| peer.dns_name.clone())
+            .unwrap_or_else(|| target_str.clone());
+        if peer.online != Some(true) {
+            errors.push(format!(
+                "Tailscale target peer '{name}' ({target_ip}) is offline."
+            ));
+        }
+        let expiry = match parse_expiry(peer.key_expiry.as_deref()) {
+            ExpiryParse::Valid(dt) => {
+                check_key_expiry(
+                    &format!("Target NAS '{name}'"),
+                    Some(dt),
+                    now_utc,
+                    config.key_expiry_warning_days,
+                    &mut warnings,
+                    &mut errors,
+                );
+                Some(dt)
+            }
+            ExpiryParse::NeverExpires => None,
+            ExpiryParse::Unparseable(raw_val) => {
+                errors.push(format!(
+                        "Target NAS '{name}': unparseable Tailscale KeyExpiry timestamp '{raw_val}' (failing closed)."
+                    ));
+                None
+            }
         };
+        (Some(name), peer.online, expiry)
+    } else {
+        errors.push(format!(
+            "No Tailscale peer with target IP {target_ip} found in the active tailnet."
+        ));
+        (None, None, None)
+    };
 
     if is_windows_host && config.require_unattended_on_windows {
         match unattended_mode {
@@ -212,15 +254,24 @@ pub fn evaluate_status_json(
     })
 }
 
-fn parse_expiry(raw: Option<&str>) -> Option<DateTime<Utc>> {
-    let text = raw?.trim();
+enum ExpiryParse {
+    Valid(DateTime<Utc>),
+    NeverExpires,
+    Unparseable(String),
+}
+
+fn parse_expiry(raw: Option<&str>) -> ExpiryParse {
+    let Some(text) = raw.map(str::trim) else {
+        return ExpiryParse::NeverExpires;
+    };
     if text.is_empty() || text.starts_with("0001-01-01") {
         // Tailscale uses Go zero-time when Key Expiry is disabled.
-        return None;
+        return ExpiryParse::NeverExpires;
     }
-    DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+    match DateTime::parse_from_rfc3339(text) {
+        Ok(dt) => ExpiryParse::Valid(dt.with_timezone(&Utc)),
+        Err(_) => ExpiryParse::Unparseable(text.to_string()),
+    }
 }
 
 fn check_key_expiry(
@@ -404,6 +455,55 @@ mod tests {
             evaluate_status_json(&cfg, target, &expired_json, Some(true), now, false).unwrap();
         assert!(!fail_rep.passed);
         assert_eq!(fail_rep.errors.len(), 2);
+
+        // Regression tests for #53: Go `null` maps/arrays, IPv6 normalization, fail-closed unparseable KeyExpiry, ForceDaemon!
+        let go_null_json = r#"{
+            "BackendState": "Running",
+            "Self": { "HostName": "sql", "TailscaleIPs": null, "Online": true },
+            "Peer": null
+        }"#;
+        let null_rep =
+            evaluate_status_json(&cfg, target, go_null_json, Some(true), now, false).unwrap();
+        assert!(!null_rep.passed);
+        assert!(
+            null_rep
+                .errors
+                .iter()
+                .any(|e| e.contains("No Tailscale peer"))
+        );
+
+        let ipv6_json = r#"{
+            "BackendState": "Running",
+            "Self": { "HostName": "sql", "TailscaleIPs": ["fd7a:115c:a1e0::2"], "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+            "Peer": {
+                "nk:1": {
+                    "HostName": "nas-v6",
+                    "TailscaleIPs": ["FD7A:115C:A1E0:0000:0000:0000:0000:0001"],
+                    "Online": true,
+                    "KeyExpiry": "0001-01-01T00:00:00Z"
+                }
+            }
+        }"#;
+        let v6_target = IpAddr::from_str("fd7a:115c:a1e0::1").unwrap();
+        let v6_rep =
+            evaluate_status_json(&cfg, v6_target, ipv6_json, Some(true), now, false).unwrap();
+        assert!(v6_rep.passed, "unexpected IPv6 errors: {:?}", v6_rep.errors);
+        assert_eq!(v6_rep.target_peer_hostname.as_deref(), Some("nas-v6"));
+
+        let bad_expiry_json = SAMPLE_STATUS_OK.replace(
+            r#""KeyExpiry": "0001-01-01T00:00:00Z""#,
+            r#""KeyExpiry": "not-a-timestamp""#,
+        );
+        let bad_exp_rep =
+            evaluate_status_json(&cfg, target, &bad_expiry_json, Some(true), now, false).unwrap();
+        assert!(!bad_exp_rep.passed);
+        assert_eq!(bad_exp_rep.errors.len(), 2);
+        assert!(bad_exp_rep.errors[0].contains("unparseable"));
+
+        // `ForceDaemon` parsing with Go `omitempty` semantics (#53)
+        assert!(parse_debug_prefs_unattended(r#"{"ForceDaemon": true}"#).unwrap());
+        assert!(!parse_debug_prefs_unattended(r#"{"ForceDaemon": false}"#).unwrap());
+        assert!(!parse_debug_prefs_unattended(r#"{}"#).unwrap());
     }
 
     #[tokio::test]

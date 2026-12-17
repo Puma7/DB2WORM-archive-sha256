@@ -6,7 +6,10 @@ pub mod store;
 pub use error::CatalogError;
 pub use forecast::{FORECAST_WINDOW_DAYS, StorageForecast, compute_storage_forecast};
 pub use retention::{DEFAULT_FRESH_FULL_MAX_HOURS, RetentionPlan, RetentionPolicy, plan_retention};
-pub use store::{CatalogBackupRow, CatalogStore, DatabaseSummary, RestoreTestRecord};
+pub use store::{
+    CatalogBackupRow, CatalogStore, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED,
+    LIFECYCLE_PENDING_DELETE, RestoreTestRecord,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -255,6 +258,354 @@ mod tests {
         let plan_b = plan_retention(&ret_only_chain, &policy_short_worm, now);
         assert!(plan_b.deletable.is_empty());
         assert_eq!(plan_b.protected_by_chain, 1);
+
+        // Regression test for #8: bridge LOG crossing retention cutoff MUST be protected + invariant check!
+        let cutoff = now - Duration::days(35);
+        let mk_lsn_manifest = |kind: BackupKind,
+                               created: chrono::DateTime<Utc>,
+                               first: &str,
+                               last: &str,
+                               guid: &str,
+                               diff_base: Option<&str>,
+                               fork: &str|
+         -> BackupManifest {
+            let mut m = mk_manifest_at("erp", kind, created, GIB, false);
+            m.mssql_lsn = Some(db2worm_core::MsSqlLsnMetadata {
+                first_lsn: first.to_string(),
+                last_lsn: last.to_string(),
+                checkpoint_lsn: first.to_string(),
+                database_backup_lsn: "0".to_string(),
+                backup_set_guid: guid.to_string(),
+                differential_base_guid: diff_base.map(str::to_string),
+                recovery_fork_id: fork.to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(created),
+                backup_finish_utc: Some(created),
+                server_utc_offset_minutes: Some(0),
+                logical_files: Vec::new(),
+            });
+            m
+        };
+        let to_hdr = |m: &BackupManifest| -> db2worm_db_mssql::BackupHeaderInfo {
+            let l = m.mssql_lsn.as_ref().unwrap();
+            db2worm_db_mssql::BackupHeaderInfo {
+                file_path: m.archive_file_name.clone(),
+                database_name: m.database_name.clone(),
+                backup_kind: m.backup_kind,
+                is_copy_only: m.is_copy_only,
+                is_damaged: l.is_damaged,
+                first_lsn: l.first_lsn.parse().unwrap(),
+                last_lsn: l.last_lsn.parse().unwrap(),
+                checkpoint_lsn: l.checkpoint_lsn.parse().unwrap(),
+                database_backup_lsn: l.database_backup_lsn.parse().unwrap(),
+                backup_set_guid: l.backup_set_guid.clone(),
+                differential_base_guid: l.differential_base_guid.clone(),
+                recovery_fork_id: l.recovery_fork_id.clone(),
+                backup_start_utc: l.backup_start_utc.unwrap(),
+                backup_finish_utc: l.backup_finish_utc.unwrap(),
+                server_utc_offset_minutes: l.server_utc_offset_minutes,
+                logical_files: Vec::new(),
+            }
+        };
+
+        let m_old_del_full = mk_lsn_manifest(
+            BackupKind::Full,
+            cutoff - Duration::days(10),
+            "0",
+            "50",
+            "g-old",
+            None,
+            "fork-1",
+        );
+        let m_old_del_log = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::days(9),
+            "50",
+            "80",
+            "g-old-log",
+            None,
+            "fork-1",
+        );
+        let m_bridge_full = mk_lsn_manifest(
+            BackupKind::Full,
+            cutoff - Duration::minutes(90),
+            "0",
+            "100",
+            "g-f1",
+            None,
+            "fork-1",
+        );
+        // Wrong-fork log in same time window must NOT be treated as bridge log (kills same_fork mutant!)
+        let m_other_fork_log = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::minutes(10),
+            "100",
+            "150",
+            "g-other-fork",
+            None,
+            "fork-OTHER",
+        );
+        let m_bridge_log_a = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::minutes(5),
+            "100",
+            "150",
+            "g-la",
+            None,
+            "fork-1",
+        );
+        let m_in_win_log_b = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff + Duration::minutes(5),
+            "150",
+            "200",
+            "g-lb",
+            None,
+            "fork-1",
+        );
+        let m_fresh_full = mk_lsn_manifest(
+            BackupKind::Full,
+            now - Duration::hours(1),
+            "201",
+            "300",
+            "g-f2",
+            None,
+            "fork-1",
+        );
+        let bridge_set = vec![
+            m_old_del_full.clone(),
+            m_old_del_log.clone(),
+            m_bridge_full.clone(),
+            m_other_fork_log.clone(),
+            m_bridge_log_a.clone(),
+            m_in_win_log_b.clone(),
+            m_fresh_full.clone(),
+        ];
+        let default_pol = RetentionPolicy::default();
+        let before_hdrs: Vec<_> = bridge_set.iter().map(to_hdr).collect();
+        let before_plan = db2worm_db_mssql::resolve_restore_chain(
+            &before_hdrs,
+            Some(m_in_win_log_b.created_at_utc),
+        )
+        .unwrap();
+        assert_eq!(before_plan.steps.len(), 3);
+
+        let bridge_ret = plan_retention(&bridge_set, &default_pol, now);
+        assert!(!bridge_ret.aborted_no_fresh_full);
+        // Bridge FULL + Bridge LOG A MUST NOT be deletable; old chain + wrong-fork log ARE deletable!
+        let del_ids: std::collections::HashSet<_> =
+            bridge_ret.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(!del_ids.contains(&m_bridge_full.backup_id));
+        assert!(!del_ids.contains(&m_bridge_log_a.backup_id));
+        assert!(del_ids.contains(&m_old_del_full.backup_id));
+        assert!(del_ids.contains(&m_old_del_log.backup_id));
+        assert!(del_ids.contains(&m_other_fork_log.backup_id));
+        assert_eq!(bridge_ret.protected_by_chain, 2);
+
+        // Invariant (#8): every in-window point resolvable BEFORE pruning MUST stay resolvable AFTER pruning!
+        let remaining_hdrs: Vec<_> = bridge_set
+            .iter()
+            .filter(|m| !del_ids.contains(&m.backup_id))
+            .map(to_hdr)
+            .collect();
+        for target_ts in [m_in_win_log_b.created_at_utc, m_fresh_full.created_at_utc] {
+            assert!(
+                db2worm_db_mssql::resolve_restore_chain(&remaining_hdrs, Some(target_ts)).is_ok(),
+                "in-window target {target_ts} must stay resolvable after pruning"
+            );
+        }
+
+        // Actual DIFF base matching (`differential_base_guid`) + wrong-GUID DIFF ignored + missing-base fail-closed (#8):
+        let f_real_base = mk_lsn_manifest(
+            BackupKind::Full,
+            cutoff - Duration::days(3),
+            "10",
+            "20",
+            "g-base-A",
+            None,
+            "fork-1",
+        );
+        let f_other = mk_lsn_manifest(
+            BackupKind::Full,
+            cutoff - Duration::days(2),
+            "20",
+            "30",
+            "g-base-B",
+            None,
+            "fork-1",
+        );
+        let d_in_window = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff + Duration::hours(1),
+            "30",
+            "40",
+            "g-diff-A",
+            Some("g-base-A"),
+            "fork-1",
+        );
+        let diff_plan = plan_retention(
+            &[
+                f_real_base.clone(),
+                f_other.clone(),
+                d_in_window,
+                m_fresh_full.clone(),
+            ],
+            &default_pol,
+            now,
+        );
+        let diff_del: std::collections::HashSet<_> =
+            diff_plan.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(!diff_del.contains(&f_real_base.backup_id));
+        assert!(diff_del.contains(&f_other.backup_id));
+
+        // Fail-closed when base FULL for retained DIFF/LOG is missing (dependencies cannot be established, #8)
+        let orphan_older = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::days(5),
+            "1",
+            "5",
+            "g-orph-old",
+            None,
+            "fork-1",
+        );
+        let orphan_retained = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff + Duration::hours(1),
+            "50",
+            "60",
+            "g-orph-diff",
+            Some("g-missing-full"),
+            "fork-1",
+        );
+        let fail_closed = plan_retention(
+            &[orphan_older.clone(), orphan_retained, m_fresh_full],
+            &default_pol,
+            now,
+        );
+        assert!(
+            !fail_closed
+                .deletable
+                .iter()
+                .any(|m| m.backup_id == orphan_older.backup_id)
+        );
+
+        // Regression test for #67: Test-mode daily COPY_ONLY FULL series MUST prune old unlocked copies!
+        let mut copy_only_series = Vec::new();
+        for day in 0..120 {
+            copy_only_series.push(mk_manifest_at(
+                "testdb",
+                BackupKind::Full,
+                now - Duration::days(day),
+                GIB,
+                true,
+            ));
+        }
+        let co_plan = plan_retention(&copy_only_series, &default_pol, now);
+        assert!(!co_plan.aborted_no_fresh_full);
+        assert_eq!(co_plan.deletable.len(), 84); // Days 36..=119 deleted; Days 0..=35 retained!
+
+        // Mixed cutover: expired copy-only pruned while regular chain without fresh regular FULL stays aborted (#67)
+        let mixed_cutover = vec![
+            mk_manifest_at(
+                "mix",
+                BackupKind::Full,
+                now - Duration::days(50),
+                GIB,
+                false,
+            ),
+            mk_manifest_at("mix", BackupKind::Full, now - Duration::days(50), GIB, true),
+            mk_manifest_at("mix", BackupKind::Full, now - Duration::hours(1), GIB, true),
+        ];
+        let mix_plan = plan_retention(&mixed_cutover, &default_pol, now);
+        assert!(mix_plan.aborted_no_fresh_full);
+        assert_eq!(mix_plan.deletable.len(), 1);
+        assert!(mix_plan.deletable[0].is_copy_only);
+
+        // Anchor via DIFF protects FULL + DIFF + post-DIFF bridge/quiet LOGs while allowing pre-DIFF LOG pruning (#8)
+        let f_diff_anchor = mk_lsn_manifest(
+            BackupKind::Full,
+            cutoff - Duration::hours(6),
+            "100",
+            "120",
+            "g-fda",
+            None,
+            "fork-2",
+        );
+        let log_pre_diff = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::hours(5),
+            "120",
+            "140",
+            "g-lpre",
+            None,
+            "fork-2",
+        );
+        let diff_anchor = mk_lsn_manifest(
+            BackupKind::Diff,
+            cutoff - Duration::hours(3),
+            "140",
+            "160",
+            "g-da",
+            Some("g-fda"),
+            "fork-2",
+        );
+        let log_quiet_post_diff = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::hours(2),
+            "160",
+            "160",
+            "g-lquiet",
+            None,
+            "fork-2",
+        );
+        let log_post_diff_bridge = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff - Duration::minutes(10),
+            "160",
+            "180",
+            "g-lpost",
+            None,
+            "fork-2",
+        );
+        let log_after_cutoff = mk_lsn_manifest(
+            BackupKind::Log,
+            cutoff + Duration::minutes(10),
+            "180",
+            "200",
+            "g-lin",
+            None,
+            "fork-2",
+        );
+        let fresh_f2 = mk_lsn_manifest(
+            BackupKind::Full,
+            now - Duration::hours(1),
+            "200",
+            "220",
+            "g-f2-fresh",
+            None,
+            "fork-2",
+        );
+        let da_plan = plan_retention(
+            &[
+                f_diff_anchor.clone(),
+                log_pre_diff.clone(),
+                diff_anchor.clone(),
+                log_quiet_post_diff.clone(),
+                log_post_diff_bridge.clone(),
+                log_after_cutoff,
+                fresh_f2,
+            ],
+            &default_pol,
+            now,
+        );
+        let da_del: std::collections::HashSet<_> =
+            da_plan.deletable.iter().map(|m| m.backup_id).collect();
+        assert!(da_del.contains(&log_pre_diff.backup_id));
+        assert!(!da_del.contains(&f_diff_anchor.backup_id));
+        assert!(!da_del.contains(&diff_anchor.backup_id));
+        assert!(!da_del.contains(&log_quiet_post_diff.backup_id));
+        assert!(!da_del.contains(&log_post_diff_bridge.backup_id));
+        assert_eq!(da_plan.protected_by_chain, 4);
     }
 
     #[tokio::test]
@@ -279,7 +630,7 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
 
         let imported = store
             .reconstruct_from_storage("synology-1", &backend, "DB2WORM")
@@ -389,6 +740,53 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // Regression test for #30: lifecycle retirement removes deleted archives from active totals & restore selection
+        let (cnt_before, bytes_before) = store.active_storage_totals().unwrap();
+        assert_eq!(cnt_before, 4);
+        assert!(bytes_before > 0);
+        assert_eq!(
+            store
+                .mark_backup_lifecycle(m_log.backup_id, "synology-1", LIFECYCLE_PENDING_DELETE)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_pending_deletes("eazybusiness", "synology-1")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_backups_for_retention("eazybusiness", "synology-1")
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            store
+                .list_all_active_for_database("eazybusiness")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .mark_backup_lifecycle(m_log.backup_id, "synology-1", LIFECYCLE_DELETED)
+                .unwrap(),
+            1
+        );
+        let (cnt_after, _) = store.active_storage_totals().unwrap();
+        assert_eq!(cnt_after, 3);
+        assert_eq!(
+            store
+                .list_backups_for_retention("eazybusiness", "synology-1")
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -401,7 +799,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 1);
+                    assert_eq!(store.schema_version().unwrap(), 2);
                 }));
             }
             for h in handles {

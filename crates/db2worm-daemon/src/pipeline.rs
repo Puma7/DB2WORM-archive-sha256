@@ -6,7 +6,10 @@ use std::time::Instant;
 use async_trait::async_trait;
 use chrono::Utc;
 use db2worm_archiver::SevenZipArchiver;
-use db2worm_catalog::{CatalogStore, RestoreTestRecord, RetentionPolicy, plan_retention};
+use db2worm_catalog::{
+    CatalogStore, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE, RestoreTestRecord,
+    RetentionPolicy, plan_retention,
+};
 use db2worm_core::{
     AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, DiskGuardConfig,
     MANIFEST_SCHEMA_VERSION, MsSqlLsnMetadata, NetworkProfile, OperationId, PgGlobalsStatus,
@@ -22,9 +25,9 @@ use db2worm_restore::{
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
     S3ObjectLockMode, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError,
-    upload_backup_atomic,
+    extract_host_from_endpoint, upload_backup_atomic,
 };
-use db2worm_tailscale::{TailscaleConfig, run_preflight};
+use db2worm_tailscale::{PreflightReport, TailscaleConfig, run_preflight};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -258,21 +261,86 @@ pub async fn open_configured_storage(
     Ok(Box::new(Smb3StorageBackend::connect(&smb_cfg).await?))
 }
 
-/// Checks network pre-flight (TailscaleStrict or OfflineLan) before touching database or storage.
-pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<(), PipelineError> {
-    let target_ip: IpAddr = match cfg.tailscale_target_ip.as_deref() {
-        Some(raw) => raw.parse().map_err(|e| {
-            PipelineError::PreflightBlocked(format!("invalid tailscale_target_ip '{raw}': {e}"))
-        })?,
+/// Extracts the configured remote storage host (from `s3_endpoint` or `smb_unc`) when `local_path` is unset (#70).
+#[must_use]
+pub fn extract_remote_storage_host(cfg: &DaemonConfig) -> Option<String> {
+    if cfg.storage.local_path.is_some() {
+        return None;
+    }
+    if let Some(ep) = cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(authority) = extract_host_from_endpoint(ep)
+    {
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(rest)
+        } else {
+            authority.split(':').next().unwrap_or(&authority)
+        };
+        if !host.is_empty() {
+            return Some(host.to_string());
+        }
+    }
+    if let Some(unc) = cfg
+        .storage
+        .smb_unc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let stripped = unc.trim_start_matches(['\\', '/']);
+        let host = stripped.split(['\\', '/']).next().unwrap_or("").trim();
+        if !host.is_empty() {
+            return Some(host.trim_matches(['[', ']']).to_string());
+        }
+    }
+    None
+}
+
+/// Checks network pre-flight (TailscaleStrict or OfflineLan) BEFORE opening any storage connection,
+/// verifies `tailscale_target_ip` matches the remote storage host when both are IPs, and returns the
+/// full `PreflightReport` so callers surface key-expiry & unattended-mode warnings (#70).
+pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, PipelineError> {
+    let storage_host = extract_remote_storage_host(cfg);
+    let storage_ip = storage_host
+        .as_deref()
+        .and_then(|h| h.parse::<IpAddr>().ok());
+
+    let target_ip: IpAddr = match cfg
+        .tailscale_target_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let ip: IpAddr = raw.parse().map_err(|e| {
+                PipelineError::PreflightBlocked(format!("invalid tailscale_target_ip '{raw}': {e}"))
+            })?;
+            if cfg.network_profile == NetworkProfile::TailscaleStrict
+                && let Some(s_ip) = storage_ip
+                && s_ip != ip
+            {
+                return Err(PipelineError::PreflightBlocked(format!(
+                    "tailscale_target_ip ({ip}) does not match configured remote storage host IP ({s_ip})"
+                )));
+            }
+            ip
+        }
         None if cfg.network_profile == NetworkProfile::OfflineLan => {
-            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            storage_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
         }
-        None => {
-            return Err(PipelineError::PreflightBlocked(
-                "tailscale_target_ip is required when network_profile = tailscale_strict"
-                    .to_string(),
-            ));
-        }
+        None => match storage_ip {
+            Some(derived) => derived,
+            None => {
+                return Err(PipelineError::PreflightBlocked(
+                    "tailscale_target_ip is required when network_profile = tailscale_strict"
+                        .to_string(),
+                ));
+            }
+        },
     };
 
     let ts_cfg = TailscaleConfig {
@@ -280,10 +348,13 @@ pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<(), PipelineError>
         ..Default::default()
     };
     let report = run_preflight(&ts_cfg, target_ip).await?;
+    for w in &report.warnings {
+        warn!(target_ip = %target_ip, warning = %w, "Tailscale pre-flight warning");
+    }
     if !report.passed {
         return Err(PipelineError::PreflightBlocked(report.errors.join("; ")));
     }
-    Ok(())
+    Ok(report)
 }
 
 /// Runs the complete end-to-end DB2WORM backup pipeline:
@@ -411,7 +482,7 @@ pub async fn execute_backup_pipeline(
     let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
 
     // 7. Record backup & audit event in reconstructible SQLite catalog (never hold Mutex across `.await`)
-    let (existing, all_manifests) = {
+    let (existing, all_manifests, pending_rows) = {
         let cat = catalog
             .lock()
             .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
@@ -431,41 +502,104 @@ pub async fn execute_backup_pipeline(
                 honest_worm
             ),
         ))?;
-        let rows = cat.list_backups(Some(&manifest.database_name), 10_000)?;
+        // Read ALL active/pending_delete rows for this DB+target without a 10k row cap (#30)!
+        let rows =
+            cat.list_backups_for_retention(&manifest.database_name, &cfg.storage.target_id)?;
+        let pending = cat.list_pending_deletes(&manifest.database_name, &cfg.storage.target_id)?;
         let manifests: Vec<BackupManifest> = rows.iter().map(|r| r.manifest.clone()).collect();
-        (rows, manifests)
+        (rows, manifests, pending)
     };
 
-    // 8. Dependency- & WORM-aware retention sweep
+    // 8. Dependency- & WORM-aware retention sweep with lifecycle reconciliation (#8, #30, #67)
     let policy = RetentionPolicy {
         retention_days: cfg.storage.retention_days,
         worm_lock_days: cfg.storage.worm_lock_days,
         require_fresh_full_hours: 48,
     };
     let ret_plan = plan_retention(&all_manifests, &policy, Utc::now());
-    let mut retention_deleted = 0usize;
-    if !ret_plan.aborted_no_fresh_full {
-        for candidate in &ret_plan.deletable {
-            if let Some(row) = existing
+    if ret_plan.aborted_no_fresh_full {
+        warn!(
+            operation_id = %op_id,
+            db = %manifest.database_name,
+            "Retention cleanup skipped for regular backups: no fresh regular FULL within 48h (#67)"
+        );
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "retention.skipped",
+                format!(
+                    "{}: retention deferred for regular chain (no fresh regular FULL within 48h)",
+                    manifest.database_name
+                ),
+            ));
+        }
+    }
+
+    // Reconcile any previously partial `pending_delete` rows + newly eligible `ret_plan.deletable` rows.
+    let mut to_purge: Vec<db2worm_catalog::CatalogBackupRow> = pending_rows;
+    for candidate in &ret_plan.deletable {
+        if let Some(row) = existing
+            .iter()
+            .find(|r| r.manifest.backup_id == candidate.backup_id)
+            && !to_purge
                 .iter()
-                .find(|r| r.manifest.archive_file_name == candidate.archive_file_name)
-            {
-                match backend.delete_all_versions(&row.rel_path).await {
-                    Ok(removed) if removed > 0 => {
-                        let manifest_rel =
-                            format!("{}{}", row.rel_path, db2worm_core::MANIFEST_FILE_SUFFIX);
-                        let _ = backend.delete_all_versions(&manifest_rel).await;
-                        retention_deleted += 1;
-                    }
-                    Ok(_) => {}
-                    Err(StorageError::AccessDenied { .. }) => {
-                        // Active WORM compliance lock on NAS — expected, never treat as fatal.
-                        warn!(path = %row.rel_path, "Skipping WORM-locked file during retention");
-                    }
-                    Err(err) => {
-                        warn!(path = %row.rel_path, error = %err, "Retention delete deferred");
-                    }
+                .any(|p| p.manifest.backup_id == row.manifest.backup_id)
+        {
+            to_purge.push(row.clone());
+        }
+    }
+
+    let mut retention_deleted = 0usize;
+    for row in &to_purge {
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.mark_backup_lifecycle(
+                row.manifest.backup_id,
+                &row.target_id,
+                LIFECYCLE_PENDING_DELETE,
+            );
+        }
+        let archive_gone = match backend.delete_all_versions(&row.rel_path).await {
+            Ok(_) | Err(StorageError::NotFound(_)) => true,
+            Err(StorageError::AccessDenied { .. }) => {
+                // Active WORM compliance lock on NAS — expected, restore to active until lock expires.
+                warn!(path = %row.rel_path, "Skipping WORM-locked file during retention");
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.mark_backup_lifecycle(
+                        row.manifest.backup_id,
+                        &row.target_id,
+                        LIFECYCLE_ACTIVE,
+                    );
                 }
+                false
+            }
+            Err(err) => {
+                warn!(path = %row.rel_path, error = %err, "Retention archive delete deferred");
+                false
+            }
+        };
+
+        if archive_gone {
+            let manifest_rel = format!("{}{}", row.rel_path, db2worm_core::MANIFEST_FILE_SUFFIX);
+            let manifest_gone = match backend.delete_all_versions(&manifest_rel).await {
+                Ok(_) | Err(StorageError::NotFound(_)) => true,
+                Err(StorageError::AccessDenied { .. }) => {
+                    warn!(path = %manifest_rel, "Manifest still WORM-locked during retention; keeping pending_delete");
+                    false
+                }
+                Err(err) => {
+                    warn!(path = %manifest_rel, error = %err, "Retention manifest delete deferred; keeping pending_delete");
+                    false
+                }
+            };
+            if manifest_gone {
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.mark_backup_lifecycle(
+                        row.manifest.backup_id,
+                        &row.target_id,
+                        LIFECYCLE_DELETED,
+                    );
+                }
+                retention_deleted += 1;
             }
         }
     }
@@ -539,6 +673,7 @@ pub async fn execute_automated_restore_test_with_verifier(
     let _cleanup_guard = DirCleanupGuard(work_dir.clone());
 
     let run_res: Result<RestoreTestRecord, PipelineError> = async {
+        check_network_gate(cfg).await?;
         let timelines = reconstruct_all_timelines(backend, &cfg.storage.subdir).await?;
         let timeline = timelines
             .into_iter()
@@ -1067,10 +1202,11 @@ mod tests {
             Err(PipelineError::InvalidStorageConfig(_))
         ));
 
-        // Network pre-flight gate error branches
+        // Network pre-flight gate error branches (#70: mismatched storage host IP rejected BEFORE storage connect!)
         let mut ts_cfg = cfg.clone();
         ts_cfg.network_profile = NetworkProfile::TailscaleStrict;
         ts_cfg.tailscale_target_ip = None;
+        ts_cfg.storage.smb_unc = None;
         assert!(matches!(
             check_network_gate(&ts_cfg).await,
             Err(PipelineError::PreflightBlocked(_))
@@ -1080,6 +1216,26 @@ mod tests {
             check_network_gate(&ts_cfg).await,
             Err(PipelineError::PreflightBlocked(_))
         ));
+        // Mismatched `tailscale_target_ip` vs `smb_unc` host IP MUST fail closed (#70)!
+        ts_cfg.tailscale_target_ip = Some("100.64.0.10".to_string());
+        ts_cfg.storage.smb_unc = Some(r"\\192.168.1.50\sqlbackup".to_string());
+        ts_cfg.storage.local_path = None;
+        let mismatch_err = check_network_gate(&ts_cfg).await.unwrap_err();
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("does not match configured remote storage host IP")
+        );
+        // Same check for S3 endpoint host IP (#70)
+        ts_cfg.storage.smb_unc = None;
+        ts_cfg.storage.s3_endpoint = Some("https://192.168.1.50:9000".to_string());
+        assert!(
+            check_network_gate(&ts_cfg)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("does not match configured remote storage host IP")
+        );
 
         // Automated restore test on unknown DB returns RestoreError::NoManifestsFound
         let Ok(sz_cfg) = SevenZipConfig::discover() else {
@@ -1177,5 +1333,52 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, PipelineError::InsufficientStagingDisk { .. }));
+
+        // Regression test for #17: PostgreSQL-only deployment with failed RestoreTest MUST NOT send ALL CLEAR when Log runs!
+        let mut pg_cfg = cfg.clone();
+        pg_cfg.network_profile = NetworkProfile::OfflineLan;
+        pg_cfg.encrypt_archives = false;
+        pg_cfg.storage.local_path = Some(dir.path().join("pg_nas"));
+        pg_cfg.storage.smb_unc = None;
+        pg_cfg.databases = vec![crate::config::DatabaseTargetConfig {
+            name: "shop_pg".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        }];
+        let pg_cat = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        let rt_res = crate::executor::execute_scheduled_action(
+            &pg_cfg,
+            &pg_cat,
+            crate::scheduler::ScheduledAction::RestoreTest,
+        )
+        .await;
+        assert!(!rt_res.failed_dbs.is_empty());
+        assert_eq!(rt_res.alert_decision, "send_new_alert");
+
+        let log_res = crate::executor::execute_scheduled_action(
+            &pg_cfg,
+            &pg_cat,
+            crate::scheduler::ScheduledAction::Log,
+        )
+        .await;
+        assert_eq!(log_res.alert_decision, "skipped_inapplicable");
+        assert!(!log_res.dead_man_pinged);
+        // Active RestoreTest incident MUST STILL be present on disk!
+        let persisted =
+            db2worm_notify::AlertState::load(&pg_cfg.data_dir.join("daemon_alert_state.json"))
+                .unwrap();
+        assert!(persisted.scoped.contains_key("RestoreTest"));
     }
 }
