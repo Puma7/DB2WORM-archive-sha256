@@ -358,3 +358,72 @@ impl StorageBackend for LocalStorageBackend {
             .map_err(|err| map_local_io(&norm, err))
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod local_tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn local_backend_error_mapping_no_replace_and_symlinks() {
+        assert!(matches!(
+            map_local_io("a", std::io::Error::from(ErrorKind::NotFound)),
+            StorageError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_local_io("a", std::io::Error::from(ErrorKind::AlreadyExists)),
+            StorageError::AlreadyExists(_)
+        ));
+        assert!(matches!(
+            map_local_io("a", std::io::Error::from(ErrorKind::PermissionDenied)),
+            StorageError::AccessDenied { .. }
+        ));
+        assert!(matches!(
+            map_local_io("a", std::io::Error::from(ErrorKind::ReadOnlyFilesystem)),
+            StorageError::AccessDenied { .. }
+        ));
+        assert!(matches!(
+            map_local_io("a", std::io::Error::other("disk")),
+            StorageError::Io(_)
+        ));
+
+        let dir = tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path().join("nas")).unwrap();
+        // Missing source file must NOT leave an empty destination file behind (#50).
+        assert!(
+            backend
+                .write_file_from_local(&dir.path().join("no_such_src.7z"), "sub/never.part")
+                .await
+                .is_err()
+        );
+        assert_eq!(backend.file_size("sub/never.part").await.unwrap(), None);
+
+        // Atomic rename_no_replace refuses to clobber existing target (#50).
+        backend.write_bytes("sub/from.part", b"new").await.unwrap();
+        backend.write_bytes("sub/to.7z", b"old").await.unwrap();
+        assert!(matches!(
+            backend
+                .rename_no_replace("sub/from.part", "sub/to.7z")
+                .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+        assert_eq!(backend.read_bytes("sub/to.7z").await.unwrap(), b"old");
+
+        // On Unix (including Linux CI coverage), verify symlink escape is blocked in resolve & list_dir (#50).
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside_secret.txt");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.path().join("nas").join("escape_link"))
+                .unwrap();
+            assert!(matches!(
+                backend.read_bytes("escape_link").await,
+                Err(StorageError::InvalidPath(_))
+            ));
+            let entries = backend.list_dir("").await.unwrap();
+            assert!(!entries.iter().any(|e| e.name == "escape_link"));
+        }
+    }
+}

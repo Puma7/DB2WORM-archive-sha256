@@ -1627,6 +1627,21 @@ mod tests {
             backend.delete_file(&outcome.archive_rel_path).await,
             Err(StorageError::AccessDenied { .. })
         ));
+        // Duplicate PUT with `If-None-Match: *` returns AlreadyExists; missing key returns NotFound
+        assert!(matches!(
+            backend
+                .write_bytes(&outcome.manifest_rel_path, b"dup")
+                .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+        assert!(matches!(
+            backend.read_bytes("DB2WORM/missing.7z").await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend.delete_file("DB2WORM/missing.7z").await,
+            Err(StorageError::NotFound(_))
+        ));
 
         // GOVERNANCE mode must cap at `WormProtectionLevel::Configured`, NEVER `Verified` (#28/#43)!
         let gov_backend = S3ObjectLockBackend::new(S3Config {
