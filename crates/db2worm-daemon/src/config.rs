@@ -12,6 +12,55 @@ use crate::jobs::{
 };
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8742";
+pub const DEFAULT_UPDATE_REPO: &str = "Puma7/DB2WORM";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Prerelease,
+}
+
+impl UpdateChannel {
+    #[must_use]
+    pub fn parse_or_default(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("prerelease") {
+            Self::Prerelease
+        } else {
+            Self::Stable
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Prerelease => "prerelease",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default)]
+    pub channel: UpdateChannel,
+    #[serde(default = "default_update_repo")]
+    pub repo: String,
+}
+
+fn default_update_repo() -> String {
+    DEFAULT_UPDATE_REPO.to_string()
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            channel: UpdateChannel::Stable,
+            repo: default_update_repo(),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -211,6 +260,8 @@ pub struct DaemonConfig {
     pub jobs: Vec<BackupJobConfig>,
     #[serde(default)]
     pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
+    #[serde(default)]
+    pub updates: UpdateConfig,
 }
 
 impl Default for DaemonConfig {
@@ -236,6 +287,7 @@ impl Default for DaemonConfig {
             connections: Vec::new(),
             jobs: Vec::new(),
             restore_tasks: Vec::new(),
+            updates: UpdateConfig::default(),
         }
     }
 }

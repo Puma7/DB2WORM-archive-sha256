@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg: #f4f6f9;
   --surface: #ffffff;
   --surface-subtle: #f8fafc;
@@ -29,6 +30,7 @@
   --radius-sm: 8px;
 }
 html[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0b111a;
   --surface: #131c29;
   --surface-subtle: #0f1723;
@@ -87,6 +89,12 @@ header {
   justify-content: space-between;
   gap: 14px;
 }
+.brand-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .brand {
   display: inline-flex;
   align-items: center;
@@ -96,6 +104,15 @@ header {
   letter-spacing: 0.02em;
   color: var(--text);
   text-decoration: none;
+}
+.mode-pill {
+  text-decoration: none;
+  cursor: pointer;
+  transition: transform 0.12s ease, opacity 0.12s ease;
+}
+.mode-pill:hover {
+  opacity: 0.9;
+  transform: translateY(-1px);
 }
 .brand-icon {
   width: 28px;
@@ -762,4 +779,85 @@ details.card-details[open] summary::after { transform: rotate(90deg); }
   font-size: 0.84rem;
   font-weight: 600;
   cursor: pointer;
+}
+.vault-inline-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.pw-input-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.pw-input-row input[type="password"],
+.pw-input-row input[type="text"] {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.radio-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.radio-fieldset legend {
+  font-weight: 700;
+  font-size: 0.88rem;
+  margin-bottom: 8px;
+  color: var(--text);
+}
+.radio-card-group {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+.radio-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  cursor: pointer;
+}
+.radio-card:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.radio-card input[type="radio"] {
+  margin-top: 3px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+.checklist-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+.checklist-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.83rem;
+}
+.update-notes-pre {
+  margin-top: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 0.82rem;
 }

@@ -27,6 +27,7 @@ pub struct ProducerExecutionOptions {
     pub broken_chain_behavior: BrokenChainBehavior,
     pub before_backup_sql: Option<String>,
     pub after_backup_sql: Option<String>,
+    pub secrets_data_dir: Option<PathBuf>,
 }
 
 impl ProducerExecutionOptions {
@@ -45,7 +46,19 @@ impl ProducerExecutionOptions {
             broken_chain_behavior: BrokenChainBehavior::GenerateWarning,
             before_backup_sql: None,
             after_backup_sql: None,
+            secrets_data_dir: None,
         }
+    }
+}
+
+fn resolve_db_secret(secrets_data_dir: Option<&Path>, key: &str) -> Option<SecretString> {
+    if let Some(dir) = secrets_data_dir {
+        crate::secrets::resolve_secret(dir, key)
+    } else {
+        std::env::var(key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(SecretString::new)
     }
 }
 
@@ -139,18 +152,19 @@ impl MsSqlBackupProducer {
                 .password_env
                 .as_deref()
                 .unwrap_or("DB2WORM_DB_PASSWORD");
-            let raw_pw = std::env::var(env_key).map_err(|_| {
-                PipelineError::Producer(format!(
-                    "MS SQL password env var '{env_key}' is not set for '{}'",
-                    self.target.name
-                ))
-            })?;
+            let pw = resolve_db_secret(self.options.secrets_data_dir.as_deref(), env_key)
+                .ok_or_else(|| {
+                    PipelineError::Producer(format!(
+                        "MS SQL password '{env_key}' is not set in env or Secret Vault for '{}'",
+                        self.target.name
+                    ))
+                })?;
             MsSqlConfig::with_sql_login(
                 self.target.host.clone(),
                 self.target.port,
                 self.target.instance_name.clone(),
                 user,
-                SecretString::new(raw_pw),
+                pw,
             )
         };
         cfg.encrypt_connection = self.options.encrypt_connection;
@@ -371,20 +385,20 @@ impl PostgresBackupProducer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match std::env::var(key) {
-                Ok(val) if !val.trim().is_empty() => Some(SecretString::new(val)),
-                _ => {
+            match resolve_db_secret(self.options.secrets_data_dir.as_deref(), key) {
+                Some(secret) => Some(secret),
+                None => {
                     return Err(PipelineError::Producer(format!(
-                        "PostgreSQL password env var '{key}' is not set or blank for '{}'",
+                        "PostgreSQL password '{key}' is not set in env or Secret Vault for '{}'",
                         self.target.name
                     )));
                 }
             }
         } else {
-            std::env::var("DB2WORM_DB_PASSWORD")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(SecretString::new)
+            resolve_db_secret(
+                self.options.secrets_data_dir.as_deref(),
+                "DB2WORM_DB_PASSWORD",
+            )
         };
         let mut pg_cfg = PgConfig::new(
             self.target.host.clone(),
@@ -483,10 +497,20 @@ pub async fn cleanup_mssql_msdb_history(
     target: &DatabaseTargetConfig,
     retention_days: u32,
 ) -> Result<usize, PipelineError> {
+    cleanup_mssql_msdb_history_with_data_dir(target, retention_days, None).await
+}
+
+pub async fn cleanup_mssql_msdb_history_with_data_dir(
+    target: &DatabaseTargetConfig,
+    retention_days: u32,
+    secrets_data_dir: Option<&Path>,
+) -> Result<usize, PipelineError> {
     if target.engine != DatabaseEngine::MsSql || retention_days == 0 {
         return Ok(0);
     }
-    let producer = MsSqlBackupProducer::new(target.clone());
+    let mut opts = ProducerExecutionOptions::from_legacy_target(target);
+    opts.secrets_data_dir = secrets_data_dir.map(Path::to_path_buf);
+    let producer = MsSqlBackupProducer::with_options(target.clone(), opts);
     let cfg = producer.build_client_config()?;
     let mut client = MsSqlClient::connect(&cfg).await.map_err(|e| {
         PipelineError::Producer(format!("MS SQL connect for msdb cleanup failed: {e}"))

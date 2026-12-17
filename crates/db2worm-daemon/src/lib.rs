@@ -5,8 +5,10 @@ pub mod jobs;
 pub mod pipeline;
 pub mod producers;
 pub mod scheduler;
+pub mod secrets;
 pub mod service;
 pub mod standby;
+pub mod updater;
 pub mod web;
 
 use std::collections::{HashMap, VecDeque};
@@ -24,8 +26,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 pub use config::{
-    ConfigError, DaemonConfig, DatabaseTargetConfig, OperatingMode, ScheduleConfig,
-    StorageTargetConfig, Theme, is_loopback_bind,
+    ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig, OperatingMode,
+    ScheduleConfig, StorageTargetConfig, Theme, UpdateChannel, UpdateConfig, is_loopback_bind,
 };
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{
@@ -59,6 +61,10 @@ pub use scheduler::{
     MIN_FOREIGN_QUIET_MINUTES, ScheduledAction, due_actions_at, due_actions_in_range,
     next_due_action_after, validate_action_for_mode,
 };
+pub use secrets::{
+    SecretSource, SecretVault, VAULT_FILE_NAME, VAULT_KEY_FILE_NAME, VaultError, delete_secret,
+    list_vault_keys, resolve_secret, save_secret, secret_source, validate_secret_key,
+};
 pub use service::{
     MAX_SERVICE_LOG_BYTES, ServiceLogMakeWriter, WINDOWS_SERVICE_NAME, append_service_log,
     classify_service_error_win32, render_systemd_unit, render_windows_service_commands,
@@ -69,6 +75,12 @@ pub use standby::{
     collect_host_health_snapshot, configured_scripts_dir, is_sensitive_env_key,
     resolve_script_invocation, run_custom_os_script, run_custom_os_script_in_dir,
     validate_script_path_in_root,
+};
+pub use updater::{
+    GitHubAsset, GitHubRelease, MAX_UPDATE_ASSET_BYTES, SelectedRelease, SemVer, TargetPlatform,
+    UpdateApplyResult, UpdateCheckResult, UpdateError, apply_verified_update, check_for_updates,
+    detect_platform_install_mode, parse_semver, select_latest_release, validate_download_url,
+    validate_github_repo, verify_sha256sums_entry,
 };
 pub use web::{AppState, build_router, csv_escape_field};
 

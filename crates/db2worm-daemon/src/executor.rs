@@ -5,8 +5,7 @@ use chrono::Utc;
 use db2worm_archiver::{ArchiveFormatKind, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
-    AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, OperationId, SecretString,
-    WormProtectionLevel,
+    AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, OperationId, WormProtectionLevel,
 };
 use db2worm_notify::{
     AlertDecision, AlertState, NotificationMessage, Notifier, ProblemKey,
@@ -26,7 +25,7 @@ use crate::pipeline::{
 };
 use crate::producers::{
     ProducerExecutionOptions, build_producer_with_options, build_source_id,
-    cleanup_mssql_msdb_history,
+    cleanup_mssql_msdb_history_with_data_dir,
 };
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 
@@ -340,9 +339,7 @@ pub async fn execute_scheduled_action_with_job_options(
         };
     }
 
-    let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
-        .ok()
-        .map(SecretString::new);
+    let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
     let pw_env_name = if job_opts.archive_password_env.trim().is_empty() {
         "DB2WORM_7Z_PASSWORD"
     } else {
@@ -376,11 +373,11 @@ pub async fn execute_scheduled_action_with_job_options(
             )
             .await;
         }
-        match std::env::var(pw_env_name) {
-            Ok(raw) if !raw.trim().is_empty() => Some(SecretString::new(raw)),
-            _ => {
+        match crate::secrets::resolve_secret(&cfg.data_dir, pw_env_name) {
+            Some(secret) => Some(secret),
+            None => {
                 let msg = format!(
-                    "encrypt_archives = true, but {pw_env_name} is unset or blank — aborting to prevent plaintext WORM upload"
+                    "encrypt_archives = true, but {pw_env_name} is unset or blank (set env var or save in Settings -> Secret Vault) — aborting to prevent plaintext WORM upload"
                 );
                 if let Ok(cat) = catalog.lock() {
                     let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -645,6 +642,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     broken_chain_behavior: job_opts.broken_chain_behavior,
                     before_backup_sql: job_opts.before_backup_sql.clone(),
                     after_backup_sql: job_opts.after_backup_sql.clone(),
+                    secrets_data_dir: Some(cfg.data_dir.clone()),
                 };
                 let producer = build_producer_with_options(db, prod_opts);
                 let pipe_opts = PipelineExecutionOptions {
@@ -708,7 +706,13 @@ pub async fn execute_scheduled_action_with_job_options(
                                 db.instance_name.as_deref().map(str::to_ascii_lowercase),
                             );
                             if msdb_cleaned_instances.insert(instance_key) {
-                                match cleanup_mssql_msdb_history(db, msdb_days).await {
+                                match cleanup_mssql_msdb_history_with_data_dir(
+                                    db,
+                                    msdb_days,
+                                    Some(&cfg.data_dir),
+                                )
+                                .await
+                                {
                                     Ok(slices) if slices > 0 => info!(
                                         operation_id = %op_id,
                                         db = %db.name,
@@ -768,10 +772,7 @@ fn hydrated_notify_config(cfg: &DaemonConfig) -> db2worm_notify::NotifyConfig {
     if let Some(ref mut smtp) = notify_cfg.smtp
         && smtp.password.is_none()
     {
-        smtp.password = std::env::var("DB2WORM_SMTP_PASSWORD")
-            .ok()
-            .filter(|p| !p.is_empty())
-            .map(SecretString::new);
+        smtp.password = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMTP_PASSWORD");
     }
     notify_cfg
 }
@@ -1063,6 +1064,7 @@ pub async fn execute_named_backup_job_with_op_id(
         let probe_target = conn.to_database_target("master", &job.options);
         let prod_opts = ProducerExecutionOptions {
             encrypt_connection: conn.encrypt_connection,
+            secrets_data_dir: Some(cfg.data_dir.clone()),
             ..ProducerExecutionOptions::from_legacy_target(&probe_target)
         };
         let discovered: Result<Vec<String>, String> = match conn.engine {

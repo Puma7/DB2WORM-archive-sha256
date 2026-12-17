@@ -3,19 +3,26 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DB2WORM â€” {{ page_title }}</title>
+  <meta name="color-scheme" content="{{ theme }}" />
+  <title>DB2WORM — {{ page_title }}</title>
   <link rel="stylesheet" href="/assets/app.css" />
 </head>
 <body>
   <header>
     <div class="header-inner">
-      <a class="brand" href="/?lang={{ lang }}&theme={{ theme }}">
-        <span class="brand-icon" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
-        </span>
-        <span>DB2WORM</span>
-        <span class="badge {% if mode_label == "PRODUCTION" %}badge-ok{% else %}badge-warn{% endif %}">{{ mode_label }}</span>
-      </a>
+      <div class="brand-group">
+        <a class="brand" href="/?lang={{ lang }}&theme={{ theme }}">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+          </span>
+          <span>DB2WORM</span>
+        </a>
+        <a class="badge mode-pill {% if mode_label == "PRODUCTION" %}badge-ok{% else %}badge-warn{% endif %}"
+           href="/settings?lang={{ lang }}&theme={{ theme }}#section-cutover"
+           data-tip="{% if is_de %}{% if mode_label == "PRODUCTION" %}Produktivbetrieb aktiv (FULL + DIFF + LOG). Klicken, um Umstellung / Modus zu öffnen.{% else %}Sicherer Testmodus (nur COPY_ONLY FULL, keine LOG-Ketten-Konflikte). Klicken, um auf Produktivbetrieb umzuschalten.{% endif %}{% else %}{% if mode_label == "PRODUCTION" %}Production mode active (FULL + DIFF + LOG). Click to manage operating mode.{% else %}Safe Test mode (COPY_ONLY FULL only, no LOG chain conflicts). Click to switch to Production mode.{% endif %}{% endif %}">
+          {{ mode_label }}
+        </a>
+      </div>
       <nav aria-label="Primary">
         <a href="/?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/" %}active{% endif %}">{{ nav_overview }}</a>
         <a href="/backup-jobs?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/backup-jobs" %}active{% endif %}">{{ nav_jobs }}</a>

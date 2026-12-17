@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, SecretString, translate};
+use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, ServiceLogMakeWriter,
     anchor_relative_data_dir, execute_named_backup_job, execute_scheduled_action,
@@ -254,10 +254,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                     cfg.storage.worm_lock_days
                 );
             }
-            let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(SecretString::new);
+            let smb_pw = db2worm_daemon::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
             let report =
                 upload_worm_test_file(&cfg, smb_pw.as_ref(), file.as_deref(), note.as_deref())
                     .await?;
@@ -2376,6 +2373,328 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_logout.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        server.abort();
+    }
+
+    #[test]
+    fn config_update_channel_parsing_and_toml_roundtrip() {
+        use db2worm_daemon::{DEFAULT_UPDATE_REPO, UpdateChannel, UpdateConfig};
+
+        assert_eq!(
+            UpdateChannel::parse_or_default("prerelease"),
+            UpdateChannel::Prerelease
+        );
+        assert_eq!(
+            UpdateChannel::parse_or_default("  PRERELEASE  "),
+            UpdateChannel::Prerelease
+        );
+        assert_eq!(
+            UpdateChannel::parse_or_default("stable"),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            UpdateChannel::parse_or_default("unknown"),
+            UpdateChannel::Stable
+        );
+        assert_eq!(UpdateChannel::Stable.as_str(), "stable");
+        assert_eq!(UpdateChannel::Prerelease.as_str(), "prerelease");
+
+        let def = UpdateConfig::default();
+        assert_eq!(def.channel, UpdateChannel::Stable);
+        assert_eq!(def.repo, DEFAULT_UPDATE_REPO);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig::default();
+        cfg.updates.channel = UpdateChannel::Prerelease;
+        cfg.save(&cfg_path).unwrap();
+        let loaded = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.updates.channel, UpdateChannel::Prerelease);
+        assert_eq!(loaded.updates.repo, DEFAULT_UPDATE_REPO);
+    }
+
+    #[tokio::test]
+    async fn web_ui_dark_mode_persistence_vault_updater_and_direct_cutover() {
+        use db2worm_catalog::CatalogStore;
+        use db2worm_core::{DatabaseEngine, NetworkProfile};
+        use db2worm_daemon::{
+            AppState, DatabaseTargetConfig, UpdateChannel, build_router, resolve_secret,
+            save_secret,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let nas_dir = dir.path().join("nas");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&nas_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+
+        let mut cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            encrypt_archives: true,
+            recovery_key_confirmed: true,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(nas_dir);
+        cfg.storage.smb_unc = None;
+        cfg.databases.push(DatabaseTargetConfig {
+            name: "ProdShop".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            username: None,
+            password_env: None,
+            windows_auth: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        });
+        cfg.save(&cfg_path).unwrap();
+
+        let catalog = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
+        let state = std::sync::Arc::new(AppState::new(cfg, catalog, cfg_path.clone()));
+        let csrf = state.csrf_token.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Visiting /settings?lang=de&theme=dark sets persistent cookies & preselects dark in form.
+        let r1 = client
+            .get(format!("{base}/settings?lang=de&theme=dark"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        let cookies: Vec<String> = r1
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        assert!(cookies.iter().any(|c| c.starts_with("db2worm_theme=dark")));
+        assert!(cookies.iter().any(|c| c.starts_with("db2worm_lang=de")));
+        let html1 = r1.text().await.unwrap();
+        assert!(html1.contains(r#"data-theme="dark""#));
+        assert!(html1.contains(r#"<meta name="color-scheme" content="dark" />"#));
+        assert!(html1.contains(r#"<option value="dark" selected>"#));
+        assert!(html1.contains("#section-cutover"));
+
+        // 2. Saving Server/SMTP or Update Channel with Dark Mode cookie NEVER kicks back to Light Mode!
+        let dark_cookie = "db2worm_theme=dark; db2worm_lang=de";
+        let srv_save = client
+            .post(format!("{base}/settings/server/save"))
+            .header("cookie", dark_cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&server_name=SQL-PROD-01&timezone=Europe%2FBerlin&min_free_disk_gb=25"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(srv_save.contains(r#"data-theme="dark""#));
+        assert!(srv_save.contains(r#"lang="de""#));
+
+        let upd_save = client
+            .post(format!("{base}/settings/updates/save"))
+            .header("cookie", dark_cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&update_channel=prerelease"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(upd_save.contains(r#"data-theme="dark""#));
+        assert_eq!(
+            DaemonConfig::load(&cfg_path).unwrap().updates.channel,
+            UpdateChannel::Prerelease
+        );
+
+        // 3. Encrypted Secret Vault API saves SMB password without leaking to TOML or audit logs!
+        let save_sec: serde_json::Value = client
+            .post(format!("{base}/api/secrets/save"))
+            .header("cookie", dark_cookie)
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "key": "DB2WORM_SMB_PASSWORD",
+                "value": "Vault-SMB-Pass-987!"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(save_sec["ok"], serde_json::json!(true));
+        assert_eq!(save_sec["source"], serde_json::json!("vault"));
+        assert_eq!(
+            resolve_secret(&data_dir, "DB2WORM_SMB_PASSWORD")
+                .unwrap()
+                .expose(),
+            "Vault-SMB-Pass-987!"
+        );
+        let raw_toml = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw_toml.contains("Vault-SMB-Pass-987!"));
+        let hist_html = client
+            .get(format!("{base}/history"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!hist_html.contains("Vault-SMB-Pass-987!"));
+
+        // Forbidden key DB2WORM_ADMIN_TOKEN rejected by vault API.
+        let bad_sec: serde_json::Value = client
+            .post(format!("{base}/api/secrets/save"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "key": "DB2WORM_ADMIN_TOKEN",
+                "value": "evil"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_sec["ok"], serde_json::json!(false));
+
+        // Saving DBMS connection with optional vault_password encrypts into vault, zero plaintext in TOML.
+        let conn_html = client
+            .post(format!("{base}/settings/connections/save"))
+            .header("cookie", dark_cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=Main+SQL&engine=mssql&host=127.0.0.1&username=sa&vault_password=DbVaultSecret42!&encrypt_connection=true"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(conn_html.contains(r#"data-theme="dark""#));
+        assert!(
+            !std::fs::read_to_string(&cfg_path)
+                .unwrap()
+                .contains("DbVaultSecret42!")
+        );
+        assert_eq!(
+            resolve_secret(&data_dir, "DB2WORM_DB_MAIN_SQL_PASSWORD")
+                .unwrap()
+                .expose(),
+            "DbVaultSecret42!"
+        );
+
+        // Delete secret via API removes it cleanly.
+        let del_sec: serde_json::Value = client
+            .post(format!("{base}/api/secrets/delete"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "key": "DB2WORM_SMB_PASSWORD"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_sec["ok"], serde_json::json!(true));
+        assert!(resolve_secret(&data_dir, "DB2WORM_SMB_PASSWORD").is_none());
+
+        // 4. Direct fresh-server Production activation + safe switch back to TEST (both preserve Dark Mode).
+        let unconfirmed = client
+            .post(format!("{base}/actions/cutover"))
+            .header("cookie", dark_cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&direct_fresh_server=true"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(unconfirmed.contains(r#"data-theme="dark""#));
+        assert_eq!(
+            DaemonConfig::load(&cfg_path).unwrap().mode,
+            OperatingMode::Test
+        );
+
+        let activated = client
+            .post(format!("{base}/actions/cutover"))
+            .header("cookie", dark_cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&direct_fresh_server=true&fresh_server_confirmed=true"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(activated.contains(r#"data-theme="dark""#));
+        assert!(activated.contains("PRODUCTION"));
+        assert_eq!(
+            DaemonConfig::load(&cfg_path).unwrap().mode,
+            OperatingMode::Production
+        );
+
+        let back_to_test = client
+            .post(format!("{base}/actions/cutover"))
+            .header("cookie", dark_cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&switch_to_test=true"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(back_to_test.contains(r#"data-theme="dark""#));
+        assert_eq!(
+            DaemonConfig::load(&cfg_path).unwrap().mode,
+            OperatingMode::Test
+        );
+
+        // 5. Doctor recognizes 7-Zip secret stored inside the encrypted vault!
+        save_secret(&data_dir, "DB2WORM_7Z_PASSWORD", "Vault-7z-MasterKey").unwrap();
+        let mut doc_cfg = DaemonConfig::load(&cfg_path).unwrap();
+        doc_cfg.databases.clear();
+        doc_cfg.connections.clear();
+        let doc_rep = run_doctor(&doc_cfg, Locale::De).await;
+        assert!(
+            doc_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "secrets" && c.status == CheckStatus::Ok),
+            "doctor should accept vault-stored DB2WORM_7Z_PASSWORD: {:?}",
+            doc_rep.checks
+        );
 
         server.abort();
     }
