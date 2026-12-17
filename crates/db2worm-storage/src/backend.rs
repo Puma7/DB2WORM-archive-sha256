@@ -1,6 +1,9 @@
 use std::path::Path;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use db2worm_core::validate_single_filename;
+use sha2::{Digest, Sha256};
 
 use crate::error::StorageError;
 
@@ -9,13 +12,18 @@ pub struct RemoteEntry {
     pub name: String,
     pub is_dir: bool,
     pub size_bytes: u64,
+    pub modified_at_utc: Option<DateTime<Utc>>,
 }
 
 /// Validates and normalizes a relative path using forward slashes (`a/b/c`).
-/// Rejects path traversal (`..`), absolute roots, and control characters.
+/// Rejects path traversal (`..`), absolute roots, drive/ADS colons, control characters,
+/// trailing dots/spaces, and Windows reserved device names (#50).
 pub fn normalize_rel_path(raw: &str) -> Result<String, StorageError> {
+    if raw.chars().any(char::is_control) {
+        return Err(StorageError::InvalidPath(raw.to_string()));
+    }
     let trimmed = raw.trim().replace('\\', "/");
-    if trimmed.starts_with('/') || trimmed.contains(':') {
+    if trimmed.starts_with('/') {
         return Err(StorageError::InvalidPath(raw.to_string()));
     }
     let mut parts = Vec::new();
@@ -23,7 +31,7 @@ pub fn normalize_rel_path(raw: &str) -> Result<String, StorageError> {
         if segment.is_empty() || segment == "." {
             continue;
         }
-        if segment == ".." {
+        if validate_single_filename(segment, "path_segment").is_err() {
             return Err(StorageError::InvalidPath(raw.to_string()));
         }
         parts.push(segment);
@@ -56,6 +64,30 @@ pub trait StorageBackend: Send + Sync {
 
     async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError>;
 
+    /// Streams a remote object directly into `local_dest` without buffering the whole archive in RAM (#27).
+    async fn read_file_to_local(
+        &self,
+        rel_path: &str,
+        local_dest: &Path,
+    ) -> Result<u64, StorageError> {
+        let bytes = self.read_bytes(rel_path).await?;
+        let len = bytes.len() as u64;
+        if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(local_dest, &bytes).await?;
+        Ok(len)
+    }
+
+    /// Computes `(lowercase_sha256_hex, byte_len)` of a remote file by streaming it in bounded chunks (#37).
+    async fn compute_remote_sha256(&self, rel_path: &str) -> Result<(String, u64), StorageError> {
+        let bytes = self.read_bytes(rel_path).await?;
+        let len = bytes.len() as u64;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        Ok((hex::encode(hasher.finalize()), len))
+    }
+
     async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError>;
 
     /// Atomically renames a file without replacing an existing destination (WORM-safe).
@@ -65,4 +97,19 @@ pub trait StorageBackend: Send + Sync {
     async fn overwrite_existing(&self, rel_path: &str, data: &[u8]) -> Result<(), StorageError>;
 
     async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError>;
+
+    /// Permanently removes a file and, on versioned stores such as S3 Object Lock, all eligible
+    /// object versions and delete markers so capacity is truly reclaimed (#28).
+    /// Returns the number of versions/objects removed.
+    async fn delete_all_versions(&self, rel_path: &str) -> Result<usize, StorageError> {
+        self.delete_file(rel_path).await?;
+        Ok(1)
+    }
+
+    /// Returns `true` when `write_file_from_local` / `write_bytes` already provide native atomic
+    /// publication without exposing partial objects (e.g., S3 single PUT / Multipart Upload),
+    /// eliminating double-upload and noncurrent `.part` garbage versions (#27, #28).
+    fn supports_atomic_direct_put(&self) -> bool {
+        false
+    }
 }

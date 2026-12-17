@@ -1,18 +1,21 @@
+use std::io::ErrorKind;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::DateTime;
 use db2worm_core::SecretString;
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use smb::connection::EncryptionMode;
 use smb::{
     Client, ClientConfig, ConnectionConfig, CreateDisposition, CreateOptions, Dialect,
     DirAccessMask, Directory, FileAccessMask, FileAttributes, FileCreateArgs,
     FileDirectoryInformation, FileRenameInformation, GetLen, Resource, Status, UncPath,
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 
 use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path};
@@ -28,13 +31,13 @@ const NTSTATUS_MEDIA_WRITE_PROTECTED: u32 = 0xC000_00A2;
 
 #[derive(Debug, Clone)]
 pub struct Smb3Config {
-    /// UNC path of the share root, e.g. `\\100.64.0.10\sqlbackup`.
+    /// UNC path of the share root (optional subpath supported), e.g. `\\100.64.0.10\sqlbackup\worm`.
     pub unc_share: String,
     pub username: String,
     pub password: SecretString,
-    /// Require SMB3 transport encryption (highly recommended for OfflineLan; optional over Tailscale WireGuard).
+    /// Require SMB3 transport encryption (enabled by default for defense-in-depth, required on OfflineLan).
     pub require_encryption: bool,
-    /// Enforce at least SMB 3.0 dialect (disables legacy SMB1/SMB2).
+    /// Enforce at least SMB 3.0 dialect and prefer SMB 3.1.1 (disables legacy SMB1/SMB2).
     pub require_smb3: bool,
     pub timeout_secs: u64,
 }
@@ -50,10 +53,33 @@ impl Smb3Config {
             unc_share: unc_share.into(),
             username: username.into(),
             password,
-            require_encryption: false,
+            require_encryption: true,
             require_smb3: true,
             timeout_secs: DEFAULT_SMB_TIMEOUT_SECS,
         }
+    }
+}
+
+/// Splits a configured UNC share path into the share root (`\\host\share`) and an optional
+/// normalized Windows relative subpath (e.g. `worm_sub\tier`), preventing `with_path` from
+/// silently escaping configured subpaths (#50).
+pub fn split_unc_share_and_subpath(raw_unc: &str) -> Result<(UncPath, String), StorageError> {
+    let parsed = UncPath::from_str(raw_unc)
+        .map_err(|err| StorageError::InvalidPath(format!("{raw_unc}: {err}")))?;
+    let base_subpath = match parsed.path() {
+        Some(sub) if !sub.trim().is_empty() => normalize_rel_path(sub)?.replace('/', "\\"),
+        _ => String::new(),
+    };
+    let share_root = parsed.with_no_path();
+    Ok((share_root, base_subpath))
+}
+
+#[must_use]
+pub fn join_win_subpath(base_subpath: &str, win_rel: &str) -> String {
+    match (base_subpath.is_empty(), win_rel.is_empty()) {
+        (true, _) => win_rel.to_string(),
+        (false, true) => base_subpath.to_string(),
+        (false, false) => format!("{base_subpath}\\{win_rel}"),
     }
 }
 
@@ -61,12 +87,12 @@ impl Smb3Config {
 pub struct Smb3StorageBackend {
     client: Client,
     share_root: UncPath,
+    base_subpath: String,
 }
 
 impl Smb3StorageBackend {
     pub async fn connect(config: &Smb3Config) -> Result<Self, StorageError> {
-        let share_root = UncPath::from_str(&config.unc_share)
-            .map_err(|err| StorageError::InvalidPath(format!("{}: {err}", config.unc_share)))?;
+        let (share_root, base_subpath) = split_unc_share_and_subpath(&config.unc_share)?;
 
         let mut conn_cfg = ConnectionConfig {
             timeout: Some(Duration::from_secs(config.timeout_secs)),
@@ -80,6 +106,7 @@ impl Smb3StorageBackend {
         };
         if config.require_smb3 {
             conn_cfg.min_dialect = Some(Dialect::Smb030);
+            conn_cfg.max_dialect = Some(Dialect::Smb0311);
         }
 
         let client = Client::new(ClientConfig {
@@ -89,6 +116,7 @@ impl Smb3StorageBackend {
 
         debug!(
             share = %share_root,
+            base_subpath = %base_subpath,
             user = %config.username,
             require_encryption = config.require_encryption,
             require_smb3 = config.require_smb3,
@@ -104,7 +132,11 @@ impl Smb3StorageBackend {
             .await
             .map_err(|err| map_smb_error(&config.unc_share, err))?;
 
-        Ok(Self { client, share_root })
+        Ok(Self {
+            client,
+            share_root,
+            base_subpath,
+        })
     }
 
     pub async fn close(&self) -> Result<(), StorageError> {
@@ -116,7 +148,7 @@ impl Smb3StorageBackend {
 
     fn unc_for(&self, rel_path: &str) -> Result<(String, UncPath), StorageError> {
         let norm = normalize_rel_path(rel_path)?;
-        let win_rel = norm.replace('/', "\\");
+        let win_rel = join_win_subpath(&self.base_subpath, &norm.replace('/', "\\"));
         let unc = if win_rel.is_empty() {
             self.share_root.clone()
         } else {
@@ -130,11 +162,15 @@ impl Smb3StorageBackend {
 impl StorageBackend for Smb3StorageBackend {
     async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
         let norm = normalize_rel_path(rel_dir)?;
-        if norm.is_empty() {
+        let full_win = join_win_subpath(&self.base_subpath, &norm.replace('/', "\\"));
+        if full_win.is_empty() {
             return Ok(());
         }
         let mut current = String::new();
-        for segment in norm.split('/') {
+        for segment in full_win.split('\\') {
+            if segment.is_empty() {
+                continue;
+            }
             if !current.is_empty() {
                 current.push('\\');
             }
@@ -182,24 +218,40 @@ impl StorageBackend for Smb3StorageBackend {
         };
 
         let mut entries = Vec::new();
-        let mut stream = Directory::query::<FileDirectoryInformation>(&dir, "*")
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
+        let query_res: Result<(), StorageError> = async {
+            let mut stream = Directory::query::<FileDirectoryInformation>(&dir, "*")
+                .await
+                .map_err(|err| map_smb_error(&win_rel, err))?;
 
-        while let Some(item) = stream.next().await {
-            let info = item.map_err(|err| map_smb_error(&win_rel, err))?;
-            let name = info.file_name.to_string();
-            if name == "." || name == ".." {
-                continue;
+            while let Some(item) = stream.next().await {
+                let info = item.map_err(|err| map_smb_error(&win_rel, err))?;
+                let name = info.file_name.to_string();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let modified_at_utc = if info.last_write_time.is_zero() {
+                    None
+                } else {
+                    const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+                    let since_1601 = info.last_write_time.since_epoch();
+                    since_1601
+                        .as_secs()
+                        .checked_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
+                        .and_then(|s| DateTime::from_timestamp(s as i64, since_1601.subsec_nanos()))
+                };
+                entries.push(RemoteEntry {
+                    name,
+                    is_dir: info.file_attributes.directory(),
+                    size_bytes: info.end_of_file,
+                    modified_at_utc,
+                });
             }
-            entries.push(RemoteEntry {
-                name,
-                is_dir: info.file_attributes.directory(),
-                size_bytes: info.end_of_file,
-            });
+            Ok(())
         }
-        drop(stream);
+        .await;
+
         let _ = dir.close().await;
+        query_res?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
@@ -209,6 +261,8 @@ impl StorageBackend for Smb3StorageBackend {
         local_path: &Path,
         rel_dest: &str,
     ) -> Result<u64, StorageError> {
+        // Open local file BEFORE creating remote `.part` so missing sources never leave empty locked files (#50).
+        let mut reader = tokio::fs::File::open(local_path).await?;
         let (win_rel, target) = self.unc_for(rel_dest)?;
         let args = FileCreateArgs::make_create_new(
             FileAttributes::new().with_archive(true),
@@ -230,38 +284,49 @@ impl StorageBackend for Smb3StorageBackend {
             }
         };
 
-        let mut reader = tokio::fs::File::open(local_path).await?;
-        let mut buffer = vec![0u8; SMB_IO_CHUNK_BYTES];
-        let mut offset: u64 = 0;
+        let write_res: Result<u64, StorageError> = async {
+            let mut buffer = vec![0u8; SMB_IO_CHUNK_BYTES];
+            let mut offset: u64 = 0;
 
-        loop {
-            let n = reader.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-            let mut slice_offset = 0;
-            while slice_offset < n {
-                let written = file
-                    .write_block(&buffer[slice_offset..n], offset, None)
-                    .await
-                    .map_err(|err| map_io_error(&win_rel, err))?;
-                if written == 0 {
-                    return Err(StorageError::Smb(format!(
-                        "zero-byte SMB write at offset {offset} for '{win_rel}'"
-                    )));
+            loop {
+                let n = reader.read(&mut buffer).await?;
+                if n == 0 {
+                    break;
                 }
-                slice_offset += written;
-                offset = offset.saturating_add(written as u64);
+                let mut slice_offset = 0;
+                while slice_offset < n {
+                    let written = file
+                        .write_block(&buffer[slice_offset..n], offset, None)
+                        .await
+                        .map_err(|err| map_io_error(&win_rel, err))?;
+                    if written == 0 {
+                        return Err(StorageError::Smb(format!(
+                            "zero-byte SMB write at offset {offset} for '{win_rel}'"
+                        )));
+                    }
+                    slice_offset += written;
+                    offset = offset.saturating_add(written as u64);
+                }
             }
-        }
 
-        file.flush()
+            file.flush()
+                .await
+                .map_err(|err| map_io_error(&win_rel, err))?;
+            Ok(offset)
+        }
+        .await;
+
+        let close_res = file
+            .close()
             .await
-            .map_err(|err| map_io_error(&win_rel, err))?;
-        file.close()
-            .await
-            .map_err(|err| map_smb_error(&win_rel, err))?;
-        Ok(offset)
+            .map_err(|err| map_smb_error(&win_rel, err));
+        match write_res {
+            Ok(offset) => {
+                close_res?;
+                Ok(offset)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
@@ -302,22 +367,126 @@ impl StorageBackend for Smb3StorageBackend {
             }
         };
 
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; SMB_IO_CHUNK_BYTES];
-        let mut offset: u64 = 0;
-        loop {
-            let n = file
-                .read_block(&mut buf, offset, None, false)
-                .await
-                .map_err(|err| map_io_error(&win_rel, err))?;
-            if n == 0 {
-                break;
+        let read_res: Result<Vec<u8>, StorageError> = async {
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; SMB_IO_CHUNK_BYTES];
+            let mut offset: u64 = 0;
+            loop {
+                let n = file
+                    .read_block(&mut buf, offset, None, false)
+                    .await
+                    .map_err(|err| map_io_error(&win_rel, err))?;
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+                offset = offset.saturating_add(n as u64);
             }
-            out.extend_from_slice(&buf[..n]);
-            offset = offset.saturating_add(n as u64);
+            Ok(out)
         }
+        .await;
         let _ = file.close().await;
-        Ok(out)
+        read_res
+    }
+
+    async fn read_file_to_local(
+        &self,
+        rel_path: &str,
+        local_dest: &Path,
+    ) -> Result<u64, StorageError> {
+        let (win_rel, target) = self.unc_for(rel_path)?;
+        let args = FileCreateArgs::make_open_existing(
+            FileAccessMask::new()
+                .with_file_read_data(true)
+                .with_file_read_attributes(true)
+                .with_synchronize(true),
+        );
+        let resource = self
+            .client
+            .create_file(&target, &args)
+            .await
+            .map_err(|err| map_smb_error(&win_rel, err))?;
+
+        let file = match resource {
+            Resource::File(f) => f,
+            other => {
+                close_resource(other).await;
+                return Err(StorageError::InvalidPath(format!(
+                    "'{win_rel}' is not a file"
+                )));
+            }
+        };
+
+        let stream_res: Result<u64, StorageError> = async {
+            if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut writer = tokio::fs::File::create(local_dest).await?;
+            let mut buf = vec![0u8; SMB_IO_CHUNK_BYTES];
+            let mut offset: u64 = 0;
+            loop {
+                let n = file
+                    .read_block(&mut buf, offset, None, false)
+                    .await
+                    .map_err(|err| map_io_error(&win_rel, err))?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).await?;
+                offset = offset.saturating_add(n as u64);
+            }
+            writer.sync_all().await?;
+            Ok(offset)
+        }
+        .await;
+        let _ = file.close().await;
+        stream_res
+    }
+
+    async fn compute_remote_sha256(&self, rel_path: &str) -> Result<(String, u64), StorageError> {
+        let (win_rel, target) = self.unc_for(rel_path)?;
+        let args = FileCreateArgs::make_open_existing(
+            FileAccessMask::new()
+                .with_file_read_data(true)
+                .with_file_read_attributes(true)
+                .with_synchronize(true),
+        );
+        let resource = self
+            .client
+            .create_file(&target, &args)
+            .await
+            .map_err(|err| map_smb_error(&win_rel, err))?;
+
+        let file = match resource {
+            Resource::File(f) => f,
+            other => {
+                close_resource(other).await;
+                return Err(StorageError::InvalidPath(format!(
+                    "'{win_rel}' is not a file"
+                )));
+            }
+        };
+
+        let hash_res: Result<(String, u64), StorageError> = async {
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; SMB_IO_CHUNK_BYTES];
+            let mut offset: u64 = 0;
+            loop {
+                let n = file
+                    .read_block(&mut buf, offset, None, false)
+                    .await
+                    .map_err(|err| map_io_error(&win_rel, err))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                offset = offset.saturating_add(n as u64);
+            }
+            Ok((hex::encode(hasher.finalize()), offset))
+        }
+        .await;
+        let _ = file.close().await;
+        hash_res
     }
 
     async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
@@ -338,9 +507,9 @@ impl StorageBackend for Smb3StorageBackend {
                 let len = file
                     .get_len()
                     .await
-                    .map_err(|err| map_smb_error(&win_rel, err))?;
+                    .map_err(|err| map_smb_error(&win_rel, err));
                 let _ = file.close().await;
-                Some(len)
+                Some(len?)
             }
             other => {
                 close_resource(other).await;
@@ -392,10 +561,17 @@ impl StorageBackend for Smb3StorageBackend {
 
     async fn overwrite_existing(&self, rel_path: &str, data: &[u8]) -> Result<(), StorageError> {
         let (win_rel, target) = self.unc_for(rel_path)?;
-        let args = FileCreateArgs::make_overwrite(
-            FileAttributes::new().with_archive(true),
-            CreateOptions::new().with_non_directory_file(true),
-        );
+        // Use `CreateDisposition::Overwrite` (never `OverwriteIf`) so missing files fail with NotFound (#50).
+        let args = FileCreateArgs::default()
+            .with_disposition(CreateDisposition::Overwrite)
+            .with_attributes(FileAttributes::new().with_archive(true))
+            .with_options(CreateOptions::new().with_non_directory_file(true))
+            .with_desired_access(
+                FileAccessMask::new()
+                    .with_file_write_data(true)
+                    .with_file_write_attributes(true)
+                    .with_synchronize(true),
+            );
         let resource = self
             .client
             .create_file(&target, &args)
@@ -451,31 +627,40 @@ async fn write_all_and_close(
         }
     };
 
-    let mut offset: u64 = 0;
-    for chunk in data.chunks(SMB_IO_CHUNK_BYTES) {
-        let mut pos = 0;
-        while pos < chunk.len() {
-            let written = file
-                .write_block(&chunk[pos..], offset, None)
-                .await
-                .map_err(|err| map_io_error(win_rel, err))?;
-            if written == 0 {
-                return Err(StorageError::Smb(format!(
-                    "zero-byte SMB write at offset {offset} for '{win_rel}'"
-                )));
+    let write_res: Result<(), StorageError> = async {
+        let mut offset: u64 = 0;
+        for chunk in data.chunks(SMB_IO_CHUNK_BYTES) {
+            let mut pos = 0;
+            while pos < chunk.len() {
+                let written = file
+                    .write_block(&chunk[pos..], offset, None)
+                    .await
+                    .map_err(|err| map_io_error(win_rel, err))?;
+                if written == 0 {
+                    return Err(StorageError::Smb(format!(
+                        "zero-byte SMB write at offset {offset} for '{win_rel}'"
+                    )));
+                }
+                pos += written;
+                offset = offset.saturating_add(written as u64);
             }
-            pos += written;
-            offset = offset.saturating_add(written as u64);
         }
-    }
 
-    file.flush()
+        file.flush()
+            .await
+            .map_err(|err| map_io_error(win_rel, err))?;
+        Ok(())
+    }
+    .await;
+
+    let close_res = file
+        .close()
         .await
-        .map_err(|err| map_io_error(win_rel, err))?;
-    file.close()
-        .await
-        .map_err(|err| map_smb_error(win_rel, err))?;
-    Ok(())
+        .map_err(|err| map_smb_error(win_rel, err));
+    match write_res {
+        Ok(()) => close_res,
+        Err(err) => Err(err),
+    }
 }
 
 async fn close_resource(resource: Resource) {
@@ -512,12 +697,14 @@ fn map_smb_error(path: &str, err: smb::Error) -> StorageError {
         if code == Status::AccessDenied as u32
             || code == NTSTATUS_CANNOT_DELETE
             || code == NTSTATUS_MEDIA_WRITE_PROTECTED
-            || code == Status::FileIsADirectory as u32
         {
             return StorageError::AccessDenied {
                 path: path.to_string(),
                 detail: err.to_string(),
             };
+        }
+        if code == Status::FileIsADirectory as u32 {
+            return StorageError::InvalidPath(format!("'{path}' is a directory"));
         }
         if code == Status::ObjectNameCollision as u32 {
             return StorageError::AlreadyExists(path.to_string());
@@ -536,10 +723,25 @@ fn map_smb_error(path: &str, err: smb::Error) -> StorageError {
 }
 
 fn map_io_error(path: &str, err: std::io::Error) -> StorageError {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
+    if matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    ) {
         return StorageError::AccessDenied {
             path: path.to_string(),
             detail: err.to_string(),
+        };
+    }
+    // `smb` wraps NTSTATUS write/flush errors inside `io::ErrorKind::Other`; classify them accurately (#50).
+    if let Some(inner) = err.get_ref().and_then(|e| e.downcast_ref::<smb::Error>())
+        && let Some(code) = extract_status(inner)
+        && (code == Status::AccessDenied as u32
+            || code == NTSTATUS_CANNOT_DELETE
+            || code == NTSTATUS_MEDIA_WRITE_PROTECTED)
+    {
+        return StorageError::AccessDenied {
+            path: path.to_string(),
+            detail: inner.to_string(),
         };
     }
     StorageError::Io(err)

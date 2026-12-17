@@ -1,11 +1,17 @@
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path};
 use crate::error::StorageError;
+
+const LOCAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Local filesystem storage backend for local backups and automated WORM/chaos tests.
 #[derive(Debug)]
@@ -13,7 +19,7 @@ pub struct LocalStorageBackend {
     root: PathBuf,
     /// Optional simulated WORM lock set (relative paths that reject overwrite/rename/delete).
     locked_paths: Mutex<HashSet<String>>,
-    /// If true, any file becomes WORM-locked immediately upon `lock_all_existing()`.
+    /// If true, any file becomes WORM-locked immediately upon write/rename.
     auto_lock_on_write: bool,
 }
 
@@ -49,39 +55,76 @@ impl LocalStorageBackend {
             .is_ok_and(|guard| guard.contains(norm_path))
     }
 
+    /// Resolves `rel_path` under `self.root` and rejects any symlink along existing components (#50).
     fn resolve(&self, rel_path: &str) -> Result<(String, PathBuf), StorageError> {
         let norm = normalize_rel_path(rel_path)?;
-        let full = if norm.is_empty() {
-            self.root.clone()
-        } else {
-            self.root
-                .join(norm.replace('/', std::path::MAIN_SEPARATOR_STR))
-        };
-        Ok((norm, full))
+        let mut current = self.root.clone();
+        if !norm.is_empty() {
+            for segment in norm.split('/') {
+                current.push(segment);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(StorageError::InvalidPath(format!(
+                            "symlink component rejected inside storage root: '{norm}'"
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(map_local_io(&norm, err)),
+                }
+            }
+        }
+        Ok((norm, current))
+    }
+}
+
+fn map_local_io(norm_path: &str, err: std::io::Error) -> StorageError {
+    match err.kind() {
+        ErrorKind::NotFound => StorageError::NotFound(norm_path.to_string()),
+        ErrorKind::AlreadyExists => StorageError::AlreadyExists(norm_path.to_string()),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => StorageError::AccessDenied {
+            path: norm_path.to_string(),
+            detail: err.to_string(),
+        },
+        _ => StorageError::Io(err),
     }
 }
 
 #[async_trait]
 impl StorageBackend for LocalStorageBackend {
     async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
-        let (_, full) = self.resolve(rel_dir)?;
-        tokio::fs::create_dir_all(&full).await?;
+        let (norm, full) = self.resolve(rel_dir)?;
+        tokio::fs::create_dir_all(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
         Ok(())
     }
 
     async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
-        let (_, full) = self.resolve(rel_dir)?;
+        let (norm, full) = self.resolve(rel_dir)?;
         if !full.exists() {
             return Ok(Vec::new());
         }
         let mut entries = Vec::new();
-        let mut rd = tokio::fs::read_dir(&full).await?;
+        let mut rd = tokio::fs::read_dir(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
         while let Some(entry) = rd.next_entry().await? {
-            let meta = entry.metadata().await?;
+            let meta = match tokio::fs::symlink_metadata(entry.path()).await {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(StorageError::Io(err)),
+            };
+            // Never traverse or expose symlinks pointing outside the storage root (#50).
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let modified_at_utc = meta.modified().ok().map(DateTime::<Utc>::from);
             entries.push(RemoteEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 is_dir: meta.is_dir(),
                 size_bytes: if meta.is_file() { meta.len() } else { 0 },
+                modified_at_utc,
             });
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -93,29 +136,76 @@ impl StorageBackend for LocalStorageBackend {
         local_path: &Path,
         rel_dest: &str,
     ) -> Result<u64, StorageError> {
+        // Open source file FIRST so a missing local file never creates an empty remote `.part` (#50).
+        let mut reader = tokio::fs::File::open(local_path).await?;
         let (norm, full) = self.resolve(rel_dest)?;
-        if full.exists() {
-            return Err(StorageError::AlreadyExists(norm));
-        }
         if let Some(parent) = full.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| map_local_io(&norm, err))?;
         }
-        let written = tokio::fs::copy(local_path, &full).await?;
+
+        // Atomic `create_new(true)` eliminates TOCTOU overwrite races (#50).
+        let mut dest = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+
+        let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
+        let mut total: u64 = 0;
+        let copy_res: Result<(), StorageError> = async {
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                dest.write_all(&buf[..n])
+                    .await
+                    .map_err(|err| map_local_io(&norm, err))?;
+                total = total.saturating_add(n as u64);
+            }
+            dest.sync_all()
+                .await
+                .map_err(|err| map_local_io(&norm, err))?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = copy_res {
+            drop(dest);
+            let _ = tokio::fs::remove_file(&full).await;
+            return Err(err);
+        }
+
         if self.auto_lock_on_write && !norm.ends_with(db2worm_core::PART_FILE_SUFFIX) {
             self.lock_path(&norm)?;
         }
-        Ok(written)
+        Ok(total)
     }
 
     async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
         let (norm, full) = self.resolve(rel_dest)?;
-        if full.exists() {
-            return Err(StorageError::AlreadyExists(norm));
-        }
         if let Some(parent) = full.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| map_local_io(&norm, err))?;
         }
-        tokio::fs::write(&full, data).await?;
+        let mut dest = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+        if let Err(err) = dest.write_all(data).await {
+            drop(dest);
+            let _ = tokio::fs::remove_file(&full).await;
+            return Err(map_local_io(&norm, err));
+        }
+        dest.sync_all()
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
         if self.auto_lock_on_write && !norm.ends_with(db2worm_core::PART_FILE_SUFFIX) {
             self.lock_path(&norm)?;
         }
@@ -124,18 +214,63 @@ impl StorageBackend for LocalStorageBackend {
 
     async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
         let (norm, full) = self.resolve(rel_path)?;
-        if !full.exists() {
-            return Err(StorageError::NotFound(norm));
+        tokio::fs::read(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))
+    }
+
+    async fn read_file_to_local(
+        &self,
+        rel_path: &str,
+        local_dest: &Path,
+    ) -> Result<u64, StorageError> {
+        let (norm, full) = self.resolve(rel_path)?;
+        let mut reader = tokio::fs::File::open(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+        if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
         }
-        Ok(tokio::fs::read(&full).await?)
+        let mut writer = tokio::fs::File::create(local_dest).await?;
+        let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).await?;
+            total = total.saturating_add(n as u64);
+        }
+        writer.sync_all().await?;
+        Ok(total)
+    }
+
+    async fn compute_remote_sha256(&self, rel_path: &str) -> Result<(String, u64), StorageError> {
+        let (norm, full) = self.resolve(rel_path)?;
+        let mut reader = tokio::fs::File::open(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        Ok((hex::encode(hasher.finalize()), total))
     }
 
     async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
         let (_, full) = self.resolve(rel_path)?;
-        match tokio::fs::metadata(&full).await {
+        match tokio::fs::symlink_metadata(&full).await {
             Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
             Ok(_) => Ok(None),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(StorageError::Io(err)),
         }
     }
@@ -149,10 +284,37 @@ impl StorageBackend for LocalStorageBackend {
                 detail: "simulated WORM lock prevents rename".to_string(),
             });
         }
-        if to_full.exists() {
-            return Err(StorageError::AlreadyExists(to_norm));
+        if let Some(parent) = to_full.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| map_local_io(&to_norm, err))?;
         }
-        tokio::fs::rename(&from_full, &to_full).await?;
+        // Atomic no-replace publication using `hard_link` + `remove_file` (#50).
+        match tokio::fs::hard_link(&from_full, &to_full).await {
+            Ok(()) => {
+                if let Err(err) = tokio::fs::remove_file(&from_full).await {
+                    let _ = tokio::fs::remove_file(&to_full).await;
+                    return Err(map_local_io(&from_norm, err));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Err(StorageError::AlreadyExists(to_norm));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::Unsupported | ErrorKind::CrossesDevices
+                ) =>
+            {
+                if to_full.exists() {
+                    return Err(StorageError::AlreadyExists(to_norm));
+                }
+                tokio::fs::rename(&from_full, &to_full)
+                    .await
+                    .map_err(|e| map_local_io(&from_norm, e))?;
+            }
+            Err(err) => return Err(map_local_io(&from_norm, err)),
+        }
         if self.auto_lock_on_write {
             self.lock_path(&to_norm)?;
         }
@@ -167,7 +329,19 @@ impl StorageBackend for LocalStorageBackend {
                 detail: "simulated WORM lock prevents overwrite".to_string(),
             });
         }
-        tokio::fs::write(&full, data).await?;
+        // Open existing file WITHOUT `create(true)` so missing probe files return `NotFound` (#50).
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+        file.write_all(data)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+        file.sync_all()
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
         Ok(())
     }
 
@@ -179,18 +353,8 @@ impl StorageBackend for LocalStorageBackend {
                 detail: "simulated WORM lock prevents deletion".to_string(),
             });
         }
-        match tokio::fs::remove_file(&full).await {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                Err(StorageError::NotFound(norm))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                Err(StorageError::AccessDenied {
-                    path: norm,
-                    detail: err.to_string(),
-                })
-            }
-            Err(err) => Err(StorageError::Io(err)),
-        }
+        tokio::fs::remove_file(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))
     }
 }
