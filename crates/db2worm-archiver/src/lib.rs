@@ -348,6 +348,24 @@ fn apply_password_arg(cmd: &mut Command, password: Option<&SecretString>) {
 
 #[must_use]
 pub fn find_seven_zip_binary() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["7z.exe", "7zz.exe"]
+    } else {
+        &["7zz", "7z"]
+    };
+
+    // Prefer a bundled official 7-Zip binary placed alongside the DB2WORM executable (MSI / tarball).
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        for name in names {
+            let bundled = exe_dir.join(name);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+    }
+
     let candidates: &[&str] = if cfg!(windows) {
         &[
             r"C:\Program Files\7-Zip\7z.exe",
@@ -365,11 +383,6 @@ pub fn find_seven_zip_binary() -> Option<PathBuf> {
     }
 
     if let Ok(path_var) = std::env::var("PATH") {
-        let names: &[&str] = if cfg!(windows) {
-            &["7z.exe", "7zz.exe"]
-        } else {
-            &["7zz", "7z"]
-        };
         for dir in std::env::split_paths(&path_var) {
             for name in names {
                 let candidate = dir.join(name);

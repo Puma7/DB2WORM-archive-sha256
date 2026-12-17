@@ -45,11 +45,16 @@ jobs:
             throw "7-Zip MSI SHA-256 mismatch! Expected $env:SEVENZIP_WIN_SHA256, got $actual"
           }
           Start-Process msiexec.exe -Wait -ArgumentList "/a `"$PWD\tmp-7z\7z-x64.msi`" /qn TARGETDIR=`"$PWD\tmp-7z\extracted`""
+          $szExe = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.exe | Select-Object -First 1 -ExpandProperty FullName
+          $szDll = Get-ChildItem -Path tmp-7z\extracted -Recurse -Filter 7z.dll | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $szExe -or -not $szDll) {
+            throw "Failed to locate extracted 7z.exe / 7z.dll from official 7-Zip MSI"
+          }
           Copy-Item target\release\db2wormd.exe dist-win\
           Copy-Item target\release\db2worm-restore.exe dist-win\
           Copy-Item target\release\db2worm-watch.exe dist-win\
-          Copy-Item tmp-7z\extracted\Files\7-Zip\7z.exe dist-win\
-          Copy-Item tmp-7z\extracted\Files\7-Zip\7z.dll dist-win\
+          Copy-Item $szExe dist-win\7z.exe
+          Copy-Item $szDll dist-win\7z.dll
 
       - name: Build Windows MSI with WiX Toolset v4 & portable ZIP
         shell: pwsh
@@ -57,9 +62,10 @@ jobs:
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "${{ inputs.tag }}" }
           $msiVer = ($tag -replace '^v', '' -replace '-.*$', '')
           if ($msiVer -notmatch '^\d+\.\d+\.\d+$') { $msiVer = "1.0.0" }
-          dotnet tool install --global wix --version 4.0.5
+          dotnet tool update --global wix --version 4.0.5
           wix extension add -g WixToolset.Util.wixext/4.0.5
           wix build installer\wix\db2worm.wxs `
+            -arch x64 `
             -ext WixToolset.Util.wixext `
             -d ProductVersion=$msiVer `
             -d DistDir=dist-win `
@@ -123,4 +129,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: release-files/*
