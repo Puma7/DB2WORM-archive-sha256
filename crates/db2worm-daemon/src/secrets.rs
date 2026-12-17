@@ -413,6 +413,7 @@ mod tests {
         );
         assert!(validate_secret_key("").is_err());
         assert!(validate_secret_key("A").is_err());
+        assert!(validate_secret_key(&"A".repeat(129)).is_err());
         assert!(validate_secret_key("1BAD_START").is_err());
         assert!(validate_secret_key("BAD-DASH").is_err());
         assert!(validate_secret_key("DB2WORM_ADMIN_TOKEN").is_err());
@@ -575,8 +576,40 @@ mod tests {
             Err(VaultError::Corrupt(_))
         ));
 
-        // 6. Restore key -> loads cleanly again.
+        // 6. Invalid envelope JSON, invalid nonce base64, invalid ciphertext base64 -> Corrupt.
+        std::fs::write(&vpath, "not-valid-json").expect("bad json");
+        assert!(matches!(
+            SecretVault::load(data_dir),
+            Err(VaultError::Corrupt(_))
+        ));
+        assert!(list_vault_keys(data_dir).is_empty());
+
+        let mut bad_nb64: VaultEnvelope = serde_json::from_str(&original).expect("parse");
+        bad_nb64.nonce_b64 = "!!!not-base64!!!".to_string();
+        std::fs::write(&vpath, serde_json::to_vec(&bad_nb64).expect("ser")).expect("write");
+        assert!(matches!(
+            SecretVault::load(data_dir),
+            Err(VaultError::Corrupt(_))
+        ));
+
+        let mut bad_cb64: VaultEnvelope = serde_json::from_str(&original).expect("parse");
+        bad_cb64.ciphertext_b64 = "!!!not-base64!!!".to_string();
+        std::fs::write(&vpath, serde_json::to_vec(&bad_cb64).expect("ser")).expect("write");
+        assert!(matches!(
+            SecretVault::load(data_dir),
+            Err(VaultError::Corrupt(_))
+        ));
+
+        // 7. Restore key & vault -> loads cleanly again; invalid key rejected by save/delete.
+        std::fs::write(&vpath, &original).expect("restore");
         std::fs::write(&kpath, &orig_key).expect("restore key");
+        assert!(save_secret(data_dir, "BAD-KEY", "val").is_err());
+        assert!(delete_secret(data_dir, "BAD-KEY").is_err());
+        assert!(resolve_secret(data_dir, "DB2WORM_NONEXISTENT_TEST_KEY_999").is_none());
+        assert_eq!(
+            secret_source(data_dir, "DB2WORM_NONEXISTENT_TEST_KEY_999"),
+            SecretSource::Missing
+        );
         let loaded = SecretVault::load(data_dir).expect("reload");
         assert_eq!(
             loaded.get("DB2WORM_SMB_PASSWORD").expect("val").expose(),

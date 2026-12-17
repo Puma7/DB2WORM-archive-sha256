@@ -174,7 +174,8 @@ impl TargetPlatform {
 /// Detects whether this daemon runs as a Windows MSI install, Windows portable ZIP, or Linux tarball.
 #[must_use]
 pub fn detect_platform_install_mode(config_path: &Path) -> TargetPlatform {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         let exe_in_prog_files = std::env::current_exe().ok().is_some_and(|p| {
             let s = p.to_string_lossy().to_ascii_lowercase();
             s.contains("\\program files\\db2worm")
@@ -188,7 +189,10 @@ pub fn detect_platform_install_mode(config_path: &Path) -> TargetPlatform {
         } else {
             TargetPlatform::WindowsPortable
         }
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_path;
         TargetPlatform::LinuxTarGz
     }
 }
@@ -769,8 +773,14 @@ mod tests {
 
         assert!(beta < rc2);
         assert!(alpha_num < beta);
+        assert!(beta > alpha_num);
+        assert_eq!(
+            PreId::Alpha("rc".to_string()).partial_cmp(&PreId::Numeric(1)),
+            Some(Ordering::Greater)
+        );
         assert!(rc2 < rc10);
         assert!(rc10 < stable);
+        assert!(stable > rc10);
         assert!(stable < next_rc);
         assert!(rc2.is_prerelease());
         assert!(!stable.is_prerelease());
@@ -803,6 +813,7 @@ mod tests {
         );
         assert!(validate_download_url("http://github.com/file.msi", false).is_err());
         assert!(validate_download_url("https://evil.example.com/file.msi", false).is_err());
+        assert!(validate_download_url("data:text/plain,hello", false).is_err());
         assert!(validate_download_url("not-a-url", false).is_err());
         assert!(validate_download_url("http://127.0.0.1:9999/test", true).is_ok());
 
@@ -897,6 +908,73 @@ mod tests {
                 .expect("linux");
         assert!(linux.asset.expect("tar").name.ends_with(".tar.gz"));
 
+        // Fallback asset matching when preferred suffix is absent.
+        let zip_only = vec![GitHubRelease {
+            tag_name: "v1.0.0".to_string(),
+            name: None,
+            prerelease: false,
+            draft: false,
+            published_at: None,
+            html_url: None,
+            body: None,
+            assets: vec![GitHubAsset {
+                name: "db2worm-v1.0.0-windows-x64.zip".to_string(),
+                browser_download_url: "https://github.com/Puma7/DB2WORM/releases/download/v1.0.0/db2worm-v1.0.0-windows-x64.zip".to_string(),
+                size: 512,
+            }],
+        }];
+        let msi_fb =
+            select_latest_release(&zip_only, UpdateChannel::Stable, TargetPlatform::WindowsMsi)
+                .expect("msi fallback to zip");
+        assert!(msi_fb.asset.expect("zip").name.ends_with(".zip"));
+
+        let msi_only = vec![GitHubRelease {
+            tag_name: "v1.0.0".to_string(),
+            name: None,
+            prerelease: false,
+            draft: false,
+            published_at: None,
+            html_url: None,
+            body: None,
+            assets: vec![
+                GitHubAsset {
+                    name: "custom.msi".to_string(),
+                    browser_download_url: "https://github.com/Puma7/DB2WORM/releases/download/v1.0.0/custom.msi".to_string(),
+                    size: 512,
+                },
+                GitHubAsset {
+                    name: "db2worm-v1.0.0-windows-x64.msi".to_string(),
+                    browser_download_url: "https://github.com/Puma7/DB2WORM/releases/download/v1.0.0/db2worm-v1.0.0-windows-x64.msi".to_string(),
+                    size: 512,
+                },
+                GitHubAsset {
+                    name: "alt.tar.gz".to_string(),
+                    browser_download_url: "https://github.com/Puma7/DB2WORM/releases/download/v1.0.0/alt.tar.gz".to_string(),
+                    size: 512,
+                },
+            ],
+        }];
+        assert!(
+            select_latest_release(
+                &msi_only,
+                UpdateChannel::Stable,
+                TargetPlatform::WindowsPortable
+            )
+            .expect("portable fallback")
+            .asset
+            .expect("msi")
+            .name
+            .ends_with(".msi")
+        );
+        assert_eq!(
+            select_latest_release(&msi_only, UpdateChannel::Stable, TargetPlatform::LinuxTarGz)
+                .expect("linux fallback")
+                .asset
+                .expect("tar.gz")
+                .name,
+            "alt.tar.gz"
+        );
+
         assert_eq!(TargetPlatform::WindowsMsi.as_str(), "windows_msi");
         assert_eq!(TargetPlatform::WindowsPortable.as_str(), "windows_portable");
         assert_eq!(TargetPlatform::LinuxTarGz.as_str(), "linux_tarball");
@@ -972,6 +1050,139 @@ mod tests {
                 }),
             )
             .route("/repos/Puma7/EMPTY/releases", get(|| async { "[]" }))
+            .route(
+                "/repos/Puma7/ERR500/releases",
+                get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+            )
+            .route(
+                "/repos/Puma7/BADJSON/releases",
+                get(|| async { "not-json" }),
+            )
+            .route(
+                "/repos/Puma7/NOASSET/releases",
+                get(|| async {
+                    serde_json::json!([{
+                        "tag_name": "v2.0.0",
+                        "prerelease": false,
+                        "draft": false,
+                        "assets": []
+                    }])
+                    .to_string()
+                }),
+            )
+            .route(
+                "/repos/Puma7/NOSUMS/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [{
+                                    "name": "db2worm-v2.0.0-linux-x64.tar.gz",
+                                    "browser_download_url": format!("{b}/dl/linux.tar.gz"),
+                                    "size": 100
+                                }]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/Puma7/TOOBIG/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [
+                                    {
+                                        "name": "db2worm-v2.0.0-linux-x64.tar.gz",
+                                        "browser_download_url": format!("{b}/dl/linux.tar.gz"),
+                                        "size": MAX_UPDATE_ASSET_BYTES + 1
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
+                                        "size": 100
+                                    }
+                                ]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/Puma7/SUMS404/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [
+                                    {
+                                        "name": "db2worm-v2.0.0-linux-x64.tar.gz",
+                                        "browser_download_url": format!("{b}/dl/linux.tar.gz"),
+                                        "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{b}/dl/missing-sums"),
+                                        "size": 100
+                                    }
+                                ]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/Puma7/DL500/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [
+                                    {
+                                        "name": "db2worm-v2.0.0-linux-x64.tar.gz",
+                                        "browser_download_url": format!("{b}/dl/broken-asset"),
+                                        "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
+                                        "size": 100
+                                    }
+                                ]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/dl/broken-asset",
+                get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "dl fail") }),
+            )
             .route(
                 "/dl/linux.tar.gz",
                 get(move || async move { payload.as_slice() }),
@@ -1122,6 +1333,77 @@ mod tests {
         )
         .await;
         assert!(matches!(none, Err(UpdateError::NoMatchingRelease(_))));
+
+        // 9. Error branches: HTTP 500, invalid JSON, missing asset, missing SHA256SUMS, oversized asset, 404 sums, 500 download.
+        let mut err_ucfg = UpdateConfig {
+            channel: UpdateChannel::Stable,
+            repo: "Puma7/ERR500".to_string(),
+        };
+        assert!(matches!(
+            check_for_updates_with_base_url(
+                &err_ucfg,
+                "1.0.0",
+                None,
+                TargetPlatform::LinuxTarGz,
+                &base,
+                true
+            )
+            .await,
+            Err(UpdateError::Http(_))
+        ));
+        err_ucfg.repo = "Puma7/BADJSON".to_string();
+        assert!(matches!(
+            check_for_updates_with_base_url(
+                &err_ucfg,
+                "1.0.0",
+                None,
+                TargetPlatform::LinuxTarGz,
+                &base,
+                true
+            )
+            .await,
+            Err(UpdateError::Http(_))
+        ));
+
+        for (repo, expect_kind) in [
+            ("Puma7/NOASSET", "missing"),
+            ("Puma7/NOSUMS", "missing"),
+            ("Puma7/TOOBIG", "toobig"),
+            ("Puma7/SUMS404", "http"),
+            ("Puma7/DL500", "http"),
+        ] {
+            cfg.updates.repo = repo.to_string();
+            let res = apply_verified_update_with_base_url(
+                &cfg,
+                Some(UpdateChannel::Stable),
+                None,
+                0,
+                TargetPlatform::LinuxTarGz,
+                &base,
+                true,
+            )
+            .await;
+            match expect_kind {
+                "missing" => assert!(matches!(res, Err(UpdateError::MissingAsset(_))), "{repo}"),
+                "toobig" => assert!(matches!(res, Err(UpdateError::AssetTooLarge(_))), "{repo}"),
+                _ => assert!(matches!(res, Err(UpdateError::Http(_))), "{repo}"),
+            }
+        }
+
+        // 10. Public wrappers reject invalid repo / active jobs before any network call.
+        let bad_repo_cfg = UpdateConfig {
+            channel: UpdateChannel::Stable,
+            repo: "invalid-no-slash".to_string(),
+        };
+        assert!(matches!(
+            check_for_updates(&bad_repo_cfg, "1.0.0", None, TargetPlatform::LinuxTarGz).await,
+            Err(UpdateError::InvalidRepo(_))
+        ));
+        assert!(matches!(
+            apply_verified_update(&cfg, Path::new("/etc/db2worm/db2worm.toml"), None, None, 2)
+                .await,
+            Err(UpdateError::BackupInProgress(2))
+        ));
 
         srv.abort();
     }
