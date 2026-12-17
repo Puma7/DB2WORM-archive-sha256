@@ -17,10 +17,10 @@ use tracing::{error, info, warn};
 use crate::config::DaemonConfig;
 use crate::pipeline::{
     PipelineError, check_network_gate, execute_automated_restore_test, execute_backup_pipeline,
-    open_configured_storage,
+    open_configured_storage, replay_pending_uploads,
 };
 use crate::producers::{build_producer, cleanup_mssql_msdb_history};
-use crate::scheduler::ScheduledAction;
+use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionRunSummary {
@@ -51,14 +51,79 @@ fn pipeline_error_code(err: &PipelineError) -> &'static str {
     }
 }
 
-/// Executes a scheduled or operator-triggered action across all enabled databases,
-/// enforces the Tailscale network gate BEFORE opening storage (#70), updates the SQLite catalog,
-/// tracks alert incidents per scope using structured error keys (#17, #69), and commits alert
-/// state ONLY after notification delivery succeeds (#34).
+/// Persisted WORM probe state per target so protection badges reflect actual observed probes (#29).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WormProbeState {
+    pub target_id: String,
+    pub observed_level: WormProtectionLevel,
+    pub probed_at_utc: chrono::DateTime<Utc>,
+}
+
+pub fn load_observed_worm_level(
+    data_dir: &std::path::Path,
+    target_id: &str,
+) -> WormProtectionLevel {
+    let path = data_dir.join("worm_probe_state.json");
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(state) = serde_json::from_str::<WormProbeState>(&raw)
+        && state.target_id == target_id
+    {
+        return state.observed_level;
+    }
+    WormProtectionLevel::Standard
+}
+
+pub fn save_observed_worm_level(
+    data_dir: &std::path::Path,
+    target_id: &str,
+    level: WormProtectionLevel,
+) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let state = WormProbeState {
+        target_id: target_id.to_string(),
+        observed_level: level,
+        probed_at_utc: Utc::now(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let _ = std::fs::write(data_dir.join("worm_probe_state.json"), json);
+    }
+}
+
+/// Estimates staging size for `database_name` from recent catalog history instead of passing `0` (#31).
+fn estimate_db_size_from_catalog(catalog: &Mutex<CatalogStore>, database_name: &str) -> u64 {
+    let Ok(cat) = catalog.lock() else {
+        return 0;
+    };
+    let Ok(rows) = cat.list_backups(Some(database_name), 32) else {
+        return 0;
+    };
+    rows.iter()
+        .filter(|r| r.manifest.backup_kind == BackupKind::Full)
+        .map(|r| r.manifest.original_size_bytes)
+        .max()
+        .or_else(|| rows.iter().map(|r| r.manifest.original_size_bytes).max())
+        .unwrap_or(0)
+}
+
+/// Executes a scheduled or operator-triggered action across all enabled databases.
+/// Enforces `OperatingMode` invariants (#25), Tailscale gate before storage (#70), alerts on 0 enabled DBs (#63),
+/// replays pending interrupted LOG uploads (#20), estimates live staging size (#31), and commits alert state
+/// only after delivery succeeds (#34).
 pub async fn execute_scheduled_action(
     cfg: &DaemonConfig,
     catalog: &Mutex<CatalogStore>,
     action: ScheduledAction,
+) -> ActionRunSummary {
+    execute_scheduled_action_with_options(cfg, catalog, action, false).await
+}
+
+/// Internal entrypoint allowing the guided 3-step cutover coordinator (#7) to run regular FULL & first LOG
+/// while `cfg.mode` is still `OperatingMode::Test` before flipping to `Production`.
+pub async fn execute_scheduled_action_with_options(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    action: ScheduledAction,
+    allow_cutover_override: bool,
 ) -> ActionRunSummary {
     let op_id = OperationId::new();
     let mut succeeded_dbs = Vec::new();
@@ -67,6 +132,29 @@ pub async fn execute_scheduled_action(
     let mut preflight_warnings: Vec<String> = Vec::new();
     let action_scope = format!("{action:?}");
 
+    // Enforce Test-mode isolation in the shared execution layer BEFORE touching storage or DB (#25)!
+    if !allow_cutover_override && let Err(reason) = validate_action_for_mode(cfg.mode, action) {
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "executor.mode_guard",
+                "E_MODE_BLOCKED",
+                reason,
+            ));
+        }
+        return finalize_with_notify(
+            cfg,
+            op_id,
+            action,
+            &action_scope,
+            succeeded_dbs,
+            vec![("mode".to_string(), reason.to_string())],
+            vec![ProblemKey::new("mode", &action_scope, "E_MODE_BLOCKED")],
+            preflight_warnings,
+        )
+        .await;
+    }
+
     let enabled_dbs: Vec<_> = cfg
         .databases
         .iter()
@@ -74,19 +162,28 @@ pub async fn execute_scheduled_action(
         .cloned()
         .collect();
     if enabled_dbs.is_empty() {
-        return ActionRunSummary {
-            operation_id: op_id,
+        // Zero enabled databases MUST go through the normal alert path, never silent `healthy_noop` (#63)!
+        let msg =
+            "No enabled databases configured under `[[databases]]` in db2worm.toml.".to_string();
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "executor.config",
+                "E_NO_DATABASES",
+                msg.clone(),
+            ));
+        }
+        return finalize_with_notify(
+            cfg,
+            op_id,
             action,
+            &action_scope,
             succeeded_dbs,
-            failed_dbs: vec![(
-                "*".to_string(),
-                "No enabled databases configured under `[[databases]]` in db2worm.toml."
-                    .to_string(),
-            )],
+            vec![("*".to_string(), msg)],
+            vec![ProblemKey::new("*", &action_scope, "E_NO_DATABASES")],
             preflight_warnings,
-            alert_decision: "healthy_noop".to_string(),
-            dead_man_pinged: false,
-        };
+        )
+        .await;
     }
 
     // If this action applies to zero configured databases (e.g. LOG/DIFF on PostgreSQL-only),
@@ -311,6 +408,27 @@ pub async fn execute_scheduled_action(
                     ScheduledAction::RestoreTest => unreachable!(),
                 };
 
+                let observed_worm = load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
+                let estimated_bytes = estimate_db_size_from_catalog(catalog, &db.name);
+                // Replay any pending interrupted uploads for this DB before taking a new backup (#20).
+                if let Err(err) = replay_pending_uploads(
+                    cfg,
+                    &archiver,
+                    backend.as_ref(),
+                    catalog,
+                    Some(&db.name),
+                    archive_pw.as_ref(),
+                    observed_worm,
+                )
+                .await
+                {
+                    let code = pipeline_error_code(&err);
+                    error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending upload segment");
+                    failed_dbs.push((db.name.clone(), err.to_string()));
+                    problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
+                    continue;
+                }
+
                 let producer = build_producer(db);
                 let result = execute_backup_pipeline(
                     cfg,
@@ -321,9 +439,9 @@ pub async fn execute_scheduled_action(
                     &db.name,
                     kind,
                     copy_only,
-                    0,
+                    estimated_bytes,
                     archive_pw.as_ref(),
-                    WormProtectionLevel::Configured,
+                    observed_worm,
                     &disk_guard,
                 )
                 .await;

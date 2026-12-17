@@ -8,9 +8,9 @@ pub use chain::{
     resolve_pg_pitr_chain,
 };
 pub use client::{
-    DEFAULT_POSTGRES_PORT, PgConfig, build_pg_basebackup_args, build_pg_dump_args,
-    build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
-    build_pg_restore_verify_args, dump_database_and_verify, dump_globals,
+    DEFAULT_PG_COMMAND_TIMEOUT_SECS, DEFAULT_POSTGRES_PORT, PgConfig, build_pg_basebackup_args,
+    build_pg_dump_args, build_pg_dumpall_globals_args, build_pg_dumpall_globals_no_passwords_args,
+    build_pg_restore_verify_args, check_pg_tool_version, dump_database_and_verify, dump_globals,
     dump_globals_with_fallback, run_basebackup_and_verify, validate_pg_database_name,
 };
 pub use error::PgError;

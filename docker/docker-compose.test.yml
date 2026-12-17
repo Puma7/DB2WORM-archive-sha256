@@ -1,7 +1,7 @@
-# Multi-system integration test environment for DB2WORM:
-#   - Microsoft SQL Server 2022 Developer Edition
-#   - PostgreSQL 17
-#   - Samba 4 SMB3 NAS share (simulated backup target)
+# Multi-system integration test environment for DB2WORM (#39, #56):
+#   - Microsoft SQL Server 2022 Developer Edition (pinned CU tag)
+#   - PostgreSQL 17 (pinned minor tag)
+#   - Samba 4 SMB3 NAS share (pinned version tag)
 #   - DB2WORM independent watcher (`db2worm-watch`)
 #
 # Usage:
@@ -10,7 +10,7 @@
 
 services:
   mssql:
-    image: mcr.microsoft.com/mssql/server:2022-latest
+    image: mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04
     container_name: db2worm-test-mssql
     environment:
       ACCEPT_EULA: "Y"
@@ -27,7 +27,7 @@ services:
       retries: 12
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17.2-alpine
     container_name: db2worm-test-postgres
     environment:
       POSTGRES_USER: "postgres"
@@ -42,16 +42,16 @@ services:
       retries: 10
 
   samba-nas:
-    image: dperson/samba:latest
+    image: dockurr/samba:4.22.6
     container_name: db2worm-test-nas
-    command: >-
-      -p
-      -u "sqlbackup;${DB2WORM_TEST_SMB_PASSWORD:-Db2Worm_Smb!2026}"
-      -s "sqlbackup;/mount/sqlbackup;yes;no;no;sqlbackup"
+    environment:
+      NAME: "sqlbackup"
+      USER: "sqlbackup"
+      PASS: "${DB2WORM_TEST_SMB_PASSWORD:-Db2Worm_Smb!2026}"
     ports:
       - "127.0.0.1:4450:445"
     volumes:
-      - nas_share:/mount/sqlbackup
+      - nas_share:/storage
 
   watcher:
     build:

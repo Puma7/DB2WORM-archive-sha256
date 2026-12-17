@@ -59,6 +59,7 @@ jobs:
           Copy-Item target\release\db2worm-watch.exe dist-win\
           Copy-Item $szExe dist-win\7z.exe
           Copy-Item $szDll dist-win\7z.dll
+          .\target\release\db2wormd.exe init-config --output dist-win\db2worm.toml --data-dir "C:\ProgramData\DB2WORM\data"
 
       - name: Build Windows MSI with WiX Toolset v4 & portable ZIP
         shell: pwsh

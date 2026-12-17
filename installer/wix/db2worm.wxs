@@ -6,7 +6,9 @@
       Version="$(var.ProductVersion)"
       UpgradeCode="9F38A6C2-7D1E-4C4B-9D8A-1C42F6E71204"
       Scope="perMachine">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of DB2WORM is already installed." />
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="A newer version of DB2WORM is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
@@ -14,12 +16,16 @@
     </StandardDirectory>
 
     <StandardDirectory Id="CommonAppDataFolder">
-      <Directory Id="DATAFOLDER" Name="DB2WORM" />
+      <Directory Id="DATAFOLDER" Name="DB2WORM">
+        <Directory Id="STATEDIR" Name="data" />
+      </Directory>
     </StandardDirectory>
 
     <Feature Id="MainFeature" Title="DB2WORM Service &amp; Recovery Tools" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentRef Id="DataDirComponent" />
+      <ComponentRef Id="StateDirComponent" />
+      <ComponentRef Id="StarterConfigComponent" />
     </Feature>
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
@@ -44,6 +50,7 @@
         <ServiceControl
             Id="ControlDb2WormService"
             Name="DB2WORM"
+            Start="install"
             Stop="both"
             Remove="uninstall"
             Wait="yes" />
@@ -63,8 +70,24 @@
       </Component>
     </ComponentGroup>
 
+    <!-- Restrict C:\ProgramData\DB2WORM exclusively to Administrators and SYSTEM (no BUILTIN\Users write, #46) -->
     <Component Id="DataDirComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01005">
-      <CreateFolder />
+      <CreateFolder>
+        <util:PermissionEx User="Administrators" GenericAll="yes" />
+        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+      </CreateFolder>
+    </Component>
+
+    <Component Id="StateDirComponent" Directory="STATEDIR" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01006">
+      <CreateFolder>
+        <util:PermissionEx User="Administrators" GenericAll="yes" />
+        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+      </CreateFolder>
+    </Component>
+
+    <!-- Install starter db2worm.toml anchored to C:\ProgramData\DB2WORM\data without overwriting upgrades (#46) -->
+    <Component Id="StarterConfigComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01007" NeverOverwrite="yes">
+      <File Id="StarterDb2WormToml" Source="$(var.DistDir)\db2worm.toml" KeyPath="yes" />
     </Component>
   </Package>
 </Wix>

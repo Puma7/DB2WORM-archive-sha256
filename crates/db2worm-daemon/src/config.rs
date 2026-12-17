@@ -224,6 +224,19 @@ impl Default for DaemonConfig {
 }
 
 impl DaemonConfig {
+    /// Creates a starter configuration whose `data_dir` is anchored to `explicit_data_dir` or
+    /// the config file's parent directory (never writing into `System32` or `/` under SCM/systemd, #23, #46).
+    #[must_use]
+    pub fn for_config_path(cfg_path: &Path, explicit_data_dir: Option<PathBuf>) -> Self {
+        let mut cfg = Self::default();
+        if let Some(dir) = explicit_data_dir {
+            cfg.data_dir = dir;
+        } else if let Some(parent) = non_empty_parent(cfg_path) {
+            cfg.data_dir = parent.join("data");
+        }
+        cfg
+    }
+
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let raw = std::fs::read_to_string(path)?;
         let cfg: Self = toml::from_str(&raw)?;
@@ -231,12 +244,37 @@ impl DaemonConfig {
         Ok(cfg)
     }
 
+    /// Saves configuration atomically via sibling temp file + `sync_all` + rename (#47).
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         self.validate()?;
         if let Some(parent) = non_empty_parent(path) {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, self.to_pretty_toml()?)?;
+        let body = self.to_pretty_toml()?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("db2worm.toml");
+        let tmp_path =
+            path.with_file_name(format!(".{name}.{}.tmp", db2worm_core::OperationId::new()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        #[cfg(unix)]
+        std::fs::rename(&tmp_path, path)?;
+        #[cfg(not(unix))]
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                std::fs::rename(&tmp_path, path)?;
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ConfigError::Io(err));
+            }
+        }
         Ok(())
     }
 
@@ -264,14 +302,42 @@ impl DaemonConfig {
                 "full schedule hour/minute out of range".to_string(),
             ));
         }
-        if self.schedule.diff_interval_hours == 0 || self.schedule.log_interval_minutes == 0 {
+        if self.schedule.diff_start_hour_utc > 23
+            || self.schedule.diff_end_hour_utc > 23
+            || self.schedule.diff_minute_utc > 59
+        {
             return Err(ConfigError::Validation(
-                "diff_interval_hours and log_interval_minutes must be >= 1".to_string(),
+                "diff schedule hour/minute out of range (0..=23 / 0..=59)".to_string(),
+            ));
+        }
+        if self.schedule.log_offset_minute > 59 {
+            return Err(ConfigError::Validation(
+                "log_offset_minute must be 0..=59".to_string(),
+            ));
+        }
+        if self.schedule.restore_test_hour_utc > 23 || self.schedule.restore_test_minute_utc > 59 {
+            return Err(ConfigError::Validation(
+                "restore_test schedule hour/minute out of range (0..=23 / 0..=59)".to_string(),
+            ));
+        }
+        if self.schedule.diff_interval_hours == 0 || self.schedule.diff_interval_hours > 24 {
+            return Err(ConfigError::Validation(
+                "diff_interval_hours must be 1..=24".to_string(),
+            ));
+        }
+        if self.schedule.log_interval_minutes == 0 || self.schedule.log_interval_minutes > 1440 {
+            return Err(ConfigError::Validation(
+                "log_interval_minutes must be 1..=1440".to_string(),
             ));
         }
         if !(1..=7).contains(&self.schedule.restore_test_weekday) {
             return Err(ConfigError::Validation(
                 "restore_test_weekday must be 1 (Mon) .. 7 (Sun)".to_string(),
+            ));
+        }
+        if self.storage.quota_gb == 0 || self.storage.retention_days == 0 {
+            return Err(ConfigError::Validation(
+                "storage.quota_gb and storage.retention_days must be >= 1".to_string(),
             ));
         }
         if let Some(ep) = self.storage.s3_endpoint.as_deref()
@@ -286,11 +352,18 @@ impl DaemonConfig {
                 "storage.s3_bucket is required when storage.s3_endpoint is configured".to_string(),
             ));
         }
+        let mut seen_names = std::collections::HashSet::new();
         for db in &self.databases {
             if db.name.trim().is_empty() || db.host.trim().is_empty() {
                 return Err(ConfigError::Validation(
                     "database name and host must not be empty".to_string(),
                 ));
+            }
+            if !seen_names.insert(db.name.trim().to_ascii_lowercase()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate database name '{}' in [[databases]]",
+                    db.name
+                )));
             }
             if db.engine == DatabaseEngine::PostgreSql
                 && db.username.as_deref().is_none_or(|u| u.trim().is_empty())
@@ -303,6 +376,24 @@ impl DaemonConfig {
         }
         Ok(())
     }
+}
+
+/// Returns `true` ONLY when `bind_addr` listens strictly on a loopback address (`127.x.x.x`, `::1`, or `localhost`, #47).
+#[must_use]
+pub fn is_loopback_bind(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Returns `Some(parent)` only when `path` has a non-empty parent directory (prevents `create_dir_all("")` errors).

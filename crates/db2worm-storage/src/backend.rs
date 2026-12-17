@@ -112,4 +112,13 @@ pub trait StorageBackend: Send + Sync {
     fn supports_atomic_direct_put(&self) -> bool {
         false
     }
+
+    /// Queries native per-artifact immutability when supported by the backend (e.g. S3 Object Lock
+    /// `HEAD` retention check, #29). Returns `Ok(None)` when protection must come from target probes.
+    async fn verify_artifact_protection(
+        &self,
+        _rel_path: &str,
+    ) -> Result<Option<db2worm_core::WormProtectionLevel>, StorageError> {
+        Ok(None)
+    }
 }

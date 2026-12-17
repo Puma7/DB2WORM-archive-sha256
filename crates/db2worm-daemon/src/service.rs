@@ -2,9 +2,16 @@ use std::path::Path;
 
 pub const WINDOWS_SERVICE_NAME: &str = "DB2WORM";
 
-/// Generates a hardened Linux `systemd` service unit file for `db2wormd`.
+/// Generates a hardened Linux `systemd` service unit file for `db2wormd` (#23, #62).
+/// Places both `data_dir` and the configuration directory inside `ReadWritePaths`, runs as the
+/// dedicated non-root `db2worm` account, sets `WorkingDirectory`, loads optional secrets via
+/// `EnvironmentFile=-/etc/db2worm/db2worm.env`, and allows graceful drain (`TimeoutStopSec=120`).
 #[must_use]
 pub fn render_systemd_unit(binary_path: &Path, config_path: &Path, data_dir: &Path) -> String {
+    let cfg_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/etc/db2worm"));
     format!(
         r#"[Unit]
 Description=DB2WORM Immutable Database Backup Daemon
@@ -13,13 +20,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=db2worm
+Group=db2worm
+WorkingDirectory={data}
+EnvironmentFile=-/etc/db2worm/db2worm.env
 ExecStart={bin} serve --config {cfg}
 Restart=on-failure
 RestartSec=15
+TimeoutStopSec=120
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths={data}
+ReadWritePaths={data} {cfg_dir}
 LimitNOFILE=65536
 
 [Install]
@@ -28,6 +40,7 @@ WantedBy=multi-user.target
         bin = binary_path.display(),
         cfg = config_path.display(),
         data = data_dir.display(),
+        cfg_dir = cfg_dir.display(),
     )
 }
 

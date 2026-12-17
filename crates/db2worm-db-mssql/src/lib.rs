@@ -96,4 +96,39 @@ mod tests {
             r"C:\SQL!_Backup\100!%![a]!!%"
         );
     }
+
+    #[tokio::test]
+    async fn silent_tcp_listener_times_out_instead_of_hanging_scheduler() {
+        // Regression test for #60: unresponsive SQL Server TCP peer MUST time out cleanly!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+
+        let cfg = MsSqlConfig::with_sql_login(
+            "127.0.0.1",
+            Some(addr.port()),
+            None,
+            "sa",
+            db2worm_core::SecretString::new("pw"),
+        )
+        .with_connect_timeout_secs(1);
+
+        let started = std::time::Instant::now();
+        let err = match MsSqlClient::connect(&cfg).await {
+            Ok(_) => panic!("expected timeout against silent TCP listener"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            MsSqlError::Timeout {
+                timeout_secs: 1,
+                ..
+            }
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        server.abort();
+    }
 }

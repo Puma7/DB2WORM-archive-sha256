@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{Form, Query, State};
-use axum::http::header;
-use axum::response::{Html, IntoResponse};
+use axum::extract::{Form, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogStore, compute_storage_forecast};
@@ -22,22 +22,180 @@ use db2worm_restore::{
 use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
 use serde::Deserialize;
 
+use crate::JobCoordinator;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme};
-use crate::executor::execute_scheduled_action;
+use crate::executor::{execute_scheduled_action_with_options, save_observed_worm_level};
 use crate::pipeline::{check_network_gate, open_configured_storage};
-use crate::scheduler::{CutoverPreconditions, CutoverStateMachine, ScheduledAction};
+use crate::scheduler::{
+    CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
+};
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 
 pub struct AppState {
     pub config: Mutex<DaemonConfig>,
     pub catalog: Mutex<CatalogStore>,
     pub config_path: PathBuf,
+    pub coordinator: Arc<JobCoordinator>,
+    pub csrf_token: String,
+    pub admin_token: Option<String>,
 }
 
 impl AppState {
-    fn config_snapshot(&self) -> DaemonConfig {
-        self.config.lock().map(|c| c.clone()).unwrap_or_default()
+    #[must_use]
+    pub fn new(config: DaemonConfig, catalog: CatalogStore, config_path: PathBuf) -> Self {
+        Self::new_with_token(config, catalog, config_path, None)
     }
+
+    #[must_use]
+    pub fn new_with_token(
+        config: DaemonConfig,
+        catalog: CatalogStore,
+        config_path: PathBuf,
+        admin_token: Option<String>,
+    ) -> Self {
+        let csrf_token = format!("{}{}", OperationId::new(), OperationId::new());
+        Self {
+            config: Mutex::new(config),
+            catalog: Mutex::new(catalog),
+            config_path,
+            coordinator: Arc::new(JobCoordinator::new()),
+            csrf_token,
+            admin_token,
+        }
+    }
+
+    /// Returns a cloned snapshot of the active configuration, recovering from poisoned locks
+    /// instead of silently falling back to an empty default config (#63).
+    #[must_use]
+    pub fn config_snapshot(&self) -> DaemonConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+/// Escapes a CSV field according to RFC 4180 and neutralizes spreadsheet formula injection (#33).
+#[must_use]
+pub fn csv_escape_field(val: &str) -> String {
+    let formula_safe = if val.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{val}")
+    } else {
+        val.to_string()
+    };
+    if formula_safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", formula_safe.replace('"', "\"\""))
+    } else {
+        formula_safe
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let Some(expected) = state.admin_token.as_deref() else {
+        return Ok(());
+    };
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.strip_prefix("Bearer ").map(str::trim))
+        .or_else(|| {
+            headers
+                .get("x-db2worm-token")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+        });
+    if supplied.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes())) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized: valid DB2WORM_ADMIN_TOKEN required (#47)".to_string(),
+        ))
+    }
+}
+
+fn verify_mutating_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    form_csrf: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    verify_admin_token(state, headers)?;
+
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        && !site.eq_ignore_ascii_case("same-origin")
+        && !site.eq_ignore_ascii_case("none")
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Cross-site mutating request blocked (Sec-Fetch-Site: {site}, #47)"),
+        ));
+    }
+
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        && !origin.is_empty()
+        && let Some(host) = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    {
+        let origin_host = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .unwrap_or(origin)
+            .trim_end_matches('/');
+        if !origin_host.eq_ignore_ascii_case(host) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Cross-origin mutating request blocked (Origin: {origin}, #47)"),
+            ));
+        }
+    }
+
+    let supplied_csrf = headers
+        .get("x-db2worm-csrf")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| form_csrf.map(str::trim).filter(|s| !s.is_empty()));
+
+    if supplied_csrf
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), state.csrf_token.as_bytes()))
+    {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "CSRF validation failed: missing or invalid csrf_token (#47)".to_string(),
+        ))
+    }
+}
+
+fn extract_urlencoded_field(body: &str, key: &str) -> Option<String> {
+    for pair in body.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v.replace('+', " "));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,6 +209,7 @@ pub struct UiParams {
 
 #[derive(Debug, Deserialize)]
 pub struct SettingsForm {
+    pub csrf_token: Option<String>,
     pub locale: String,
     pub theme: String,
     pub mode: String,
@@ -72,11 +231,13 @@ pub struct SettingsForm {
     pub s3_bucket: Option<String>,
     pub subdir: Option<String>,
     pub webhook_url: Option<String>,
+    pub webhook_urls: Option<String>,
     pub dead_man_switch_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AddDatabaseForm {
+    pub csrf_token: Option<String>,
     pub name: String,
     pub engine: String,
     pub host: String,
@@ -89,6 +250,7 @@ pub struct AddDatabaseForm {
 
 #[derive(Debug, Deserialize)]
 pub struct RemoveDatabaseForm {
+    pub csrf_token: Option<String>,
     pub name: String,
 }
 
@@ -101,6 +263,7 @@ struct ConfiguredDbView {
 
 #[derive(Debug, Deserialize)]
 pub struct CutoverForm {
+    pub csrf_token: Option<String>,
     pub nas_restore_verified: Option<String>,
     pub foreign_tool_disabled: Option<String>,
     pub minutes_since_foreign: Option<i64>,
@@ -202,6 +365,8 @@ struct DashboardTemplate {
     empty_databases: String,
     heading_nas_guidance: String,
     nas_guidance: String,
+    zero_db_warning: String,
+    next_runs_summary: String,
     databases: Vec<DbRowView>,
 }
 
@@ -314,8 +479,9 @@ struct SettingsTemplate {
     cfg_s3_region: String,
     cfg_s3_bucket: String,
     cfg_subdir: String,
-    cfg_webhook_url: String,
+    cfg_webhook_urls: String,
     cfg_dead_man_switch_url: String,
+    csrf_token: String,
     config_toml: String,
     systemd_unit: String,
     windows_cmds: String,
@@ -335,6 +501,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/actions/reconstruct", post(reconstruct_action_handler))
         .route("/actions/worm-probe", post(worm_probe_action_handler))
         .route("/actions/cutover", post(cutover_action_handler))
+        .route("/jobs/{id}", get(job_status_handler))
         .route("/export/backups.csv", get(export_backups_csv))
         .route("/export/config.toml", get(export_config_toml))
         .route("/export/restore-tests.json", get(export_restore_tests_json))
@@ -354,14 +521,36 @@ fn resolve_ui_prefs(cfg: &DaemonConfig, params: &UiParams) -> (Locale, Theme) {
     (locale, theme)
 }
 
-async fn health_handler() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/json")],
-        format!(
-            r#"{{"status":"ok","version":"{}"}}"#,
-            env!("CARGO_PKG_VERSION")
-        ),
-    )
+async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let now = Utc::now();
+    let last_tick = state.coordinator.last_tick_utc();
+    let last_tick_age_secs = last_tick.map(|t| now.signed_duration_since(t).num_seconds().max(0));
+    let body = serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "running_jobs": state.coordinator.running_jobs_count(),
+        "last_scheduler_tick_utc": last_tick.map(|t| t.to_rfc3339()),
+        "last_scheduler_tick_age_secs": last_tick_age_secs,
+    })
+    .to_string();
+    ([(header::CONTENT_TYPE, "application/json")], body)
+}
+
+async fn job_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    match state.coordinator.job_status_by_str(&id) {
+        Some(status) => {
+            let body = serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_string());
+            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, format!("Unknown job id '{id}'")).into_response(),
+    }
 }
 
 async fn dashboard_handler(
@@ -476,6 +665,39 @@ async fn dashboard_handler(
         .collect();
 
     let nas_assessment = cfg.storage.vendor_profile.assess(locale);
+    let zero_db_warning = if !cfg.databases.iter().any(|d| d.enabled) {
+        match locale {
+            Locale::En => "WARNING: Zero enabled databases configured — no scheduled backups are running. Add a target under Settings.".to_string(),
+            Locale::De => "WARNUNG: Keine aktivierten Datenbanken konfiguriert — es laufen keine geplanten Backups. Ziel unter Einstellungen hinzufügen.".to_string(),
+        }
+    } else {
+        String::new()
+    };
+    let now_utc = Utc::now();
+    let full_action = match cfg.mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    let fmt_next = |act: ScheduledAction| {
+        next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
+            || "none".to_string(),
+            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+        )
+    };
+    let next_runs_summary = match cfg.mode {
+        OperatingMode::Test => format!(
+            "Next runs — FULL(COPY_ONLY): {} | Restore test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        OperatingMode::Production => format!(
+            "Next runs — FULL: {} | DIFF: {} | LOG: {} | Restore test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::Diff),
+            fmt_next(ScheduledAction::Log),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+    };
 
     let (
         kpi_recoverable,
@@ -530,6 +752,8 @@ async fn dashboard_handler(
         empty_databases: empty_databases.to_string(),
         heading_nas_guidance: heading_nas_guidance.to_string(),
         nas_guidance: nas_assessment.guidance,
+        zero_db_warning,
+        next_runs_summary,
         databases,
     };
 
@@ -771,6 +995,7 @@ async fn settings_handler(
     render_settings_page(
         &cfg,
         &state.config_path,
+        &state.csrf_token,
         locale,
         theme,
         String::new(),
@@ -780,10 +1005,15 @@ async fn settings_handler(
 
 async fn save_settings_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<SettingsForm>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
+        return err.into_response();
+    }
     let op_id = OperationId::new();
-    let mut candidate = state.config_snapshot();
+    let current = state.config_snapshot();
+    let mut candidate = current.clone();
     candidate.locale = Locale::parse_or_default(&form.locale);
     candidate.theme = Theme::parse_or_default(&form.theme);
     candidate.mode = if form.mode.eq_ignore_ascii_case("production") {
@@ -791,6 +1021,31 @@ async fn save_settings_handler(
     } else {
         OperatingMode::Test
     };
+
+    // Never allow bypassing the guided 3-step cutover from Test directly to Production (#7)!
+    if current.mode == OperatingMode::Test && candidate.mode == OperatingMode::Production {
+        let msg = format!(
+            "Rejected: Direct switch from Test to Production is blocked. Use the Guided Cutover workflow below so a verified regular FULL and first LOG succeed first (op={op_id})."
+        );
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cat.record_audit_event(&AuditEvent::failure(
+            op_id,
+            "settings.save",
+            "E_CUTOVER_REQUIRED",
+            msg.clone(),
+        ));
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            msg,
+            true,
+        )
+        .into_response();
+    }
+
     candidate.storage.quota_gb = form.quota_gb;
     candidate.storage.retention_days = form.retention_days;
     candidate.storage.worm_lock_days = form.worm_lock_days;
@@ -838,8 +1093,24 @@ async fn save_settings_handler(
     if let Some(sub) = clean_opt(form.subdir) {
         candidate.storage.subdir = sub;
     }
-    if form.webhook_url.is_some() {
-        candidate.notify.webhook_urls = clean_opt(form.webhook_url).into_iter().collect();
+    // Preserve multi-webhook configurations (#32): full multiline list overrides explicitly,
+    // while legacy single `webhook_url` updates only index 0 without truncating entries 2..N.
+    if let Some(raw_list) = form.webhook_urls {
+        candidate.notify.webhook_urls = raw_list
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    } else if form.webhook_url.is_some() {
+        let mut updated = Vec::new();
+        if let Some(first) = clean_opt(form.webhook_url) {
+            updated.push(first);
+        }
+        if candidate.notify.webhook_urls.len() > 1 {
+            updated.extend(candidate.notify.webhook_urls.iter().skip(1).cloned());
+        }
+        candidate.notify.webhook_urls = updated;
     }
     if form.dead_man_switch_url.is_some() {
         candidate.notify.dead_man_switch_url = clean_opt(form.dead_man_switch_url);
@@ -847,10 +1118,9 @@ async fn save_settings_handler(
 
     match candidate.save(&state.config_path) {
         Ok(()) => {
-            if let Ok(mut guard) = state.config.lock() {
-                *guard = candidate.clone();
-            }
-            if let Ok(cat) = state.catalog.lock() {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
                     "settings.save",
@@ -869,15 +1139,18 @@ async fn save_settings_handler(
             render_settings_page(
                 &candidate,
                 &state.config_path,
+                &state.csrf_token,
                 candidate.locale,
                 candidate.theme,
                 msg,
                 false,
             )
+            .into_response()
         }
         Err(err) => {
             let current = state.config_snapshot();
-            if let Ok(cat) = state.catalog.lock() {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "settings.save",
@@ -889,19 +1162,25 @@ async fn save_settings_handler(
             render_settings_page(
                 &current,
                 &state.config_path,
+                &state.csrf_token,
                 current.locale,
                 current.theme,
                 msg,
                 true,
             )
+            .into_response()
         }
     }
 }
 
 async fn add_database_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<AddDatabaseForm>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
+        return err.into_response();
+    }
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let engine = if form.engine.eq_ignore_ascii_case("postgresql")
@@ -954,10 +1233,9 @@ async fn add_database_handler(
 
     match candidate.save(&state.config_path) {
         Ok(()) => {
-            if let Ok(mut guard) = state.config.lock() {
-                *guard = candidate.clone();
-            }
-            if let Ok(cat) = state.catalog.lock() {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
                     "databases.add",
@@ -967,14 +1245,17 @@ async fn add_database_handler(
             render_settings_page(
                 &candidate,
                 &state.config_path,
+                &state.csrf_token,
                 candidate.locale,
                 candidate.theme,
                 format!("Saved database target '{}' (op={op_id}).", target.name),
                 false,
             )
+            .into_response()
         }
         Err(err) => {
-            if let Ok(cat) = state.catalog.lock() {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "databases.add",
@@ -985,19 +1266,25 @@ async fn add_database_handler(
             render_settings_page(
                 &current,
                 &state.config_path,
+                &state.csrf_token,
                 current.locale,
                 current.theme,
                 format!("Rejected database target: {err} (op={op_id})"),
                 true,
             )
+            .into_response()
         }
     }
 }
 
 async fn remove_database_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<RemoveDatabaseForm>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
+        return err.into_response();
+    }
     let op_id = OperationId::new();
     let mut candidate = state.config_snapshot();
     let name = form.name.trim().to_string();
@@ -1009,10 +1296,9 @@ async fn remove_database_handler(
 
     match candidate.save(&state.config_path) {
         Ok(()) => {
-            if let Ok(mut guard) = state.config.lock() {
-                *guard = candidate.clone();
-            }
-            if let Ok(cat) = state.catalog.lock() {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
                     "databases.remove",
@@ -1022,85 +1308,106 @@ async fn remove_database_handler(
             render_settings_page(
                 &candidate,
                 &state.config_path,
+                &state.csrf_token,
                 candidate.locale,
                 candidate.theme,
                 format!("Removed database target '{name}' (op={op_id})."),
                 false,
             )
+            .into_response()
         }
         Err(err) => render_settings_page(
             &candidate,
             &state.config_path,
+            &state.csrf_token,
             candidate.locale,
             candidate.theme,
             format!("Failed to update config: {err} (op={op_id})"),
             true,
-        ),
+        )
+        .into_response(),
     }
 }
 
-async fn backup_now_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn backup_now_action_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
     let cfg = state.config_snapshot();
     let action = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
-    let summary = execute_scheduled_action(&cfg, &state.catalog, action).await;
-    let is_err = !summary.failed_dbs.is_empty();
-    let msg = if is_err {
-        let errs: Vec<String> = summary
-            .failed_dbs
-            .iter()
-            .map(|(db, e)| format!("{db}: {e}"))
-            .collect();
-        format!(
-            "Backup finished with error(s) (ok={}, failed={}, op={}): {}",
-            summary.succeeded_dbs.len(),
-            summary.failed_dbs.len(),
-            summary.operation_id,
-            errs.join("; ")
-        )
+    // Spawn on the daemon-owned JobCoordinator so closing the browser tab NEVER aborts the job (#61)!
+    let op_id = state.coordinator.spawn_action(Arc::clone(&state), action);
+    let has_dbs = cfg.databases.iter().any(|d| d.enabled);
+    let msg = if has_dbs {
+        format!("Backup started in background (op={op_id}). Track live progress at /jobs/{op_id}.")
     } else {
         format!(
-            "Backup succeeded for {} database(s): {} (op={}).",
-            summary.succeeded_dbs.len(),
-            summary.succeeded_dbs.join(", "),
-            summary.operation_id
+            "Backup dispatched in background (op={op_id}, status: /jobs/{op_id}) — Warning: No enabled databases configured."
         )
     };
-    render_settings_page(&cfg, &state.config_path, cfg.locale, cfg.theme, msg, is_err)
+    render_settings_page(
+        &cfg,
+        &state.config_path,
+        &state.csrf_token,
+        cfg.locale,
+        cfg.theme,
+        msg,
+        !has_dbs,
+    )
+    .into_response()
 }
 
-async fn restore_test_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn restore_test_action_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
     let cfg = state.config_snapshot();
-    let summary =
-        execute_scheduled_action(&cfg, &state.catalog, ScheduledAction::RestoreTest).await;
-    let is_err = !summary.failed_dbs.is_empty();
-    let msg = if is_err {
-        let errs: Vec<String> = summary
-            .failed_dbs
-            .iter()
-            .map(|(db, e)| format!("{db}: {e}"))
-            .collect();
+    let op_id = state
+        .coordinator
+        .spawn_action(Arc::clone(&state), ScheduledAction::RestoreTest);
+    let has_dbs = cfg.databases.iter().any(|d| d.enabled);
+    let msg = if has_dbs {
         format!(
-            "Restore test failed (op={}): {}",
-            summary.operation_id,
-            errs.join("; ")
+            "Restore test started in background (op={op_id}). Track live progress at /jobs/{op_id}."
         )
     } else {
         format!(
-            "Restore test passed for {} database(s) (op={}).",
-            summary.succeeded_dbs.len(),
-            summary.operation_id
+            "Restore test dispatched in background (op={op_id}, status: /jobs/{op_id}) — Warning: No enabled databases configured."
         )
     };
-    render_settings_page(&cfg, &state.config_path, cfg.locale, cfg.theme, msg, is_err)
+    render_settings_page(
+        &cfg,
+        &state.config_path,
+        &state.csrf_token,
+        cfg.locale,
+        cfg.theme,
+        msg,
+        !has_dbs,
+    )
+    .into_response()
 }
 
 async fn cutover_action_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<CutoverForm>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
+        return err.into_response();
+    }
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let pre = CutoverPreconditions {
@@ -1117,7 +1424,8 @@ async fn cutover_action_handler(
 
     let mut sm = CutoverStateMachine::default();
     if let Err(err) = sm.begin(pre) {
-        if let Ok(cat) = state.catalog.lock() {
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
             let _ = cat.record_audit_event(&AuditEvent::failure(
                 op_id,
                 "cutover.blocked",
@@ -1128,38 +1436,190 @@ async fn cutover_action_handler(
         return render_settings_page(
             &current,
             &state.config_path,
+            &state.csrf_token,
             current.locale,
             current.theme,
             format!("{err} (op={op_id})"),
             true,
+        )
+        .into_response();
+    }
+
+    let enabled_dbs: Vec<_> = current.databases.iter().filter(|d| d.enabled).collect();
+    if enabled_dbs.is_empty() {
+        let msg = format!(
+            "Cutover blocked: at least one enabled database target is required before activating Production mode (op={op_id})."
         );
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "cutover.blocked",
+                "E_CUTOVER_NO_DBS",
+                msg.clone(),
+            ));
+        }
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            msg,
+            true,
+        )
+        .into_response();
     }
 
     let mut candidate = current.clone();
     candidate.mode = OperatingMode::Production;
+    if let Err(err) = candidate.validate() {
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "cutover.blocked",
+                "E_CUTOVER_CONFIG",
+                err.to_string(),
+            ));
+        }
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            format!("Cutover blocked: {err} (op={op_id})"),
+            true,
+        )
+        .into_response();
+    }
+
+    // Step 2 (#7): Execute a real regular (non-COPY_ONLY) FULL backup for every enabled source BEFORE activating Production!
+    let full_summary = execute_scheduled_action_with_options(
+        &current,
+        &state.catalog,
+        ScheduledAction::FullRegular,
+        true,
+    )
+    .await;
+    let full_ok = full_summary.failed_dbs.is_empty() && !full_summary.succeeded_dbs.is_empty();
+    if let Err(err) = sm.on_regular_full_result(full_ok) {
+        let detail = full_summary
+            .failed_dbs
+            .iter()
+            .map(|(db, e)| format!("{db}: {e}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let msg = format!("{err} ({detail}, op={op_id})");
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "cutover.rollback",
+                "E_CUTOVER_FULL_FAILED",
+                msg.clone(),
+            ));
+        }
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            msg,
+            true,
+        )
+        .into_response();
+    }
+
+    // Step 3 (#7): For MS SQL sources, verify the first connected LOG backup succeeds before activating Production.
+    // PostgreSQL-only deployments skip MS SQL LOG verification and advance cleanly.
+    let has_mssql = enabled_dbs
+        .iter()
+        .any(|d| d.engine == DatabaseEngine::MsSql);
+    let log_ok = if has_mssql {
+        let log_summary = execute_scheduled_action_with_options(
+            &current,
+            &state.catalog,
+            ScheduledAction::Log,
+            true,
+        )
+        .await;
+        if !log_summary.failed_dbs.is_empty() || log_summary.succeeded_dbs.is_empty() {
+            let detail = log_summary
+                .failed_dbs
+                .iter()
+                .map(|(db, e)| format!("{db}: {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let _ = sm.on_first_log_result(false);
+            let msg = format!(
+                "Cutover failed during first LOG backup — automatically rolled back to Test mode ({detail}, op={op_id})"
+            );
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "cutover.rollback",
+                    "E_CUTOVER_LOG_FAILED",
+                    msg.clone(),
+                ));
+            }
+            return render_settings_page(
+                &current,
+                &state.config_path,
+                &state.csrf_token,
+                current.locale,
+                current.theme,
+                msg,
+                true,
+            )
+            .into_response();
+        }
+        true
+    } else {
+        true
+    };
+    if let Err(err) = sm.on_first_log_result(log_ok) {
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            format!("{err} (op={op_id})"),
+            true,
+        )
+        .into_response();
+    }
+
+    candidate.mode = sm.operating_mode();
     match candidate.save(&state.config_path) {
         Ok(()) => {
-            if let Ok(mut guard) = state.config.lock() {
-                *guard = candidate.clone();
-            }
-            if let Ok(cat) = state.catalog.lock() {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
                     "cutover.activated",
-                    "Production mode activated after verified cutover preconditions",
+                    "Production mode activated after verified regular FULL and first LOG cutover",
                 ));
             }
             render_settings_page(
                 &candidate,
                 &state.config_path,
+                &state.csrf_token,
                 candidate.locale,
                 candidate.theme,
                 format!("Production mode activated cleanly (op={op_id})."),
                 false,
             )
+            .into_response()
         }
         Err(err) => {
-            if let Ok(cat) = state.catalog.lock() {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "cutover.blocked",
@@ -1170,16 +1630,26 @@ async fn cutover_action_handler(
             render_settings_page(
                 &current,
                 &state.config_path,
+                &state.csrf_token,
                 current.locale,
                 current.theme,
                 format!("Cutover blocked: {err} (op={op_id})"),
                 true,
             )
+            .into_response()
         }
     }
 }
 
-async fn reconstruct_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn reconstruct_action_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
     let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
@@ -1196,7 +1666,8 @@ async fn reconstruct_action_handler(State(state): State<Arc<AppState>>) -> impl 
             .map_err(|e| e.to_string())?;
         let root = normalize_rel_path(&cfg.storage.subdir).map_err(|e| e.to_string())?;
         let mut imported = 0usize;
-        if let Ok(cat) = state.catalog.lock() {
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
             for tl in timelines {
                 let db_dir = join_rel(&root, &sanitize_identifier(&tl.database_name));
                 for m in &tl.manifests {
@@ -1221,13 +1692,16 @@ async fn reconstruct_action_handler(State(state): State<Arc<AppState>>) -> impl 
         Ok(count) => render_settings_page(
             &cfg,
             &state.config_path,
+            &state.csrf_token,
             cfg.locale,
             cfg.theme,
             format!("Catalog reconstructed from NAS: {count} backup(s) imported (op={op_id})."),
             false,
-        ),
+        )
+        .into_response(),
         Err(err) => {
-            if let Ok(cat) = state.catalog.lock() {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "catalog.reconstruct",
@@ -1238,23 +1712,33 @@ async fn reconstruct_action_handler(State(state): State<Arc<AppState>>) -> impl 
             render_settings_page(
                 &cfg,
                 &state.config_path,
+                &state.csrf_token,
                 cfg.locale,
                 cfg.theme,
                 format!("Catalog reconstruction failed: {err} (op={op_id})"),
                 true,
             )
+            .into_response()
         }
     }
 }
 
-async fn worm_probe_action_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn worm_probe_action_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
     let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
         .ok()
         .map(SecretString::new);
 
-    let result: Result<WormProtectionLevel, String> = async {
+    let result: Result<(WormProtectionLevel, Option<u64>), String> = async {
         check_network_gate(&cfg).await.map_err(|e| e.to_string())?;
         let backend = open_configured_storage(&cfg, smb_pw.as_ref())
             .await
@@ -1266,33 +1750,91 @@ async fn worm_probe_action_handler(State(state): State<Arc<AppState>>) -> impl I
         )
         .await
         .map_err(|e| e.to_string())?;
-        Ok(cfg.storage.vendor_profile.clamp_level(probe.detected_level))
+        let clamped = cfg.storage.vendor_profile.clamp_level(probe.detected_level);
+        // Persist observed WORM level for this target so subsequent backups reflect real probe state (#29).
+        save_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id, clamped);
+
+        // If the vendor profile has a delayed auto-lock grace period (e.g. Synology 600s) and immediate
+        // probe has not locked yet, schedule an asynchronous follow-up probe honoring the grace period (#29).
+        let grace_secs = cfg
+            .storage
+            .vendor_profile
+            .assess(cfg.locale)
+            .recommended_autolock_secs
+            .unwrap_or(0);
+        let pending_grace = if grace_secs > 0
+            && cfg.storage.local_path.is_none()
+            && clamped == WormProtectionLevel::Standard
+        {
+            let bg_cfg = cfg.clone();
+            let bg_state = Arc::clone(&state);
+            let bg_pw = smb_pw.clone();
+            tokio::spawn(async move {
+                if let Ok(bg_backend) = open_configured_storage(&bg_cfg, bg_pw.as_ref()).await
+                    && let Ok(delayed) = run_worm_probe(
+                        bg_backend.as_ref(),
+                        &bg_cfg.storage.subdir,
+                        Duration::from_secs(grace_secs),
+                    )
+                    .await
+                {
+                    let delayed_level = bg_cfg
+                        .storage
+                        .vendor_profile
+                        .clamp_level(delayed.detected_level);
+                    save_observed_worm_level(
+                        &bg_cfg.data_dir,
+                        &bg_cfg.storage.target_id,
+                        delayed_level,
+                    );
+                    let cat = bg_state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = cat.record_audit_event(&AuditEvent::success(
+                        OperationId::new(),
+                        "storage.worm_probe_delayed",
+                        format!(
+                            "Delayed WORM probe ({grace_secs}s grace) observed: {delayed_level:?}"
+                        ),
+                    ));
+                }
+            });
+            Some(grace_secs)
+        } else {
+            None
+        };
+        Ok((clamped, pending_grace))
     }
     .await;
 
     match result {
-        Ok(level) => {
-            if let Ok(cat) = state.catalog.lock() {
+        Ok((level, pending_grace)) => {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
                     "storage.worm_probe",
                     format!("Active WORM probe completed: {level:?}"),
                 ));
             }
+            let suffix = pending_grace
+                .map(|s| format!(" (delayed confirmation scheduled after {s}s auto-lock grace)"))
+                .unwrap_or_default();
             render_settings_page(
                 &cfg,
                 &state.config_path,
+                &state.csrf_token,
                 cfg.locale,
                 cfg.theme,
                 format!(
-                    "WORM Probe Result: {} (op={op_id}).",
+                    "WORM Probe Result: {}{suffix} (op={op_id}).",
                     level.label(cfg.locale)
                 ),
                 false,
             )
+            .into_response()
         }
         Err(err) => {
-            if let Ok(cat) = state.catalog.lock() {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "storage.worm_probe",
@@ -1303,11 +1845,13 @@ async fn worm_probe_action_handler(State(state): State<Arc<AppState>>) -> impl I
             render_settings_page(
                 &cfg,
                 &state.config_path,
+                &state.csrf_token,
                 cfg.locale,
                 cfg.theme,
                 format!("WORM probe failed: {err} (op={op_id})"),
                 true,
             )
+            .into_response()
         }
     }
 }
@@ -1315,6 +1859,7 @@ async fn worm_probe_action_handler(State(state): State<Arc<AppState>>) -> impl I
 fn render_settings_page(
     cfg: &DaemonConfig,
     config_path: &std::path::Path,
+    csrf_token: &str,
     locale: Locale,
     theme: Theme,
     status_message: String,
@@ -1460,35 +2005,49 @@ fn render_settings_page(
         cfg_s3_region: cfg.storage.s3_region.clone().unwrap_or_default(),
         cfg_s3_bucket: cfg.storage.s3_bucket.clone().unwrap_or_default(),
         cfg_subdir: cfg.storage.subdir.clone(),
-        cfg_webhook_url: cfg.notify.webhook_urls.first().cloned().unwrap_or_default(),
+        cfg_webhook_urls: cfg.notify.webhook_urls.join("\n"),
         cfg_dead_man_switch_url: cfg.notify.dead_man_switch_url.clone().unwrap_or_default(),
+        csrf_token: csrf_token.to_string(),
         config_toml,
         systemd_unit,
         windows_cmds,
     })
 }
 
-async fn export_backups_csv(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let rows = state
-        .catalog
-        .lock()
-        .map(|c| c.list_backups(None, 10_000).unwrap_or_default())
-        .unwrap_or_default();
+async fn export_backups_csv(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    // Export ALL active rows without 10,000-row truncation and return HTTP 500 on catalog errors (#33).
+    let rows = {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        match cat.list_backups(None, usize::MAX) {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to export backup inventory: {err}"),
+                )
+                    .into_response();
+            }
+        }
+    };
 
     let mut csv =
         String::from("backup_id,database,kind,created_utc,size_bytes,sha256,worm_level,rel_path\n");
     for row in rows {
         let m = &row.manifest;
+        let worm = format!("{:?}", row.verified_worm_level);
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{:?},{}\n",
-            m.backup_id,
-            m.database_name,
-            m.backup_kind.as_str(),
-            m.created_at_utc.to_rfc3339(),
+            "{},{},{},{},{},{},{},{}\n",
+            csv_escape_field(&m.backup_id.to_string()),
+            csv_escape_field(&m.database_name),
+            csv_escape_field(m.backup_kind.as_str()),
+            csv_escape_field(&m.created_at_utc.to_rfc3339()),
             m.archive_size_bytes,
-            m.archive_sha256,
-            row.verified_worm_level,
-            row.rel_path,
+            csv_escape_field(&m.archive_sha256),
+            csv_escape_field(&worm),
+            csv_escape_field(&row.rel_path),
         ));
     }
 
@@ -1502,9 +2061,13 @@ async fn export_backups_csv(State(state): State<Arc<AppState>>) -> impl IntoResp
         ],
         csv,
     )
+        .into_response()
 }
 
-async fn export_config_toml(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn export_config_toml(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
     let cfg = state.config_snapshot();
     let body = cfg
         .to_pretty_toml()
@@ -1519,14 +2082,20 @@ async fn export_config_toml(State(state): State<Arc<AppState>>) -> impl IntoResp
         ],
         body,
     )
+        .into_response()
 }
 
-async fn export_restore_tests_json(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let tests = state
-        .catalog
-        .lock()
-        .map(|c| c.list_restore_tests(1_000).unwrap_or_default())
-        .unwrap_or_default();
+async fn export_restore_tests_json(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = verify_admin_token(&state, &headers) {
+        return err.into_response();
+    }
+    let tests = {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        cat.list_restore_tests(1_000).unwrap_or_default()
+    };
     let body = serde_json::to_string_pretty(&tests).unwrap_or_else(|_| "[]".to_string());
     (
         [
@@ -1538,6 +2107,7 @@ async fn export_restore_tests_json(State(state): State<Arc<AppState>>) -> impl I
         ],
         body,
     )
+        .into_response()
 }
 
 fn render_template<T: Template>(tmpl: T) -> Html<String> {
