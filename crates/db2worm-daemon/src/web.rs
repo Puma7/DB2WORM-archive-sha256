@@ -1,18 +1,23 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use askama::Template;
-use axum::Router;
 use axum::extract::{Form, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogStore, compute_storage_forecast};
 use db2worm_core::{
-    AuditEvent, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId, SecretString,
+    AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId, SecretString,
     WormProtectionLevel, sanitize_identifier,
+};
+use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
+use db2worm_db_postgres::{
+    DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version, discover_postgres_databases,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
@@ -20,7 +25,7 @@ use db2worm_restore::{
     reconstruct_all_timelines, select_latest_postgres_manifest,
 };
 use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::JobCoordinator;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme};
@@ -229,6 +234,21 @@ fn extract_urlencoded_field(body: &str, key: &str) -> Option<String> {
     None
 }
 
+fn extract_all_urlencoded_fields(body: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for pair in body.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            let decoded = percent_decode_form(v);
+            if !decoded.trim().is_empty() {
+                out.push(decoded);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct UiParams {
     pub lang: Option<String>,
@@ -249,11 +269,20 @@ pub struct SettingsForm {
     pub worm_lock_days: u32,
     pub full_hour_utc: u32,
     pub full_minute_utc: u32,
+    pub diff_start_hour_utc: Option<u32>,
+    pub diff_end_hour_utc: Option<u32>,
+    pub diff_interval_hours: Option<u32>,
+    pub diff_minute_utc: Option<u32>,
     pub log_interval_minutes: u32,
+    pub log_offset_minute: Option<u32>,
+    pub restore_test_weekday: Option<u32>,
+    pub restore_test_hour_utc: Option<u32>,
+    pub restore_test_minute_utc: Option<u32>,
     pub recovery_key_confirmed: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
     pub vendor_profile: Option<String>,
+    pub storage_type: Option<String>,
     pub smb_unc: Option<String>,
     pub smb_username: Option<String>,
     pub local_path: Option<String>,
@@ -277,6 +306,7 @@ pub struct AddDatabaseForm {
     pub username: Option<String>,
     pub password_env: Option<String>,
     pub windows_auth: Option<String>,
+    pub trust_server_certificate: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,11 +315,84 @@ pub struct RemoveDatabaseForm {
     pub name: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct StorageTestRequest {
+    pub csrf_token: Option<String>,
+    pub network_profile: Option<String>,
+    pub tailscale_target_ip: Option<String>,
+    pub vendor_profile: Option<String>,
+    pub storage_type: Option<String>,
+    pub smb_unc: Option<String>,
+    pub smb_username: Option<String>,
+    pub smb_password_once: Option<String>,
+    pub local_path: Option<String>,
+    pub s3_endpoint: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub subdir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct StorageTestResponse {
+    ok: bool,
+    summary: String,
+    warnings: Vec<String>,
+    elapsed_ms: u64,
+    operation_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DbConnectionRequest {
+    pub csrf_token: Option<String>,
+    /// If set, test the already-configured database by name (optionally using `password_once`).
+    pub configured_name: Option<String>,
+    pub engine: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<String>,
+    pub instance_name: Option<String>,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    pub password_once: Option<String>,
+    pub windows_auth: Option<bool>,
+    pub trust_server_certificate: Option<bool>,
+    pub database_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DbTestResponse {
+    ok: bool,
+    summary: String,
+    details: Vec<String>,
+    operation_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DiscoveredDbItem {
+    name: String,
+    engine: String,
+    recovery_model: String,
+    state: String,
+    size_mib: u64,
+    is_system: bool,
+    already_configured: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DbDiscoverResponse {
+    ok: bool,
+    server_banner: String,
+    databases: Vec<DiscoveredDbItem>,
+    error: Option<String>,
+    operation_id: String,
+}
+
 struct ConfiguredDbView {
     name: String,
     engine: String,
     endpoint: String,
     auth: String,
+    secret_ready: bool,
+    enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -380,6 +483,7 @@ struct DbRowView {
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardTemplate {
+    is_de: bool,
     lang: String,
     theme: String,
     alt_theme: String,
@@ -414,9 +518,27 @@ struct PlanStepView {
     archive: String,
 }
 
+struct RestoreDbOption {
+    name: String,
+    engine: String,
+    backup_count: usize,
+    recoverable_until: String,
+    selected: bool,
+}
+
+struct RecoveryPointOption {
+    timestamp_rfc3339: String,
+    display_label: String,
+    short_time: String,
+    kind: String,
+    kind_class: String,
+    selected: bool,
+}
+
 #[derive(Template)]
 #[template(path = "restore.html")]
 struct RestoreTemplate {
+    is_de: bool,
     lang: String,
     theme: String,
     alt_theme: String,
@@ -437,6 +559,13 @@ struct RestoreTemplate {
     plan_error: String,
     plan_steps: Vec<PlanStepView>,
     sql_preview: String,
+    available_databases: Vec<RestoreDbOption>,
+    recovery_points: Vec<RecoveryPointOption>,
+    timeline_points: Vec<RecoveryPointOption>,
+    earliest_utc: String,
+    latest_utc: String,
+    is_postgres: bool,
+    has_backups: bool,
 }
 
 struct EventRowView {
@@ -444,12 +573,14 @@ struct EventRowView {
     operation_id: String,
     action: String,
     outcome: String,
+    outcome_badge_class: String,
     detail: String,
 }
 
 #[derive(Template)]
 #[template(path = "history.html")]
 struct HistoryTemplate {
+    is_de: bool,
     lang: String,
     theme: String,
     alt_theme: String,
@@ -471,6 +602,7 @@ struct HistoryTemplate {
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsTemplate {
+    is_de: bool,
     lang: String,
     theme: String,
     alt_theme: String,
@@ -500,6 +632,11 @@ struct SettingsTemplate {
     configured_databases: Vec<ConfiguredDbView>,
     status_message: String,
     status_is_error: bool,
+    active_storage_type: String,
+    smb_password_env_set: bool,
+    s3_keys_env_set: bool,
+    seven_zip_password_env_set: bool,
+    next_runs_summary: String,
     cfg_locale: String,
     cfg_theme: String,
     cfg_mode: String,
@@ -508,7 +645,15 @@ struct SettingsTemplate {
     cfg_worm_lock_days: u32,
     cfg_full_hour_utc: u32,
     cfg_full_minute_utc: u32,
+    cfg_diff_start_hour_utc: u32,
+    cfg_diff_end_hour_utc: u32,
+    cfg_diff_interval_hours: u32,
+    cfg_diff_minute_utc: u32,
     cfg_log_interval_minutes: u32,
+    cfg_log_offset_minute: u32,
+    cfg_restore_test_weekday: u32,
+    cfg_restore_test_hour_utc: u32,
+    cfg_restore_test_minute_utc: u32,
     cfg_recovery_key_confirmed: bool,
     cfg_network_profile: String,
     cfg_tailscale_target_ip: String,
@@ -536,7 +681,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/settings", get(settings_handler))
         .route("/settings/save", post(save_settings_handler))
         .route("/settings/databases/add", post(add_database_handler))
+        .route(
+            "/settings/databases/bulk-add",
+            post(bulk_add_databases_handler),
+        )
         .route("/settings/databases/remove", post(remove_database_handler))
+        .route("/api/storage/test", post(test_storage_connection_handler))
+        .route(
+            "/api/databases/test",
+            post(test_database_connection_handler),
+        )
+        .route("/api/databases/discover", post(discover_databases_handler))
         .route("/actions/backup-now", post(backup_now_action_handler))
         .route("/actions/restore-test", post(restore_test_action_handler))
         .route("/actions/reconstruct", post(reconstruct_action_handler))
@@ -771,6 +926,7 @@ async fn dashboard_handler(
     };
 
     let tmpl = DashboardTemplate {
+        is_de: locale == Locale::De,
         lang: chrome.lang,
         theme: chrome.theme,
         alt_theme: chrome.alt_theme,
@@ -809,15 +965,125 @@ async fn restore_handler(
     let cfg = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&cfg, &params);
     let chrome = UiChrome::build(locale, theme, cfg.mode);
-    let selected_db = params.db.clone().unwrap_or_default();
+
+    // Gather all real databases from catalog + configured targets so users pick from a real dropdown.
+    let summaries = state
+        .catalog
+        .lock()
+        .map(|c| c.database_summaries().unwrap_or_default())
+        .unwrap_or_default();
+
+    let mut db_map: std::collections::BTreeMap<String, RestoreDbOption> =
+        std::collections::BTreeMap::new();
+    for s in summaries {
+        db_map.insert(
+            s.database_name.to_ascii_lowercase(),
+            RestoreDbOption {
+                name: s.database_name,
+                engine: format!("{:?}", s.engine),
+                backup_count: s.backup_count,
+                recoverable_until: fmt_opt_time(s.recoverable_until_utc),
+                selected: false,
+            },
+        );
+    }
+    for d in &cfg.databases {
+        db_map
+            .entry(d.name.to_ascii_lowercase())
+            .or_insert_with(|| RestoreDbOption {
+                name: d.name.clone(),
+                engine: format!("{:?}", d.engine),
+                backup_count: 0,
+                recoverable_until: "—".to_string(),
+                selected: false,
+            });
+    }
+
+    let mut selected_db = params.db.clone().unwrap_or_default().trim().to_string();
+    // Auto-select the first database with real backups when visiting /restore without ?db=...
+    if selected_db.is_empty() {
+        if let Some(first_with_backups) = db_map.values().find(|d| d.backup_count > 0) {
+            selected_db = first_with_backups.name.clone();
+        } else if let Some(first_any) = db_map.values().next() {
+            selected_db = first_any.name.clone();
+        }
+    }
+    let available_databases: Vec<RestoreDbOption> = db_map
+        .into_values()
+        .map(|mut opt| {
+            opt.selected = opt.name.eq_ignore_ascii_case(&selected_db);
+            opt
+        })
+        .collect();
+
     let stop_at = params.stop_at.clone().unwrap_or_default();
 
     let mut plan_error = String::new();
     let mut plan_steps = Vec::new();
     let mut covered_until = String::new();
     let mut sql_preview = String::new();
+    let mut recovery_points = Vec::new();
+    let mut timeline_points = Vec::new();
+    let mut earliest_utc = String::new();
+    let mut latest_utc = String::new();
+    let mut is_postgres = false;
+    let mut has_backups = false;
 
-    if !selected_db.trim().is_empty() {
+    if !selected_db.is_empty() {
+        let rows = state
+            .catalog
+            .lock()
+            .map(|c| {
+                c.list_all_active_for_database(&selected_db)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        has_backups = !rows.is_empty();
+        is_postgres = rows
+            .first()
+            .is_some_and(|r| r.manifest.engine == DatabaseEngine::PostgreSql);
+
+        // Build real available recovery points (chronological for timeline, reverse-chronological for dropdown).
+        let mut sorted_rows = rows.clone();
+        sorted_rows.sort_by_key(|r| r.manifest.created_at_utc);
+        if let (Some(first), Some(last)) = (sorted_rows.first(), sorted_rows.last()) {
+            let first_ts = first.manifest.created_at_utc;
+            let last_ts = last.manifest.created_at_utc;
+            earliest_utc = first_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+            latest_utc = last_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+        }
+        let make_point = |r: &db2worm_catalog::CatalogBackupRow| -> RecoveryPointOption {
+            let ts = r.manifest.created_at_utc;
+            let rfc = ts.to_rfc3339();
+            let kind = r.manifest.backup_kind.as_str().to_string();
+            let kind_class = match r.manifest.backup_kind {
+                BackupKind::Full => "pt-full",
+                BackupKind::Diff => "pt-diff",
+                BackupKind::Log => "pt-log",
+            }
+            .to_string();
+            let copy_tag = if r.manifest.is_copy_only {
+                " (COPY_ONLY)"
+            } else {
+                ""
+            };
+            RecoveryPointOption {
+                display_label: format!("[{kind}{copy_tag}] {} UTC", ts.format("%Y-%m-%d %H:%M:%S")),
+                short_time: ts.format("%m-%d %H:%M").to_string(),
+                selected: !stop_at.trim().is_empty() && stop_at.trim() == rfc,
+                timestamp_rfc3339: rfc,
+                kind,
+                kind_class,
+            }
+        };
+        let total_pts = sorted_rows.len();
+        let timeline_start = total_pts.saturating_sub(36);
+        timeline_points = sorted_rows[timeline_start..]
+            .iter()
+            .map(make_point)
+            .collect();
+        recovery_points = sorted_rows.iter().rev().take(200).map(make_point).collect();
+
         let parsed_stop: Result<Option<DateTime<Utc>>, String> = if stop_at.trim().is_empty() {
             Ok(None)
         } else {
@@ -829,19 +1095,7 @@ async fn restore_handler(
         match parsed_stop {
             Err(err) => plan_error = err,
             Ok(target_utc) => {
-                let rows = state
-                    .catalog
-                    .lock()
-                    .map(|c| {
-                        c.list_all_active_for_database(selected_db.trim())
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_default();
-                let is_pg = rows
-                    .first()
-                    .is_some_and(|r| r.manifest.engine == DatabaseEngine::PostgreSql);
-
-                if is_pg {
+                if is_postgres {
                     let manifests: Vec<_> = rows.iter().map(|r| r.manifest.clone()).collect();
                     match select_latest_postgres_manifest(&manifests, target_utc) {
                         Ok(manifest) => {
@@ -943,6 +1197,7 @@ async fn restore_handler(
     };
 
     render_template(RestoreTemplate {
+        is_de: locale == Locale::De,
         lang: chrome.lang,
         theme: chrome.theme,
         alt_theme: chrome.alt_theme,
@@ -953,7 +1208,12 @@ async fn restore_handler(
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         current_path: "/restore".to_string(),
-        page_title: "Restore".to_string(),
+        page_title: if locale == Locale::De {
+            "Wiederherstellung"
+        } else {
+            "Restore"
+        }
+        .to_string(),
         heading_restore: heading_restore.to_string(),
         btn_calculate: btn_calculate.to_string(),
         heading_chain: heading_chain.to_string(),
@@ -963,6 +1223,13 @@ async fn restore_handler(
         plan_error,
         plan_steps,
         sql_preview,
+        available_databases,
+        recovery_points,
+        timeline_points,
+        earliest_utc,
+        latest_utc,
+        is_postgres,
+        has_backups,
     })
 }
 
@@ -986,12 +1253,22 @@ async fn history_handler(
 
     let events: Vec<EventRowView> = raw_events
         .into_iter()
-        .map(|ev| EventRowView {
-            time_utc: ev.timestamp_utc.format("%Y-%m-%d %H:%M:%S").to_string(),
-            operation_id: ev.operation_id.to_string(),
-            action: ev.action,
-            outcome: format!("{:?}", ev.outcome),
-            detail: ev.detail,
+        .map(|ev| {
+            let outcome = format!("{:?}", ev.outcome);
+            let outcome_badge_class = match outcome.to_ascii_lowercase().as_str() {
+                "success" => "badge-ok",
+                "failure" | "failed" | "error" => "badge-err",
+                _ => "badge-warn",
+            }
+            .to_string();
+            EventRowView {
+                time_utc: ev.timestamp_utc.format("%Y-%m-%d %H:%M:%S").to_string(),
+                operation_id: ev.operation_id.to_string(),
+                action: ev.action,
+                outcome,
+                outcome_badge_class,
+                detail: ev.detail,
+            }
         })
         .collect();
 
@@ -1009,6 +1286,7 @@ async fn history_handler(
     };
 
     render_template(HistoryTemplate {
+        is_de: locale == Locale::De,
         lang: chrome.lang,
         theme: chrome.theme,
         alt_theme: chrome.alt_theme,
@@ -1019,7 +1297,12 @@ async fn history_handler(
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         current_path: "/history".to_string(),
-        page_title: "History".to_string(),
+        page_title: if locale == Locale::De {
+            "Verlauf"
+        } else {
+            "History"
+        }
+        .to_string(),
         heading_history: heading_history.to_string(),
         btn_search: btn_search.to_string(),
         search_query,
@@ -1093,7 +1376,31 @@ async fn save_settings_handler(
     candidate.storage.worm_lock_days = form.worm_lock_days;
     candidate.schedule.full_hour_utc = form.full_hour_utc;
     candidate.schedule.full_minute_utc = form.full_minute_utc;
+    if let Some(v) = form.diff_start_hour_utc {
+        candidate.schedule.diff_start_hour_utc = v;
+    }
+    if let Some(v) = form.diff_end_hour_utc {
+        candidate.schedule.diff_end_hour_utc = v;
+    }
+    if let Some(v) = form.diff_interval_hours {
+        candidate.schedule.diff_interval_hours = v;
+    }
+    if let Some(v) = form.diff_minute_utc {
+        candidate.schedule.diff_minute_utc = v;
+    }
     candidate.schedule.log_interval_minutes = form.log_interval_minutes;
+    if let Some(v) = form.log_offset_minute {
+        candidate.schedule.log_offset_minute = v;
+    }
+    if let Some(v) = form.restore_test_weekday {
+        candidate.schedule.restore_test_weekday = v;
+    }
+    if let Some(v) = form.restore_test_hour_utc {
+        candidate.schedule.restore_test_hour_utc = v;
+    }
+    if let Some(v) = form.restore_test_minute_utc {
+        candidate.schedule.restore_test_minute_utc = v;
+    }
     candidate.recovery_key_confirmed = form
         .recovery_key_confirmed
         .as_deref()
@@ -1131,6 +1438,29 @@ async fn save_settings_handler(
     }
     if form.s3_bucket.is_some() {
         candidate.storage.s3_bucket = clean_opt(form.s3_bucket);
+    }
+    if let Some(st) = form.storage_type.as_deref().map(str::trim) {
+        match st.to_ascii_lowercase().as_str() {
+            "smb" => {
+                candidate.storage.local_path = None;
+                candidate.storage.s3_endpoint = None;
+                candidate.storage.s3_region = None;
+                candidate.storage.s3_bucket = None;
+            }
+            "s3" => {
+                candidate.storage.local_path = None;
+                candidate.storage.smb_unc = None;
+                candidate.storage.smb_username = None;
+            }
+            "local" => {
+                candidate.storage.smb_unc = None;
+                candidate.storage.smb_username = None;
+                candidate.storage.s3_endpoint = None;
+                candidate.storage.s3_region = None;
+                candidate.storage.s3_bucket = None;
+            }
+            _ => {}
+        }
     }
     if let Some(sub) = clean_opt(form.subdir) {
         candidate.storage.subdir = sub;
@@ -1253,7 +1583,11 @@ async fn add_database_handler(
                 .windows_auth
                 .as_deref()
                 .is_some_and(|v| v == "true" || v == "on" || v == "1"),
-        trust_server_certificate: false,
+        trust_server_certificate: engine == DatabaseEngine::MsSql
+            && form
+                .trust_server_certificate
+                .as_deref()
+                .is_some_and(|v| v == "true" || v == "on" || v == "1"),
         ca_cert_path: None,
         sql_server_staging_dir: None,
         msdb_cleanup_retention_days: None,
@@ -1314,6 +1648,832 @@ async fn add_database_handler(
                 format!("Rejected database target: {err} (op={op_id})"),
                 true,
             )
+            .into_response()
+        }
+    }
+}
+
+async fn bulk_add_databases_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let raw_names = extract_all_urlencoded_fields(&body, "names");
+    let mut seen = BTreeSet::new();
+    let names: Vec<String> = raw_names
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.to_ascii_lowercase()))
+        .collect();
+
+    if names.is_empty() {
+        let msg = match current.locale {
+            Locale::En => format!("No databases selected (op={op_id})."),
+            Locale::De => format!("Keine Datenbanken ausgewählt (op={op_id})."),
+        };
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            msg,
+            true,
+        )
+        .into_response();
+    }
+
+    let engine_raw = extract_urlencoded_field(&body, "engine").unwrap_or_default();
+    let engine = if engine_raw.eq_ignore_ascii_case("postgresql")
+        || engine_raw.eq_ignore_ascii_case("postgres")
+    {
+        DatabaseEngine::PostgreSql
+    } else {
+        DatabaseEngine::MsSql
+    };
+    let host = extract_urlencoded_field(&body, "host")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = extract_urlencoded_field(&body, "port")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u16>().ok());
+    let clean = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let instance_name = clean("instance_name");
+    let username = clean("username");
+    let password_env = clean("password_env");
+    let flag = |k: &str| {
+        extract_urlencoded_field(&body, k)
+            .as_deref()
+            .is_some_and(|v| v == "true" || v == "on" || v == "1")
+    };
+    let windows_auth = engine == DatabaseEngine::MsSql && flag("windows_auth");
+    let trust_server_certificate =
+        engine == DatabaseEngine::MsSql && flag("trust_server_certificate");
+
+    let mut candidate = current.clone();
+    for db_name in &names {
+        let target = DatabaseTargetConfig {
+            name: db_name.clone(),
+            engine,
+            host: host.clone(),
+            port,
+            instance_name: instance_name.clone(),
+            username: username.clone(),
+            password_env: password_env.clone(),
+            windows_auth,
+            trust_server_certificate,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            sql_compress: false,
+            enabled: true,
+        };
+        candidate.databases.retain(|d| {
+            !(d.name.eq_ignore_ascii_case(&target.name)
+                && d.engine == target.engine
+                && d.host.eq_ignore_ascii_case(&target.host)
+                && d.port == target.port
+                && d.instance_name == target.instance_name)
+        });
+        candidate.databases.push(target);
+    }
+
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "databases.bulk_add",
+                    format!(
+                        "Configured {} {:?} database(s): {}",
+                        names.len(),
+                        engine,
+                        names.join(", ")
+                    ),
+                ));
+            }
+            let msg = match candidate.locale {
+                Locale::En => format!(
+                    "Saved {} database target(s): {} (op={op_id}).",
+                    names.len(),
+                    names.join(", ")
+                ),
+                Locale::De => format!(
+                    "{} Datenbankziel(e) gespeichert: {} (op={op_id}).",
+                    names.len(),
+                    names.join(", ")
+                ),
+            };
+            render_settings_page(
+                &candidate,
+                &state.config_path,
+                &state.csrf_token,
+                candidate.locale,
+                candidate.theme,
+                msg,
+                false,
+            )
+            .into_response()
+        }
+        Err(err) => {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "databases.bulk_add",
+                    "E_DB_CONFIG",
+                    err.to_string(),
+                ));
+            }
+            render_settings_page(
+                &current,
+                &state.config_path,
+                &state.csrf_token,
+                current.locale,
+                current.theme,
+                format!("Rejected database selection: {err} (op={op_id})"),
+                true,
+            )
+            .into_response()
+        }
+    }
+}
+
+fn redact_secret(text: &str, secret: Option<&SecretString>) -> String {
+    match secret {
+        Some(s) if !s.is_empty() => text.replace(s.expose(), "[REDACTED]"),
+        _ => text.to_string(),
+    }
+}
+
+async fn test_storage_connection_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<StorageTestRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let started = Instant::now();
+    let mut test_cfg = state.config_snapshot();
+    let clean_opt =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    if let Some(net) = req.network_profile.as_deref() {
+        test_cfg.network_profile = if net.eq_ignore_ascii_case("offline_lan") {
+            NetworkProfile::OfflineLan
+        } else {
+            NetworkProfile::TailscaleStrict
+        };
+    }
+    if req.tailscale_target_ip.is_some() {
+        test_cfg.tailscale_target_ip = clean_opt(req.tailscale_target_ip);
+    }
+    if let Some(vp) = req.vendor_profile.as_deref() {
+        test_cfg.storage.vendor_profile = parse_vendor_profile(vp);
+    }
+    if req.smb_unc.is_some() {
+        test_cfg.storage.smb_unc = clean_opt(req.smb_unc);
+    }
+    if req.smb_username.is_some() {
+        test_cfg.storage.smb_username = clean_opt(req.smb_username);
+    }
+    if req.local_path.is_some() {
+        test_cfg.storage.local_path = clean_opt(req.local_path).map(PathBuf::from);
+    }
+    if req.s3_endpoint.is_some() {
+        test_cfg.storage.s3_endpoint = clean_opt(req.s3_endpoint);
+    }
+    if req.s3_region.is_some() {
+        test_cfg.storage.s3_region = clean_opt(req.s3_region);
+    }
+    if req.s3_bucket.is_some() {
+        test_cfg.storage.s3_bucket = clean_opt(req.s3_bucket);
+    }
+    if let Some(sub) = clean_opt(req.subdir) {
+        test_cfg.storage.subdir = sub;
+    }
+    if let Some(st) = req.storage_type.as_deref().map(str::trim) {
+        match st.to_ascii_lowercase().as_str() {
+            "smb" => {
+                test_cfg.storage.local_path = None;
+                test_cfg.storage.s3_endpoint = None;
+            }
+            "s3" => {
+                test_cfg.storage.local_path = None;
+                test_cfg.storage.smb_unc = None;
+            }
+            "local" => {
+                test_cfg.storage.smb_unc = None;
+                test_cfg.storage.s3_endpoint = None;
+            }
+            _ => {}
+        }
+    }
+
+    let smb_pw = req
+        .smb_password_once
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new)
+        .or_else(|| {
+            std::env::var("DB2WORM_SMB_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new)
+        });
+
+    let outcome: Result<(String, Vec<String>), String> = async {
+        let preflight = check_network_gate(&test_cfg)
+            .await
+            .map_err(|e| e.to_string())?;
+        let backend = open_configured_storage(&test_cfg, smb_pw.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        let clean_base =
+            normalize_rel_path(&test_cfg.storage.subdir).map_err(|e| e.to_string())?;
+        let entry_count = match backend.list_dir(&clean_base).await {
+            Ok(entries) => entries.len(),
+            Err(_) => {
+                backend
+                    .ensure_dir(&clean_base)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                0
+            }
+        };
+        let target_label = if let Some(p) = &test_cfg.storage.local_path {
+            p.display().to_string()
+        } else if let Some(ep) = &test_cfg.storage.s3_endpoint {
+            format!(
+                "{ep}/{}",
+                test_cfg.storage.s3_bucket.as_deref().unwrap_or("")
+            )
+        } else {
+            test_cfg
+                .storage
+                .smb_unc
+                .clone()
+                .unwrap_or_else(|| "storage".to_string())
+        };
+        let summary = match test_cfg.locale {
+            Locale::En => format!(
+                "Connection verified: {target_label} / {} ({entry_count} item(s) visible, network gate OK).",
+                clean_base
+            ),
+            Locale::De => format!(
+                "Verbindung erfolgreich: {target_label} / {} ({entry_count} Einträge sichtbar, Netzwerk-Gate OK).",
+                clean_base
+            ),
+        };
+        Ok((summary, preflight.warnings))
+    }
+    .await;
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match outcome {
+        Ok((summary, warnings)) => {
+            let safe_summary = redact_secret(&summary, smb_pw.as_ref());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "storage.connection_test",
+                    safe_summary.clone(),
+                ));
+            }
+            Json(StorageTestResponse {
+                ok: true,
+                summary: safe_summary,
+                warnings,
+                elapsed_ms,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Err(raw_err) => {
+            let safe_err = redact_secret(&raw_err, smb_pw.as_ref());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "storage.connection_test",
+                    "E_STORAGE_CONN",
+                    safe_err.clone(),
+                ));
+            }
+            Json(StorageTestResponse {
+                ok: false,
+                summary: safe_err,
+                warnings: Vec::new(),
+                elapsed_ms,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+    }
+}
+
+struct ResolvedDbConn {
+    engine: DatabaseEngine,
+    host: String,
+    port: Option<u16>,
+    instance_name: Option<String>,
+    username: Option<String>,
+    password_env: Option<String>,
+    password: Option<SecretString>,
+    windows_auth: bool,
+    trust_server_certificate: bool,
+    database_name: Option<String>,
+}
+
+fn resolve_db_connection_request(
+    cfg: &DaemonConfig,
+    req: &DbConnectionRequest,
+) -> Result<ResolvedDbConn, String> {
+    let clean_opt = |opt: &Option<String>| {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let once_pw = req
+        .password_once
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new);
+
+    if let Some(conf_name) = clean_opt(&req.configured_name) {
+        let target = cfg
+            .databases
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(&conf_name))
+            .ok_or_else(|| format!("Configured database '{conf_name}' not found."))?;
+        let pw = once_pw.or_else(|| {
+            target
+                .password_env
+                .as_deref()
+                .and_then(|k| std::env::var(k).ok())
+                .filter(|v| !v.is_empty())
+                .map(SecretString::new)
+        });
+        return Ok(ResolvedDbConn {
+            engine: target.engine,
+            host: target.host.clone(),
+            port: target.port,
+            instance_name: target.instance_name.clone(),
+            username: target.username.clone(),
+            password_env: target.password_env.clone(),
+            password: pw,
+            windows_auth: target.windows_auth,
+            trust_server_certificate: target.trust_server_certificate,
+            database_name: Some(target.name.clone()),
+        });
+    }
+
+    let engine = match req
+        .engine
+        .as_deref()
+        .unwrap_or("mssql")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "postgresql" | "postgres" => DatabaseEngine::PostgreSql,
+        _ => DatabaseEngine::MsSql,
+    };
+    let host = clean_opt(&req.host).ok_or_else(|| "Database host is required.".to_string())?;
+    let port = clean_opt(&req.port).and_then(|s| s.parse::<u16>().ok());
+    let instance_name = clean_opt(&req.instance_name);
+    let username = clean_opt(&req.username);
+    let password_env = clean_opt(&req.password_env);
+    let windows_auth = engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false);
+    let trust_server_certificate =
+        engine == DatabaseEngine::MsSql && req.trust_server_certificate.unwrap_or(false);
+    let pw = once_pw.or_else(|| {
+        password_env
+            .as_deref()
+            .and_then(|k| std::env::var(k).ok())
+            .filter(|v| !v.is_empty())
+            .map(SecretString::new)
+    });
+    Ok(ResolvedDbConn {
+        engine,
+        host,
+        port,
+        instance_name,
+        username,
+        password_env,
+        password: pw,
+        windows_auth,
+        trust_server_certificate,
+        database_name: clean_opt(&req.database_name),
+    })
+}
+
+fn build_mssql_ui_config(conn: &ResolvedDbConn) -> Result<MsSqlConfig, String> {
+    let auth = if conn.windows_auth {
+        MsSqlAuth::WindowsIntegrated
+    } else {
+        let user = conn.username.clone().ok_or_else(|| {
+            "SQL username is required when Windows Integrated Auth is unchecked.".to_string()
+        })?;
+        let pass = conn.password.clone().ok_or_else(|| {
+            let env_hint = conn
+                .password_env
+                .as_deref()
+                .unwrap_or("DB2WORM_DB_PASSWORD");
+            format!(
+                "Database password missing: set env var '{env_hint}' or enter a one-time test password."
+            )
+        })?;
+        MsSqlAuth::SqlLogin {
+            username: user,
+            password: pass,
+        }
+    };
+    Ok(MsSqlConfig {
+        host: conn.host.clone(),
+        port: conn.port,
+        instance_name: conn.instance_name.clone(),
+        auth,
+        trust_server_certificate: conn.trust_server_certificate,
+        ca_cert_path: None,
+        hostname_in_certificate: None,
+        connect_timeout_secs: 5,
+        metadata_timeout_secs: 10,
+        backup_timeout_secs: 30,
+    })
+}
+
+async fn test_database_connection_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DbConnectionRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let conn = match resolve_db_connection_request(&cfg, &req) {
+        Ok(c) => c,
+        Err(err) => {
+            return Json(DbTestResponse {
+                ok: false,
+                summary: err,
+                details: Vec::new(),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+
+    let result: Result<(String, Vec<String>), String> = match conn.engine {
+        DatabaseEngine::MsSql => async {
+            let ms_cfg = build_mssql_ui_config(&conn)?;
+            let mut client = MsSqlClient::connect(&ms_cfg)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (ver, login, is_sysadmin) = client
+                .server_banner()
+                .await
+                .map_err(|e| e.to_string())?;
+            let first_line = ver.lines().next().unwrap_or(&ver).trim().to_string();
+            let dbs = client
+                .discover_databases()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut details = vec![
+                format!("Server: {first_line}"),
+                format!(
+                    "Login: {login} (sysadmin={})",
+                    if is_sysadmin { "yes" } else { "no" }
+                ),
+                format!("Visible databases: {}", dbs.len()),
+            ];
+            if let Some(db_name) = &conn.database_name {
+                let info = dbs
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(db_name))
+                    .ok_or_else(|| {
+                        format!("Database '{db_name}' not found on SQL Server '{}'.", conn.host)
+                    })?;
+                let planned = if cfg.mode == OperatingMode::Production {
+                    BackupKind::Log
+                } else {
+                    BackupKind::Full
+                };
+                evaluate_database_readiness(info, planned).map_err(|e| e.to_string())?;
+                let can_backup = client
+                    .check_backup_privileges(db_name)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !can_backup {
+                    return Err(format!(
+                        "Login '{login}' lacks BACKUP DATABASE permission on '{db_name}'."
+                    ));
+                }
+                details.push(format!(
+                    "Database '{db_name}': {} | recovery={} | {} MiB | BACKUP privilege OK",
+                    info.state,
+                    info.recovery_model,
+                    info.data_size_bytes / (1024 * 1024)
+                ));
+            }
+            let summary = match cfg.locale {
+                Locale::En => format!(
+                    "MS SQL connection verified ({}, {} database(s) visible).",
+                    conn.host,
+                    dbs.len()
+                ),
+                Locale::De => format!(
+                    "MS SQL-Verbindung erfolgreich ({}, {} Datenbank(en) sichtbar).",
+                    conn.host,
+                    dbs.len()
+                ),
+            };
+            Ok((summary, details))
+        }
+        .await,
+        DatabaseEngine::PostgreSql => async {
+            let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
+            let pg_cfg = PgConfig::new(
+                conn.host.clone(),
+                port,
+                conn.username
+                    .clone()
+                    .unwrap_or_else(|| "postgres".to_string()),
+                conn.password.clone(),
+            )
+            .with_command_timeout_secs(10);
+            let mut details = Vec::new();
+            match check_pg_tool_version(&pg_cfg, "pg_dump").await {
+                Ok(v) => details.push(format!("Client: {v}")),
+                Err(e) => {
+                    return Err(format!(
+                        "PostgreSQL client `pg_dump` not found or failed: {e}"
+                    ));
+                }
+            }
+            match discover_postgres_databases(&pg_cfg).await {
+                Ok(dbs) => {
+                    details.push(format!("Authenticated via psql ({} database(s) visible)", dbs.len()));
+                    if let Some(db_name) = &conn.database_name {
+                        let found = dbs
+                            .iter()
+                            .find(|d| d.name.eq_ignore_ascii_case(db_name))
+                            .ok_or_else(|| {
+                                format!(
+                                    "Database '{db_name}' not found on PostgreSQL server '{}:{port}'.",
+                                    conn.host
+                                )
+                            })?;
+                        details.push(format!(
+                            "Database '{}': {} MiB",
+                            found.name,
+                            found.size_bytes / (1024 * 1024)
+                        ));
+                    }
+                    let summary = match cfg.locale {
+                        Locale::En => format!(
+                            "PostgreSQL connection verified ({}:{port}, {} database(s) visible).",
+                            conn.host,
+                            dbs.len()
+                        ),
+                        Locale::De => format!(
+                            "PostgreSQL-Verbindung erfolgreich ({}:{port}, {} Datenbank(en) sichtbar).",
+                            conn.host,
+                            dbs.len()
+                        ),
+                    };
+                    Ok((summary, details))
+                }
+                Err(db2worm_db_postgres::PgError::ToolNotFound(_)) => {
+                    let addr = format!("{}:{port}", conn.host);
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect(&addr),
+                    )
+                    .await
+                    .map_err(|_| format!("TCP timeout connecting to {addr}"))?
+                    .map_err(|e| format!("TCP connect failed to {addr}: {e}"))?;
+                    details.push(
+                        "TCP reachable (`psql` not installed for full auth & DB listing)."
+                            .to_string(),
+                    );
+                    Ok((
+                        format!("PostgreSQL TCP reachable at {addr} (install `psql` for full auth test)."),
+                        details,
+                    ))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        .await,
+    };
+
+    match result {
+        Ok((summary, details)) => {
+            let safe_summary = redact_secret(&summary, conn.password.as_ref());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "databases.test",
+                    safe_summary.clone(),
+                ));
+            }
+            Json(DbTestResponse {
+                ok: true,
+                summary: safe_summary,
+                details,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Err(raw_err) => {
+            let safe_err = redact_secret(&raw_err, conn.password.as_ref());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "databases.test",
+                    "E_DB_CONN",
+                    safe_err.clone(),
+                ));
+            }
+            Json(DbTestResponse {
+                ok: false,
+                summary: safe_err,
+                details: Vec::new(),
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+    }
+}
+
+async fn discover_databases_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DbConnectionRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let conn = match resolve_db_connection_request(&cfg, &req) {
+        Ok(c) => c,
+        Err(err) => {
+            return Json(DbDiscoverResponse {
+                ok: false,
+                server_banner: String::new(),
+                databases: Vec::new(),
+                error: Some(err),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+    let configured_names: BTreeSet<String> = cfg
+        .databases
+        .iter()
+        .filter(|d| d.engine == conn.engine && d.host.eq_ignore_ascii_case(&conn.host))
+        .map(|d| d.name.to_ascii_lowercase())
+        .collect();
+
+    let result: Result<(String, Vec<DiscoveredDbItem>), String> = match conn.engine {
+        DatabaseEngine::MsSql => {
+            async {
+                let ms_cfg = build_mssql_ui_config(&conn)?;
+                let mut client = MsSqlClient::connect(&ms_cfg)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let (ver, _, _) = client.server_banner().await.map_err(|e| e.to_string())?;
+                let banner = ver.lines().next().unwrap_or(&ver).trim().to_string();
+                let dbs = client
+                    .discover_databases()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let items = dbs
+                    .into_iter()
+                    .map(|d| {
+                        let lower = d.name.to_ascii_lowercase();
+                        let is_system =
+                            matches!(lower.as_str(), "master" | "model" | "msdb" | "tempdb");
+                        DiscoveredDbItem {
+                            already_configured: configured_names.contains(&lower),
+                            name: d.name,
+                            engine: "mssql".to_string(),
+                            recovery_model: d.recovery_model,
+                            state: d.state,
+                            size_mib: d.data_size_bytes / (1024 * 1024),
+                            is_system,
+                        }
+                    })
+                    .collect();
+                Ok((banner, items))
+            }
+            .await
+        }
+        DatabaseEngine::PostgreSql => {
+            async {
+                let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
+                let pg_cfg = PgConfig::new(
+                    conn.host.clone(),
+                    port,
+                    conn.username
+                        .clone()
+                        .unwrap_or_else(|| "postgres".to_string()),
+                    conn.password.clone(),
+                )
+                .with_command_timeout_secs(10);
+                let ver = check_pg_tool_version(&pg_cfg, "psql")
+                    .await
+                    .unwrap_or_else(|_| format!("PostgreSQL {}:{port}", conn.host));
+                let dbs = discover_postgres_databases(&pg_cfg)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let items = dbs
+                    .into_iter()
+                    .map(|d| {
+                        let lower = d.name.to_ascii_lowercase();
+                        DiscoveredDbItem {
+                            already_configured: configured_names.contains(&lower),
+                            is_system: lower == "postgres",
+                            name: d.name,
+                            engine: "postgresql".to_string(),
+                            recovery_model: "DUMP/WAL".to_string(),
+                            state: "ONLINE".to_string(),
+                            size_mib: d.size_bytes / (1024 * 1024),
+                        }
+                    })
+                    .collect();
+                Ok((ver, items))
+            }
+            .await
+        }
+    };
+
+    match result {
+        Ok((banner, databases)) => {
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "databases.discover",
+                    format!(
+                        "Discovered {} {:?} database(s) on {}",
+                        databases.len(),
+                        conn.engine,
+                        conn.host
+                    ),
+                ));
+            }
+            Json(DbDiscoverResponse {
+                ok: true,
+                server_banner: banner,
+                databases,
+                error: None,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Err(raw_err) => {
+            let safe_err = redact_secret(&raw_err, conn.password.as_ref());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "databases.discover",
+                    "E_DB_DISCOVER",
+                    safe_err.clone(),
+                ));
+            }
+            Json(DbDiscoverResponse {
+                ok: false,
+                server_banner: String::new(),
+                databases: Vec::new(),
+                error: Some(safe_err),
+                operation_id: op_id.to_string(),
+            })
             .into_response()
         }
     }
@@ -2082,11 +3242,22 @@ fn render_settings_page(
                 (None, Some(p)) => format!("{}:{p}", d.host),
                 (None, None) => d.host.clone(),
             };
+            let secret_ready = if d.windows_auth {
+                true
+            } else if let Some(env_name) =
+                d.password_env.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                std::env::var(env_name)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+            } else {
+                true
+            };
             let auth = if d.windows_auth {
                 "Windows Integrated (SSPI)".to_string()
             } else {
                 format!(
-                    "User: {} (env: {})",
+                    "{} (env: {})",
                     d.username.as_deref().unwrap_or("—"),
                     d.password_env.as_deref().unwrap_or("DB2WORM_DB_PASSWORD")
                 )
@@ -2096,9 +3267,88 @@ fn render_settings_page(
                 engine: format!("{:?}", d.engine),
                 endpoint,
                 auth,
+                secret_ready,
+                enabled: d.enabled,
             }
         })
         .collect();
+
+    let active_storage_type = if cfg.storage.local_path.is_some() {
+        "local"
+    } else if cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "s3"
+    } else {
+        "smb"
+    }
+    .to_string();
+
+    let smb_password_env_set = std::env::var("DB2WORM_SMB_PASSWORD")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let s3_ak_env = cfg
+        .storage
+        .s3_access_key_env
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("DB2WORM_S3_ACCESS_KEY");
+    let s3_sk_env = cfg
+        .storage
+        .s3_secret_key_env
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("DB2WORM_S3_SECRET_KEY");
+    let s3_keys_env_set = std::env::var(s3_ak_env)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        && std::env::var(s3_sk_env)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    let seven_zip_password_env_set = std::env::var("DB2WORM_7Z_PASSWORD")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    let now_utc = Utc::now();
+    let full_action = match cfg.mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
+    let fmt_next = |act: ScheduledAction| {
+        next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
+            || if locale == Locale::De { "aus" } else { "off" }.to_string(),
+            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+        )
+    };
+    let next_runs_summary = match (cfg.mode, locale) {
+        (OperatingMode::Test, Locale::De) => format!(
+            "Nächste Läufe — FULL (COPY_ONLY): {} | Restore-Test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Test, Locale::En) => format!(
+            "Next runs — FULL (COPY_ONLY): {} | Restore test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Production, Locale::De) => format!(
+            "Nächste Läufe — FULL: {} | DIFF: {} | LOG: {} | Restore-Test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::Diff),
+            fmt_next(ScheduledAction::Log),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+        (OperatingMode::Production, Locale::En) => format!(
+            "Next runs — FULL: {} | DIFF: {} | LOG: {} | Restore test: {}",
+            fmt_next(full_action),
+            fmt_next(ScheduledAction::Diff),
+            fmt_next(ScheduledAction::Log),
+            fmt_next(ScheduledAction::RestoreTest)
+        ),
+    };
 
     let cfg_mode = match cfg.mode {
         OperatingMode::Test => "test",
@@ -2106,6 +3356,7 @@ fn render_settings_page(
     };
 
     render_template(SettingsTemplate {
+        is_de: locale == Locale::De,
         lang: chrome.lang,
         theme: chrome.theme,
         alt_theme: chrome.alt_theme,
@@ -2116,7 +3367,12 @@ fn render_settings_page(
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         current_path: "/settings".to_string(),
-        page_title: "Settings".to_string(),
+        page_title: if locale == Locale::De {
+            "Einstellungen"
+        } else {
+            "Settings"
+        }
+        .to_string(),
         heading_settings: heading_settings.to_string(),
         heading_databases: heading_databases.to_string(),
         heading_actions: heading_actions.to_string(),
@@ -2135,6 +3391,11 @@ fn render_settings_page(
         configured_databases,
         status_message,
         status_is_error,
+        active_storage_type,
+        smb_password_env_set,
+        s3_keys_env_set,
+        seven_zip_password_env_set,
+        next_runs_summary,
         cfg_locale: cfg.locale.code().to_string(),
         cfg_theme: cfg.theme.as_str().to_string(),
         cfg_mode: cfg_mode.to_string(),
@@ -2143,7 +3404,15 @@ fn render_settings_page(
         cfg_worm_lock_days: cfg.storage.worm_lock_days,
         cfg_full_hour_utc: cfg.schedule.full_hour_utc,
         cfg_full_minute_utc: cfg.schedule.full_minute_utc,
+        cfg_diff_start_hour_utc: cfg.schedule.diff_start_hour_utc,
+        cfg_diff_end_hour_utc: cfg.schedule.diff_end_hour_utc,
+        cfg_diff_interval_hours: cfg.schedule.diff_interval_hours,
+        cfg_diff_minute_utc: cfg.schedule.diff_minute_utc,
         cfg_log_interval_minutes: cfg.schedule.log_interval_minutes,
+        cfg_log_offset_minute: cfg.schedule.log_offset_minute,
+        cfg_restore_test_weekday: cfg.schedule.restore_test_weekday,
+        cfg_restore_test_hour_utc: cfg.schedule.restore_test_hour_utc,
+        cfg_restore_test_minute_utc: cfg.schedule.restore_test_minute_utc,
         cfg_recovery_key_confirmed: cfg.recovery_key_confirmed,
         cfg_network_profile: match cfg.network_profile {
             NetworkProfile::TailscaleStrict => "tailscale_strict",

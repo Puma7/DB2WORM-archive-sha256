@@ -1,66 +1,110 @@
 {% extends "base.html" %}
 {% block content %}
 {% if !zero_db_warning.is_empty() %}
-<div class="card" style="border-left: 4px solid #b91c1c;">
-  <strong>{{ zero_db_warning }}</strong>
+<div class="alert alert-warn">
+  <div><strong>{{ zero_db_warning }}</strong></div>
+  <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-databases">
+    {% if is_de %}Datenbanken einrichten →{% else %}Configure Databases →{% endif %}
+  </a>
 </div>
 {% endif %}
-<div class="grid">
-  <div class="card">
-    <div class="kpi-label">{{ kpi_recoverable }}</div>
+
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {{ kpi_recoverable }}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Spätester sicher wiederherstellbarer Zeitpunkt über alle geschützten Datenbanken (konservatives Minimum).{% else %}Latest verified point-in-time across all protected databases (conservative minimum).{% endif %}">?</span>
+    </div>
     <div class="kpi-value">{{ latest_recoverable }}</div>
   </div>
-  <div class="card">
-    <div class="kpi-label">{{ kpi_databases }}</div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {{ kpi_databases }}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Anzahl der aktiv überwachten und gesicherten Datenbanken.{% else %}Number of actively protected and tracked databases.{% endif %}">?</span>
+    </div>
     <div class="kpi-value">{{ databases.len() }}</div>
   </div>
-  <div class="card">
-    <div class="kpi-label">{{ kpi_storage }}</div>
-    <div class="kpi-value">{{ storage_usage_pct }}% <span class="muted" style="font-size:0.9rem;">({{ days_remaining }})</span></div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {{ kpi_storage }}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aktuelle Belegung des konfigurierten NAS-Kontingents inklusive geschätzter Restlaufzeit.{% else %}Current usage of the configured NAS quota including estimated days remaining.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ storage_usage_pct }}%</div>
+    <div class="kpi-sub">{{ days_remaining }}</div>
   </div>
-  <div class="card">
-    <div class="kpi-label">{{ kpi_restore_test }}</div>
+  <div class="kpi-card">
+    <div class="kpi-label">
+      {{ kpi_restore_test }}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ergebnis des letzten automatischen oder manuellen Wiederherstellungstests.{% else %}Outcome of the most recent automated or manual restore verification test.{% endif %}">?</span>
+    </div>
     <div class="kpi-value">{{ last_restore_test }}</div>
   </div>
 </div>
 
 <div class="card">
-  <h2>{{ heading_databases }}</h2>
+  <div class="card-header">
+    <div>
+      <h2>{{ heading_databases }}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Aktueller Sicherungs- und WORM-Schutzstatus pro Datenbank.{% else %}Current backup chain and WORM immutability status per database.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-databases">
+      {% if is_de %}+ Datenbanken verwalten{% else %}+ Manage Databases{% endif %}
+    </a>
+  </div>
   {% if databases.is_empty() %}
     <p class="muted">{{ empty_databases }}</p>
   {% else %}
-  <table>
-    <thead>
-      <tr>
-        <th>Database</th>
-        <th>FULL</th>
-        <th>DIFF</th>
-        <th>LOG</th>
-        <th>{{ kpi_recoverable }}</th>
-        <th>WORM</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for db in databases %}
-      <tr>
-        <td><strong>{{ db.name }}</strong></td>
-        <td>{{ db.latest_full }}</td>
-        <td>{{ db.latest_diff }}</td>
-        <td>{{ db.latest_log }}</td>
-        <td>{{ db.recoverable_until }}</td>
-        <td><span class="badge {{ db.worm_badge_class }}">{{ db.worm_label }}</span></td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th>
+          <th>FULL</th>
+          <th>DIFF</th>
+          <th>LOG</th>
+          <th>{{ kpi_recoverable }}</th>
+          <th>WORM</th>
+          <th>{% if is_de %}Aktion{% else %}Action{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for db in databases %}
+        <tr>
+          <td><strong>{{ db.name }}</strong></td>
+          <td class="cell-nowrap">{{ db.latest_full }}</td>
+          <td class="cell-nowrap">{{ db.latest_diff }}</td>
+          <td class="cell-nowrap">{{ db.latest_log }}</td>
+          <td class="cell-nowrap">{{ db.recoverable_until }}</td>
+          <td class="cell-nowrap"><span class="badge {{ db.worm_badge_class }}">{{ db.worm_label }}</span></td>
+          <td class="cell-nowrap">
+            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Wiederherstellungskette für diese Datenbank berechnen{% else %}Calculate verified restore chain for this database{% endif %}">
+              {% if is_de %}Wiederherstellen{% else %}Restore{% endif %}
+            </a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
   {% endif %}
 </div>
 
 <div class="card">
-  <h3>{{ heading_nas_guidance }}</h3>
+  <div class="card-header">
+    <div>
+      <h3>{{ heading_nas_guidance }}</h3>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-schedule">
+      {% if is_de %}Zeitplan anpassen{% else %}Edit Schedule{% endif %}
+    </a>
+  </div>
   <p>{{ nas_guidance }}</p>
   {% if !next_runs_summary.is_empty() %}
-  <p class="muted" style="margin-top:0.5rem;">{{ next_runs_summary }}</p>
+  <div class="sub-panel">
+    <div class="small"><strong>{% if is_de %}Geplante Läufe:{% else %}Planned Schedule:{% endif %}</strong> {{ next_runs_summary }}</div>
+  </div>
   {% endif %}
 </div>
 {% endblock %}

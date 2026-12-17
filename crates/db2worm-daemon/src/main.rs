@@ -1585,7 +1585,163 @@ mod tests {
             .unwrap();
         assert!(removed.contains("Removed database target"));
 
-        // POST /settings/save updates network profile, S3 Object Lock storage & multiline webhooks!
+        // Default GET /restore auto-selects first DB with backups and renders dropdown + interactive timeline!
+        let auto_restore = client
+            .get(format!("{base}/restore"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(auto_restore.contains(r#"id="db""#));
+        assert!(auto_restore.contains(r#"id="stop_at_select""#));
+        assert!(auto_restore.contains("tl-node"));
+        assert!(auto_restore.contains("eazybusiness"));
+
+        // POST /api/storage/test enforces CSRF, succeeds on local_path, and never leaks one-time SMB password!
+        let no_csrf_st = client
+            .post(format!("{base}/api/storage/test"))
+            .json(&serde_json::json!({ "storage_type": "local" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf_st.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let st_ok: serde_json::Value = client
+            .post(format!("{base}/api/storage/test"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": dir.path().join("nas").display().to_string(),
+                "subdir": "DB2WORM"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_ok["ok"], serde_json::json!(true));
+
+        let st_secret = "SuperSecretStorageTest!88";
+        let st_smb_err: serde_json::Value = client
+            .post(format!("{base}/api/storage/test"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "storage_type": "smb",
+                "network_profile": "offline_lan",
+                "smb_unc": "invalid-unc",
+                "smb_username": "sqlbackup",
+                "smb_password_once": st_secret
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_smb_err["ok"], serde_json::json!(false));
+        assert!(!st_smb_err.to_string().contains(st_secret));
+
+        // POST /api/databases/test & /discover enforce CSRF and never leak one-time DB password!
+        let no_csrf_db = client
+            .post(format!("{base}/api/databases/discover"))
+            .json(&serde_json::json!({ "engine": "mssql", "host": "127.0.0.1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf_db.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let db_secret = "OneTimeDbSecret!77";
+        let db_test_err: serde_json::Value = client
+            .post(format!("{base}/api/databases/test"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1",
+                "username": "sa",
+                "password_once": db_secret,
+                "windows_auth": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(db_test_err["ok"], serde_json::json!(false));
+        assert!(!db_test_err.to_string().contains(db_secret));
+
+        let db_disc_err: serde_json::Value = client
+            .post(format!("{base}/api/databases/discover"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "engine": "mssql",
+                "host": "127.0.0.1",
+                "port": "1",
+                "username": "sa",
+                "password_once": db_secret,
+                "windows_auth": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(db_disc_err["ok"], serde_json::json!(false));
+        assert!(!db_disc_err.to_string().contains(db_secret));
+
+        let audit_after_api = state_ref
+            .catalog
+            .lock()
+            .unwrap()
+            .list_audit_events(None, 50)
+            .unwrap();
+        assert!(
+            audit_after_api
+                .iter()
+                .all(|e| !e.detail.contains(st_secret) && !e.detail.contains(db_secret))
+        );
+
+        // POST /settings/databases/bulk-add saves multiple checked databases atomically!
+        let bulk_body = format!(
+            "csrf_token={csrf}&engine=mssql&host=127.0.0.1&windows_auth=true&trust_server_certificate=true&names=Mandant_1&names=Mandant_2"
+        );
+        let bulk_resp = client
+            .post(format!("{base}/settings/databases/bulk-add"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(bulk_body)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(bulk_resp.contains("Mandant_1"));
+        assert!(bulk_resp.contains("Mandant_2"));
+        let reloaded_bulk = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+        assert!(
+            reloaded_bulk
+                .databases
+                .iter()
+                .any(|d| d.name == "Mandant_1" && d.trust_server_certificate)
+        );
+        assert!(
+            reloaded_bulk
+                .databases
+                .iter()
+                .any(|d| d.name == "Mandant_2")
+        );
+
+        // POST /settings/save updates full schedule fields, network profile, S3 Object Lock storage & multiline webhooks!
         let saved_ext = client
             .post(format!("{base}/settings/save"))
             .form(&[
@@ -1598,9 +1754,18 @@ mod tests {
                 ("worm_lock_days", "30"),
                 ("full_hour_utc", "1"),
                 ("full_minute_utc", "5"),
-                ("log_interval_minutes", "10"),
+                ("diff_start_hour_utc", "22"),
+                ("diff_end_hour_utc", "6"),
+                ("diff_interval_hours", "2"),
+                ("diff_minute_utc", "15"),
+                ("log_interval_minutes", "15"),
+                ("log_offset_minute", "7"),
+                ("restore_test_weekday", "6"),
+                ("restore_test_hour_utc", "4"),
+                ("restore_test_minute_utc", "30"),
                 ("network_profile", "offline_lan"),
                 ("vendor_profile", "s3_object_lock"),
+                ("storage_type", "s3"),
                 ("s3_endpoint", "https://s3.eu-central-1.amazonaws.com"),
                 ("s3_region", "eu-central-1"),
                 ("s3_bucket", "db2worm-immutable"),
@@ -1619,6 +1784,16 @@ mod tests {
             .unwrap();
         assert!(saved_ext.contains("Settings saved successfully"));
         let reloaded_ext = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+        assert_eq!(reloaded_ext.schedule.diff_start_hour_utc, 22);
+        assert_eq!(reloaded_ext.schedule.diff_end_hour_utc, 6);
+        assert_eq!(reloaded_ext.schedule.diff_interval_hours, 2);
+        assert_eq!(reloaded_ext.schedule.diff_minute_utc, 15);
+        assert_eq!(reloaded_ext.schedule.log_interval_minutes, 15);
+        assert_eq!(reloaded_ext.schedule.log_offset_minute, 7);
+        assert_eq!(reloaded_ext.schedule.restore_test_weekday, 6);
+        assert_eq!(reloaded_ext.schedule.restore_test_hour_utc, 4);
+        assert_eq!(reloaded_ext.schedule.restore_test_minute_utc, 30);
+        assert!(reloaded_ext.storage.local_path.is_none());
         assert_eq!(
             reloaded_ext.storage.s3_bucket.as_deref(),
             Some("db2worm-immutable")
