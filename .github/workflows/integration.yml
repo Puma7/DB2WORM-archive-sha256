@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   GIT_DEFAULT_HASH: sha256
@@ -144,8 +148,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Build daemon, CLI, restore & watch binaries
-        run: cargo build --locked -p db2worm-daemon -p db2worm-cli -p db2worm-restore -p db2worm-watch
+      - name: Build daemon, restore & watch binaries
+        run: cargo build --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
 
       - name: Boot MS SQL 2022 container with shared staging volume and execute FULL + 2 LOG round-trip
         run: |
@@ -172,9 +176,11 @@ jobs:
             sleep 2
           done
 
-          # Create FULL-recovery DB with baseline row
-          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -Q \
-            "CREATE DATABASE IntegrationDB; ALTER DATABASE IntegrationDB SET RECOVERY FULL; CREATE TABLE IntegrationDB.dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64)); INSERT INTO IntegrationDB.dbo.Items VALUES (1, N'full-row');"
+          # Create FULL-recovery DB with baseline row (separate sqlcmd batches because CREATE DATABASE must finish before CREATE TABLE)
+          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -Q \
+            "CREATE DATABASE IntegrationDB; ALTER DATABASE IntegrationDB SET RECOVERY FULL;"
+          docker exec db2worm-ci-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${DB2WORM_MSSQL_PASSWORD}" -C -b -Q \
+            "CREATE TABLE IntegrationDB.dbo.Items (Id INT PRIMARY KEY, Val NVARCHAR(64)); INSERT INTO IntegrationDB.dbo.Items VALUES (1, N'full-row');"
 
           cat > "${WORKDIR}/db2worm.toml" <<EOF
           bind_addr = "127.0.0.1:8742"

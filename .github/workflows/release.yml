@@ -39,7 +39,7 @@ jobs:
       - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }}
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist-win, tmp-7z | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-win, dist-zip, tmp-7z | Out-Null
           Invoke-WebRequest -Uri $env:SEVENZIP_WIN_URL -OutFile tmp-7z\7z-x64.msi
           $actual = (Get-FileHash -Algorithm SHA256 tmp-7z\7z-x64.msi).Hash.ToLowerInvariant()
           if ($actual -ne $env:SEVENZIP_WIN_SHA256) {
@@ -54,12 +54,18 @@ jobs:
           if (-not $szExe -or -not $szDll) {
             throw "Failed to locate extracted 7z.exe / 7z.dll from official 7-Zip MSI"
           }
-          Copy-Item target\release\db2wormd.exe dist-win\
-          Copy-Item target\release\db2worm-restore.exe dist-win\
-          Copy-Item target\release\db2worm-watch.exe dist-win\
-          Copy-Item $szExe dist-win\7z.exe
-          Copy-Item $szDll dist-win\7z.dll
+          # Shared binaries for both MSI and portable ZIP
+          foreach ($dir in @("dist-win", "dist-zip")) {
+            Copy-Item target\release\db2wormd.exe "$dir\"
+            Copy-Item target\release\db2worm-restore.exe "$dir\"
+            Copy-Item target\release\db2worm-watch.exe "$dir\"
+            Copy-Item $szExe "$dir\7z.exe"
+            Copy-Item $szDll "$dir\7z.dll"
+          }
+          # MSI gets machine-wide starter config anchored to C:\ProgramData\DB2WORM\data (NEVER in portable ZIP!)
           .\target\release\db2wormd.exe init-config --output dist-win\db2worm.toml --data-dir "C:\ProgramData\DB2WORM\data"
+          # Portable ZIP gets 1-click desktop launcher without pre-baked ProgramData db2worm.toml
+          Copy-Item packaging\windows\Start-DB2WORM.cmd dist-zip\
 
       - name: Build Windows MSI with WiX Toolset v4 & portable ZIP
         shell: pwsh
@@ -80,7 +86,17 @@ jobs:
             -d ProductVersion=$msiVer `
             -d DistDir=dist-win `
             -o "db2worm-$tag-windows-x64.msi"
-          Compress-Archive -Path dist-win\* -DestinationPath "db2worm-$tag-windows-x64.zip"
+          $zipPath = "db2worm-$tag-windows-x64.zip"
+          Compress-Archive -Path dist-zip\* -DestinationPath $zipPath
+          # Verify portable ZIP contains Start-DB2WORM.cmd and does NOT bundle MSI's ProgramData db2worm.toml
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $entries = ([System.IO.Compression.ZipFile]::OpenRead("$PWD\$zipPath")).Entries.FullName
+          if ($entries -contains "db2worm.toml") {
+            throw "Portable ZIP must NOT bundle db2worm.toml (Start-DB2WORM.cmd creates a local one)"
+          }
+          if (-not ($entries -contains "Start-DB2WORM.cmd")) {
+            throw "Portable ZIP is missing Start-DB2WORM.cmd"
+          }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

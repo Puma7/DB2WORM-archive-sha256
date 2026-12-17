@@ -25,7 +25,7 @@ use db2worm_restore::{
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
     S3ObjectLockMode, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError,
-    extract_host_from_endpoint, upload_backup_atomic,
+    extract_host_from_endpoint, join_rel, normalize_rel_path, upload_backup_atomic,
 };
 use db2worm_tailscale::{PreflightReport, TailscaleConfig, run_preflight};
 use serde::{Deserialize, Serialize};
@@ -325,7 +325,7 @@ pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, P
                 && s_ip != ip
             {
                 return Err(PipelineError::PreflightBlocked(format!(
-                    "tailscale_target_ip ({ip}) does not match configured remote storage host IP ({s_ip})"
+                    "tailscale_target_ip ({ip}) does not match configured remote storage host IP ({s_ip}). Update tailscale_target_ip in Settings to '{s_ip}', or switch network_profile to 'offline_lan' if not using Tailscale."
                 )));
             }
             ip
@@ -337,7 +337,7 @@ pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, P
             Some(derived) => derived,
             None => {
                 return Err(PipelineError::PreflightBlocked(
-                    "tailscale_target_ip is required when network_profile = tailscale_strict"
+                    "tailscale_target_ip is required when network_profile = tailscale_strict (or switch network_profile to 'offline_lan' in Settings if not using Tailscale)"
                         .to_string(),
                 ));
             }
@@ -348,12 +348,22 @@ pub async fn check_network_gate(cfg: &DaemonConfig) -> Result<PreflightReport, P
         profile: cfg.network_profile,
         ..Default::default()
     };
-    let report = run_preflight(&ts_cfg, target_ip).await?;
+    let report = match run_preflight(&ts_cfg, target_ip).await {
+        Ok(r) => r,
+        Err(err) => {
+            return Err(PipelineError::PreflightBlocked(format!(
+                "{err}. Hint: switch Network Profile to 'Air-Gapped Offline LAN' in Settings if testing without Tailscale, or install/start Tailscale and set the matching Tailscale Target IP."
+            )));
+        }
+    };
     for w in &report.warnings {
         warn!(target_ip = %target_ip, warning = %w, "Tailscale pre-flight warning");
     }
     if !report.passed {
-        return Err(PipelineError::PreflightBlocked(report.errors.join("; ")));
+        return Err(PipelineError::PreflightBlocked(format!(
+            "{} (Hint: switch Network Profile to 'Air-Gapped Offline LAN' if not using Tailscale, or verify Tailscale Target IP in Settings.)",
+            report.errors.join("; ")
+        )));
     }
     Ok(report)
 }
@@ -944,6 +954,9 @@ pub async fn execute_backup_pipeline(
         }
     }
 
+    // Best-effort cleanup of expired probe/test files in `<subdir>/_worm_probes/` once past WORM & retention windows.
+    let _ = cleanup_expired_worm_probes(backend, cfg, Utc::now()).await;
+
     info!(
         operation_id = %op_id,
         db = %manifest.database_name,
@@ -962,6 +975,222 @@ pub async fn execute_backup_pipeline(
         retention_deleted,
         retention_aborted_no_fresh_full: ret_plan.aborted_no_fresh_full,
     })
+}
+
+/// Maximum size (16 MiB) allowed for unencrypted `--file` test uploads into `_worm_probes/`.
+pub const MAX_TEST_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Result of a database-free WORM/storage connectivity test upload into `<subdir>/_worm_probes/`.
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageTestUploadReport {
+    pub operation_id: OperationId,
+    pub remote_rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub verified_remote_sha256: bool,
+    pub preflight_warnings: Vec<String>,
+}
+
+/// Uploads a small test file (either generated or user-supplied via `--file`) atomically into
+/// `<subdir>/_worm_probes/` without needing any database server, then streams it back to verify SHA-256.
+/// `_worm_probes` is ignored by `db2worm-watch` and `db2worm-restore` so production chains stay clean.
+pub async fn upload_worm_test_file(
+    cfg: &DaemonConfig,
+    smb_password: Option<&SecretString>,
+    custom_file: Option<&Path>,
+    note: Option<&str>,
+) -> Result<StorageTestUploadReport, PipelineError> {
+    let preflight = check_network_gate(cfg).await?;
+    let backend = open_configured_storage(cfg, smb_password).await?;
+    upload_worm_test_file_to_backend(cfg, backend.as_ref(), custom_file, note, preflight.warnings)
+        .await
+}
+
+/// Inner testable upload routine operating on any `StorageBackend`.
+/// Cleans up `.part` files on write failure, size mismatch, AND rename failure, and surfaces an
+/// explicit WORM Auto-Lock diagnostic when atomic rename returns `AccessDenied`.
+pub async fn upload_worm_test_file_to_backend(
+    cfg: &DaemonConfig,
+    backend: &dyn StorageBackend,
+    custom_file: Option<&Path>,
+    note: Option<&str>,
+    preflight_warnings: Vec<String>,
+) -> Result<StorageTestUploadReport, PipelineError> {
+    let op_id = OperationId::new();
+    let tmp = tempfile::tempdir()?;
+    let now = Utc::now();
+    let ts = now.format("%Y%m%dT%H%M%SZ");
+
+    let (local_path, file_name): (PathBuf, String) = if let Some(src) = custom_file {
+        if !src.is_file() {
+            return Err(PipelineError::Producer(format!(
+                "Test file '{}' does not exist or is not a regular file",
+                src.display()
+            )));
+        }
+        let meta = std::fs::metadata(src)?;
+        if meta.len() > MAX_TEST_UPLOAD_BYTES {
+            return Err(PipelineError::Producer(format!(
+                "Test file '{}' ({} bytes) exceeds the {} MiB safety limit for unencrypted _worm_probes uploads",
+                src.display(),
+                meta.len(),
+                MAX_TEST_UPLOAD_BYTES / (1024 * 1024)
+            )));
+        }
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_identifier)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "file".to_string());
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(sanitize_identifier)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bin".to_string());
+        (
+            src.to_path_buf(),
+            format!("db2worm_test_{ts}_{op_id}_{stem}.{ext}"),
+        )
+    } else {
+        let clean_note: String = note
+            .unwrap_or("DB2WORM storage & WORM connectivity test")
+            .trim()
+            .chars()
+            .take(512)
+            .collect();
+        let display_note = if clean_note.is_empty() {
+            "DB2WORM storage & WORM connectivity test"
+        } else {
+            &clean_note
+        };
+        let fname = format!("db2worm_test_{ts}_{op_id}.txt");
+        let p = tmp.path().join(&fname);
+        let body = format!(
+            "DB2WORM WORM & Storage Test File\n\
+             timestamp_utc={}\n\
+             operation_id={}\n\
+             target_id={}\n\
+             vendor_profile={:?}\n\
+             note={}\n",
+            now.to_rfc3339(),
+            op_id,
+            cfg.storage.target_id,
+            cfg.storage.vendor_profile,
+            display_note,
+        );
+        std::fs::write(&p, body.as_bytes())?;
+        (p, fname)
+    };
+
+    let (local_sha, local_len) = db2worm_core::sha256_file(&local_path)?;
+    let root = normalize_rel_path(&cfg.storage.subdir)?;
+    let probe_dir = join_rel(&root, "_worm_probes");
+    backend.ensure_dir(&probe_dir).await?;
+    let final_rel = join_rel(&probe_dir, &file_name);
+
+    if backend.supports_atomic_direct_put() {
+        backend
+            .write_file_from_local(&local_path, &final_rel)
+            .await?;
+    } else {
+        let part_rel = format!("{final_rel}.part");
+        if let Err(err) = backend.write_file_from_local(&local_path, &part_rel).await {
+            let _ = backend.delete_file(&part_rel).await;
+            return Err(PipelineError::Storage(err));
+        }
+        let remote_part_len = match backend.file_size(&part_rel).await {
+            Ok(sz) => sz,
+            Err(err) => {
+                let _ = backend.delete_file(&part_rel).await;
+                return Err(PipelineError::Storage(err));
+            }
+        };
+        if remote_part_len != Some(local_len) {
+            let _ = backend.delete_file(&part_rel).await;
+            return Err(PipelineError::RemoteVerificationFailed(format!(
+                "Remote .part size mismatch for '{part_rel}': expected {local_len} B, got {remote_part_len:?}"
+            )));
+        }
+        if let Err(err) = backend.rename_no_replace(&part_rel, &final_rel).await {
+            let _ = backend.delete_file(&part_rel).await;
+            if matches!(err, StorageError::AccessDenied { .. }) {
+                return Err(PipelineError::RemoteVerificationFailed(format!(
+                    "Atomic rename of '{part_rel}' to '{final_rel}' was denied by storage ({err}). Check that your NAS WORM Auto-Lock grace period is >= 10 minutes (Synology WriteOnce / UniFi ENAS) and the SMB account has write+rename permissions."
+                )));
+            }
+            return Err(PipelineError::Storage(err));
+        }
+    }
+
+    let (remote_sha, remote_len) = backend.compute_remote_sha256(&final_rel).await?;
+    if remote_sha != local_sha || remote_len != local_len {
+        return Err(PipelineError::RemoteVerificationFailed(format!(
+            "Remote SHA-256 verification failed for '{final_rel}' (expected {local_sha}/{local_len} B, got {remote_sha}/{remote_len} B)"
+        )));
+    }
+
+    info!(
+        operation_id = %op_id,
+        remote = %final_rel,
+        size_bytes = local_len,
+        sha256 = %local_sha,
+        "WORM storage test file uploaded and SHA-256 verified"
+    );
+
+    Ok(StorageTestUploadReport {
+        operation_id: op_id,
+        remote_rel_path: final_rel,
+        size_bytes: local_len,
+        sha256: local_sha,
+        verified_remote_sha256: true,
+        preflight_warnings,
+    })
+}
+
+/// Best-effort pruning of expired test/probe files inside `<subdir>/_worm_probes/` once they are
+/// older than `max(retention_days, worm_lock_days)` (never touches files still WORM-locked).
+pub async fn cleanup_expired_worm_probes(
+    backend: &dyn StorageBackend,
+    cfg: &DaemonConfig,
+    now_utc: chrono::DateTime<Utc>,
+) -> usize {
+    let Ok(root) = normalize_rel_path(&cfg.storage.subdir) else {
+        return 0;
+    };
+    let probe_dir = join_rel(&root, "_worm_probes");
+    let Ok(entries) = backend.list_dir(&probe_dir).await else {
+        return 0;
+    };
+    let max_days = i64::from(
+        cfg.storage
+            .retention_days
+            .max(cfg.storage.worm_lock_days)
+            .max(1),
+    );
+    let cutoff = now_utc - chrono::Duration::days(max_days);
+    let mut removed = 0usize;
+    for entry in entries {
+        if entry.is_dir {
+            continue;
+        }
+        let Some(mtime) = entry.modified_at_utc else {
+            continue;
+        };
+        if mtime >= cutoff {
+            continue;
+        }
+        let rel = join_rel(&probe_dir, &entry.name);
+        match backend.delete_all_versions(&rel).await {
+            Ok(_) => removed += 1,
+            Err(StorageError::AccessDenied { .. } | StorageError::NotFound(_)) => {}
+            Err(err) => {
+                warn!(path = %rel, error = %err, "Deferred expired _worm_probes cleanup");
+            }
+        }
+    }
+    removed
 }
 
 struct DirCleanupGuard(PathBuf);
@@ -1732,5 +1961,164 @@ mod tests {
             db2worm_notify::AlertState::load(&pg_cfg.data_dir.join("daemon_alert_state.json"))
                 .unwrap();
         assert!(persisted.scoped.contains_key("RestoreTest"));
+    }
+
+    #[tokio::test]
+    async fn test_upload_cleans_part_on_write_and_rename_errors_enforces_limit_and_prunes_old_probes()
+     {
+        use db2worm_storage::RemoteEntry;
+
+        struct FaultyTestBackend {
+            inner: LocalStorageBackend,
+            fail_write_after_partial: bool,
+            deny_rename: bool,
+        }
+
+        #[async_trait]
+        impl StorageBackend for FaultyTestBackend {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.inner.list_dir(rel_dir).await
+            }
+            async fn write_file_from_local(
+                &self,
+                local_path: &Path,
+                rel_dest: &str,
+            ) -> Result<u64, StorageError> {
+                if self.fail_write_after_partial {
+                    let _ = self.inner.write_bytes(rel_dest, b"partial-bytes").await;
+                    return Err(StorageError::Smb("simulated write drop".to_string()));
+                }
+                self.inner.write_file_from_local(local_path, rel_dest).await
+            }
+            async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+                self.inner.write_bytes(rel_dest, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(rel_path).await
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(rel_path).await
+            }
+            async fn rename_no_replace(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), StorageError> {
+                if self.deny_rename {
+                    return Err(StorageError::AccessDenied {
+                        path: from_rel.to_string(),
+                        detail: "WORM auto-lock triggered prematurely".to_string(),
+                    });
+                }
+                self.inner.rename_no_replace(from_rel, to_rel).await
+            }
+            async fn overwrite_existing(
+                &self,
+                rel_path: &str,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(rel_path, data).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(rel_path).await
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            network_profile: NetworkProfile::OfflineLan,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(dir.path().join("nas"));
+        cfg.storage.smb_unc = None;
+        cfg.storage.retention_days = 1;
+        cfg.storage.worm_lock_days = 1;
+
+        // 1. Write failure after partial upload MUST delete `.part` leftover!
+        let nas1 = dir.path().join("nas1");
+        let write_fail_backend = FaultyTestBackend {
+            inner: LocalStorageBackend::new(&nas1).unwrap(),
+            fail_write_after_partial: true,
+            deny_rename: false,
+        };
+        let err = upload_worm_test_file_to_backend(
+            &cfg,
+            &write_fail_backend,
+            None,
+            Some("write-fail"),
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::Storage(_)));
+        assert!(
+            write_fail_backend
+                .list_dir("DB2WORM/_worm_probes")
+                .await
+                .unwrap()
+                .is_empty(),
+            "failed write MUST clean up .part file"
+        );
+
+        // 2. Rename AccessDenied MUST delete `.part` AND return clear Auto-Lock guidance!
+        let nas2 = dir.path().join("nas2");
+        let rename_deny_backend = FaultyTestBackend {
+            inner: LocalStorageBackend::new(&nas2).unwrap(),
+            fail_write_after_partial: false,
+            deny_rename: true,
+        };
+        let err2 = upload_worm_test_file_to_backend(
+            &cfg,
+            &rename_deny_backend,
+            None,
+            Some("rename-deny"),
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("Auto-Lock"),
+            "expected Auto-Lock diagnostic, got: {err2}"
+        );
+        assert!(
+            rename_deny_backend
+                .list_dir("DB2WORM/_worm_probes")
+                .await
+                .unwrap()
+                .is_empty(),
+            "failed rename MUST clean up .part file"
+        );
+
+        // 3. Oversized custom file (> MAX_TEST_UPLOAD_BYTES) MUST be rejected before upload!
+        let huge = dir.path().join("too_big.bin");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(MAX_TEST_UPLOAD_BYTES + 1).unwrap();
+        drop(f);
+        let nas3 = dir.path().join("nas3");
+        let ok_backend = LocalStorageBackend::new(&nas3).unwrap();
+        let size_err =
+            upload_worm_test_file_to_backend(&cfg, &ok_backend, Some(&huge), None, Vec::new())
+                .await
+                .unwrap_err();
+        assert!(size_err.to_string().contains("safety limit"));
+
+        // 4. Successful upload + expired probe pruning
+        let report =
+            upload_worm_test_file_to_backend(&cfg, &ok_backend, None, Some("ok"), Vec::new())
+                .await
+                .unwrap();
+        assert!(report.verified_remote_sha256);
+        assert_eq!(
+            cleanup_expired_worm_probes(&ok_backend, &cfg, Utc::now()).await,
+            0
+        );
+        let future = Utc::now() + chrono::Duration::days(10);
+        assert_eq!(
+            cleanup_expired_worm_probes(&ok_backend, &cfg, future).await,
+            1
+        );
     }
 }

@@ -31,9 +31,11 @@ pub use executor::{
     load_observed_worm_level, save_observed_worm_level,
 };
 pub use pipeline::{
-    BackupJobOutcome, BackupProducer, PendingUploadRecord, PipelineError, ProducedBackup,
-    check_network_gate, cleanup_stale_restore_test_dirs, execute_automated_restore_test,
-    execute_backup_pipeline, list_pending_uploads, open_configured_storage, replay_pending_uploads,
+    BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
+    ProducedBackup, StorageTestUploadReport, check_network_gate, cleanup_expired_worm_probes,
+    cleanup_stale_restore_test_dirs, execute_automated_restore_test, execute_backup_pipeline,
+    list_pending_uploads, open_configured_storage, replay_pending_uploads, upload_worm_test_file,
+    upload_worm_test_file_to_backend,
 };
 pub use producers::{MsSqlBackupProducer, PostgresBackupProducer, build_producer};
 pub use scheduler::{

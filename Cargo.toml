@@ -12,11 +12,10 @@ members = [
     "crates/db2worm-watch",
     "crates/db2worm-restore",
     "crates/db2worm-daemon",
-    "crates/db2worm-cli",
 ]
 
 [workspace.package]
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.4"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/Puma7/DB2WORM"

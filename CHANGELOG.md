@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Simplification, Desktop Quick-Test & CI Hygiene
+- **Database-Free WORM Test Upload & 1-Click Desktop Start:** Added `POST /actions/test-upload` in the embedded Web UI and `db2wormd test-storage [--file ...]` (16 MiB max size guard, explicit plaintext/WORM-lock warning, atomic `.part` cleanup on write/rename failures, and automatic retention pruning of expired `_worm_probes` files), shared the optional one-time in-memory SMB password across both test upload and `POST /actions/worm-probe` (including delayed follow-up probes) while surfacing pre-flight warnings in the UI, and bundled a parenthesis-safe `packaging/windows/Start-DB2WORM.cmd` (waiting for `/health` before opening the browser) strictly in the portable Windows ZIP (keeping the MSI's `ProgramData` `db2worm.toml` out of the ZIP).
+- **Streamlined 3-Binary Workspace:** Removed the redundant Phase-0 `db2worm-cli` (`db2worm-poc`) crate (leaving strictly `db2wormd`, `db2worm-watch`, and `db2worm-restore`; also resolves CodeQL alert `#5`).
+- **CI Concurrency, Minimal TOML & Native Integration Gate Fixes:** Scoped `ci.yml` `push` to `main` and enabled PR-only `concurrency` (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`) to avoid duplicate PR runs or cancelling `main` checks; added `#[serde(default, deny_unknown_fields)]` to `NotifyConfig` so minimal `[notify]` blocks deserialize while catching typos like `webhook_url`; separated `CREATE DATABASE` and `CREATE TABLE` batches in `integration.yml`; bumped workspace version to `1.0.0-rc.4`; and refreshed `README.md`, `README.de.md`, and `docker/README.md` (7-Zip `26.06`, 60-second download quickstart including network profile & S3 env vars, Docker port `4450` caveat, and release strategy).
+
 ### Licensing
 - Switched DB2WORM to a **Source-Available** dual-licensing model: [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`, free for personal/private use, testing, research, education, and noncommercial organizations) paired with a commercial license draft (**€5/month per company / legal entity**, see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
 

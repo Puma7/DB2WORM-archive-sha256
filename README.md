@@ -139,14 +139,13 @@ DB2WORM never exaggerates immutability. Every storage target is clamped to the h
 
 ---
 
-## Three Focused Binaries & 12-Crate Workspace
+## Three Focused Binaries & 11-Crate Workspace
 
 | Binary | Crate | Purpose |
 |---|---|---|
-| **`db2wormd`** | `db2worm-daemon` | Background backup daemon (`Windows Service` SCM & Linux `systemd`), UTC scheduler, live MS SQL & PostgreSQL producers, automated restore tests, 6-barrier `doctor` CLI, and embedded local Web UI |
+| **`db2wormd`** | `db2worm-daemon` | Background backup daemon (`Windows Service` SCM & Linux `systemd`), UTC scheduler, live MS SQL & PostgreSQL producers, automated restore tests, 6-barrier `doctor`, `test-storage` WORM upload test, and embedded local Web UI |
 | **`db2worm-watch`** | `db2worm-watch` | Independent NAS auditor & Synology Docker container (one-shot or continuous `--interval-secs`): SHA-256 bit-rot cache, LSN gap audit, WORM lock counter, `watcher_status.json`, SMTP/Webhook/Dead-Man's-Switch alerts |
 | **`db2worm-restore`** | `db2worm-restore` | Portable zero-install disaster recovery (Local, SMB3, or S3 Object Lock): reconstructs timelines without SQLite, verifies SHA-256, decrypts `.7z` archives, emits safe MS SQL (`STOPAT` + `DBCC CHECKDB`) or PostgreSQL (`pg_restore` + `globals.sql`) scripts |
-| **`db2worm-poc`** | `db2worm-cli` | Live diagnostic & pre-flight CLI (`self-test`, `check-tailscale`, `test-7z`, `test-smb`, `test-mssql`) |
 
 <details>
 <summary>Inspect all 8 supporting library crates</summary>
@@ -168,7 +167,22 @@ DB2WORM never exaggerates immutability. Every storage target is clamped to the h
 
 ## Quickstart
 
-### 1. Build & Verify Locally
+### 0. 60-Second Download & WORM Test (Any PC — No Database Server Needed)
+
+1. Download **`db2worm-*-windows-x64.zip`** (or the Linux `.tar.gz`) from [GitHub Releases](https://github.com/Puma7/DB2WORM/releases).
+2. Extract and double-click **`Start-DB2WORM.cmd`** (on Linux: run `./db2wormd init-config --output ./db2worm.toml && ./db2wormd serve --config ./db2worm.toml`).
+3. Once `/health` is ready, your browser opens **`http://127.0.0.1:8742/settings`**. Configure:
+   - **Network Profile:** Select **`Air-Gapped Offline LAN`** if testing without Tailscale, **or** keep **`Tailscale Strict`** and set **Tailscale Target IP** to your NAS's Tailscale IP (`100.x.y.z`).
+   - **Storage Target:** Enter your SMB UNC (`\\<nas-ip>\<share>`), SMB username, and backup subdir — or S3 Object Lock endpoint/bucket (S3 requires `DB2WORM_S3_ACCESS_KEY` and `DB2WORM_S3_SECRET_KEY` set in your environment) — then click **Save Settings**.
+4. In the **Quick Storage & WORM Test** box, optionally enter a one-time SMB password (kept in RAM only, never saved to disk), click **Send WORM Test File** to atomically upload a SHA-256-verified probe file into `<subdir>/_worm_probes/`, and then click **Run WORM Probe** (using the same optional password field) to confirm immutability.
+
+Or test a small non-sensitive file from the terminal *(note: `--file` uploads unencrypted plaintext, max 16 MiB, subject to WORM lock retention)*:
+
+```bash
+DB2WORM_SMB_PASSWORD="..." db2wormd test-storage --config ./db2worm.toml --file ./sample.txt
+```
+
+### 1. Build & Verify From Source
 
 ```bash
 cargo fmt --all -- --check
@@ -224,9 +238,9 @@ db2worm-restore --local-dir /mnt/worm-nas prepare \
 
 ## Packaging, Docker & Quality Gates
 
-- **Automated Releases (`.github/workflows/release.yml`):** Tagging `v*` publishes:
-  - **Windows Server (`x64`):** WiX v4 MSI installer (`installer/wix/db2worm.wxs`, registering the `DB2WORM` service) & portable `.zip` bundling SHA-256-verified official 7-Zip `24.09`
-  - **Linux (`x64`):** `.tar.gz` with `db2wormd`, `db2worm-watch`, `db2worm-restore`, SHA-256-verified `7zz`, and hardened `systemd` installer (`packaging/linux/install.sh`)
+- **Automated Releases (`.github/workflows/release.yml`):** Push a version tag (`v1.0.0-rc.x` -> automatic **Pre-release**; `v1.0.0` -> automatic **Latest** stable release) to publish:
+  - **Windows Server & Desktop (`x64`):** WiX v4 MSI installer (`installer/wix/db2worm.wxs`, registering & starting the `DB2WORM` service with locked-down `C:\ProgramData\DB2WORM` ACLs) & portable `.zip` (including `Start-DB2WORM.cmd`) bundling SHA-256-verified official **7-Zip `26.06`**
+  - **Linux (`x64`):** `.tar.gz` with `db2wormd`, `db2worm-watch`, `db2worm-restore`, SHA-256-verified **`7zz` `26.06`**, and hardened `systemd` installer (`packaging/linux/install.sh`)
   - **`SHA256SUMS.txt`** covering every artifact
 - **Multi-System Docker Test Environment:** Run real local **MS SQL Server 2022**, **PostgreSQL 17**, **Samba SMB3**, and **`db2worm-watch`** via [docker/docker-compose.test.yml](docker/docker-compose.test.yml) (see [docker/README.md](docker/README.md)).
 - **10-Job CI Quality Matrix (`.github/workflows/ci.yml`):**
@@ -236,11 +250,11 @@ db2worm-restore --local-dir /mnt/worm-nas prepare \
 
 ---
 
-## Roadmap Status (`1.0.0-rc.1`)
+## Roadmap Status (`1.0.0-rc.4`)
 
 All 7 roadmap phases from [docs/MASTERPLAN.md](docs/MASTERPLAN.md) are fully implemented and CI-verified:
 
-- [x] **Phase 0:** 6-crate safe Rust foundation, `db2worm-poc` CLI, coverage & mutation CI gates
+- [x] **Phase 0:** Safe Rust workspace foundation, coverage & mutation CI gates
 - [x] **Phase 1:** `db2wormd` (Windows SCM & Linux `systemd`), SQLite WAL catalog + NAS reconstruction, embedded `en`/`de` Light/Dark Web UI
 - [x] **Phase 2:** MS SQL `FULL`/`DIFF`/`LOG` + `VERIFYONLY` + readiness guard + weekly `msdb` cleanup + 7-Zip + Pure-Rust SMB3 + Tailscale gate + guided cutover + `doctor` CLI
 - [x] **Phase 3:** Independent `db2worm-watch` daemon/container, bit-rot cache, LSN gap audit, capacity forecast, chain/WORM retention & smart `db2worm-notify` alerting
