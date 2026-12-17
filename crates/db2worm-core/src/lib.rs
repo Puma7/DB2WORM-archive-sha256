@@ -251,6 +251,36 @@ mod tests {
             impossible,
             Err(CoreError::InsufficientDiskSpace { .. })
         ));
+
+        // Relative non-existent path resolves cleanly via cwd (#50)
+        assert!(
+            available_space_bytes(std::path::Path::new("nonexistent_rel_staging/child")).unwrap()
+                > 0
+        );
+
+        // Windows verbatim UNC & drive prefixes normalized properly (#50)
+        assert_eq!(
+            disk::normalize_mount_string(r"\\?\UNC\nas.local\sqlbackup\sub"),
+            r"\\nas.local\sqlbackup\sub"
+        );
+        assert_eq!(
+            disk::normalize_mount_string(r"\\?\C:\SQLBackup"),
+            r"C:\SQLBackup"
+        );
+
+        // Component-boundary mount prefix matching: `/var2/staging` must NOT match `/var` (#50)
+        assert!(disk::path_is_on_mount(
+            std::path::Path::new("/var/staging"),
+            std::path::Path::new("/var")
+        ));
+        assert!(!disk::path_is_on_mount(
+            std::path::Path::new("/var2/staging"),
+            std::path::Path::new("/var")
+        ));
+        assert!(!disk::path_is_on_mount(
+            std::path::Path::new("/var/staging"),
+            std::path::Path::new("")
+        ));
     }
 
     #[test]

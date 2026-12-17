@@ -112,8 +112,17 @@ fn resolve_existing_ancestor(path: &Path) -> Result<PathBuf, CoreError> {
     let mut current = path.to_path_buf();
     while !current.exists() {
         match current.parent() {
-            Some(parent) => current = parent.to_path_buf(),
-            None => break,
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent.to_path_buf(),
+            _ => {
+                // Relative non-existent paths (e.g. `staging/sub`) resolve against the current directory (#50).
+                if current.is_relative() {
+                    current = std::env::current_dir().map_err(|source| CoreError::Io {
+                        path: path.display().to_string(),
+                        source,
+                    })?;
+                }
+                break;
+            }
         }
     }
     std::fs::canonicalize(&current).map_err(|source| CoreError::Io {
@@ -122,24 +131,41 @@ fn resolve_existing_ancestor(path: &Path) -> Result<PathBuf, CoreError> {
     })
 }
 
-fn path_is_on_mount(canonical_path: &Path, mount_point: &Path) -> bool {
+pub(crate) fn path_is_on_mount(canonical_path: &Path, mount_point: &Path) -> bool {
     let raw_path = canonical_path.to_string_lossy();
     let raw_mount = mount_point.to_string_lossy();
-    let norm_path = strip_windows_verbatim_prefix(&raw_path);
-    let norm_mount = strip_windows_verbatim_prefix(&raw_mount);
+    let norm_path = normalize_mount_string(&raw_path);
+    let norm_mount = normalize_mount_string(&raw_mount);
+
+    if norm_mount.is_empty() {
+        return false;
+    }
 
     #[cfg(windows)]
     {
-        norm_path
-            .to_ascii_lowercase()
-            .starts_with(&norm_mount.to_ascii_lowercase())
+        let p = norm_path.replace('/', "\\").to_ascii_lowercase();
+        let m = norm_mount.replace('/', "\\").to_ascii_lowercase();
+        if m.ends_with('\\') {
+            p.starts_with(&m)
+        } else {
+            p == m || p.starts_with(&format!("{m}\\"))
+        }
     }
     #[cfg(not(windows))]
     {
-        norm_path.starts_with(norm_mount)
+        // Component-boundary check ensures `/var2/staging` never matches mount `/var` (#50).
+        Path::new(&norm_path).starts_with(Path::new(&norm_mount))
     }
 }
 
-fn strip_windows_verbatim_prefix(raw: &str) -> &str {
-    raw.strip_prefix(r"\\?\").unwrap_or(raw)
+pub(crate) fn normalize_mount_string(raw: &str) -> String {
+    // Handle `\\?\UNC\server\share\...` -> `\\server\share\...` before plain `\\?\` (#50).
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    }
 }
