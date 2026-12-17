@@ -231,10 +231,7 @@ async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(s) => Some(s),
-            Err(_) => None,
-        };
+        let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = async {
@@ -818,6 +815,51 @@ mod tests {
         let r_end = Utc.with_ymd_and_hms(2026, 12, 19, 1, 27, 0).unwrap();
         assert!(due_actions_in_range(&sched, OperatingMode::Production, r_end, r_start).is_empty());
         assert!(due_actions_in_range(&sched, OperatingMode::Production, r_end, r_end).is_empty());
+        // `after_exclusive_utc` MUST be strictly exclusive (kills `+ 1` -> `- 1` and `* 1` mutants!)
+        let r_exact_due = Utc.with_ymd_and_hms(2026, 12, 19, 1, 5, 0).unwrap();
+        let r_next_quiet = Utc.with_ymd_and_hms(2026, 12, 19, 1, 6, 0).unwrap();
+        assert!(
+            due_actions_in_range(&sched, OperatingMode::Production, r_exact_due, r_next_quiet)
+                .is_empty()
+        );
+        // Non-divisor DIFF interval (5 does not divide 24) kills `% 24` -> `+ 24` mutant!
+        let diff5 = ScheduleConfig {
+            diff_start_hour_utc: 5,
+            diff_end_hour_utc: 21,
+            diff_interval_hours: 5,
+            diff_minute_utc: 5,
+            ..Default::default()
+        };
+        assert!(
+            due_actions_at(
+                &diff5,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 5, 5, 0).unwrap(),
+            )
+            .contains(&ScheduledAction::Diff)
+        );
+        // Zero intervals must NEVER fire DIFF or LOG even when offset delta is 0 (kills `> 0` -> `>= 0` mutants!)
+        let zero_intervals = ScheduleConfig {
+            diff_interval_hours: 0,
+            log_interval_minutes: 0,
+            ..Default::default()
+        };
+        assert!(
+            due_actions_at(
+                &zero_intervals,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 5, 5, 0).unwrap(),
+            )
+            .is_empty()
+        );
+        assert!(
+            due_actions_at(
+                &zero_intervals,
+                OperatingMode::Production,
+                Utc.with_ymd_and_hms(2026, 12, 19, 0, 5, 0).unwrap(),
+            )
+            .is_empty()
+        );
         let caught = due_actions_in_range(&sched, OperatingMode::Production, r_start, r_end);
         assert_eq!(
             caught,
