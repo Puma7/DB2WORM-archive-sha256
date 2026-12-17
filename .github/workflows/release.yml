@@ -17,9 +17,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   GIT_DEFAULT_HASH: sha256
-  SEVENZIP_WIN_URL: https://www.7-zip.org/a/7z2409-x64.msi
+  SEVENZIP_WIN_URL: https://github.com/ip7z/7zip/releases/download/24.09/7z2409-x64.msi
   SEVENZIP_WIN_SHA256: ec6af1ea0367d16dde6639a89a080a524cebc4d4bedfe00ed0cac4b865a918d8
-  SEVENZIP_LINUX_URL: https://www.7-zip.org/a/7z2409-linux-x64.tar.xz
+  SEVENZIP_LINUX_URL: https://github.com/ip7z/7zip/releases/download/24.09/7z2409-linux-x64.tar.xz
   SEVENZIP_LINUX_SHA256: 914c7e20ad5ef8e4d3cf08620ff8894b28fe11b7eb99809d6930870fbe48a281
 
 jobs:
