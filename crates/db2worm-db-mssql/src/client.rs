@@ -322,6 +322,37 @@ impl MsSqlClient {
 
         parse_header_row(file_path, &row)
     }
+
+    /// Prunes old `msdb` backup history in bounded 7-day slices via `sp_delete_backuphistory`.
+    pub async fn cleanup_msdb_history_weekly(
+        &mut self,
+        keep_days: i64,
+    ) -> Result<usize, MsSqlError> {
+        let oldest_row = self
+            .inner
+            .simple_query(
+                "SELECT MIN(backup_finish_date) AS oldest_dt FROM msdb.dbo.backupset WITH (NOLOCK);",
+            )
+            .await?
+            .into_row()
+            .await?;
+
+        let Some(row) = oldest_row else {
+            return Ok(0);
+        };
+        let Ok(Some(naive)) = row.try_get::<NaiveDateTime, _>("oldest_dt") else {
+            return Ok(0);
+        };
+
+        let slices =
+            crate::maintenance::plan_msdb_weekly_slices(naive.and_utc(), keep_days, Utc::now());
+        for slice_utc in &slices {
+            let iso = slice_utc.format("%Y-%m-%dT%H:%M:%S").to_string();
+            let sql = format!("EXEC msdb.dbo.sp_delete_backuphistory @oldest_date = N'{iso}';");
+            self.inner.simple_query(&sql).await?.into_results().await?;
+        }
+        Ok(slices.len())
+    }
 }
 
 async fn connect_tcp(config: &Config, has_instance: bool) -> Result<TcpStream, MsSqlError> {

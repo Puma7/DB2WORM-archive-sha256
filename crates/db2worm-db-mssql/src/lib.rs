@@ -2,6 +2,7 @@ pub mod chain;
 pub mod client;
 pub mod config;
 pub mod error;
+pub mod maintenance;
 
 pub use chain::{BackupHeaderInfo, RestorePlan, resolve_restore_chain};
 pub use client::{
@@ -9,6 +10,9 @@ pub use client::{
 };
 pub use config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 pub use error::MsSqlError;
+pub use maintenance::{
+    MSDB_SLICE_DAYS, MsSqlReadinessIssue, evaluate_database_readiness, plan_msdb_weekly_slices,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

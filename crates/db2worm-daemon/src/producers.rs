@@ -2,9 +2,11 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use db2worm_core::{BackupKind, DatabaseEngine, SecretString, sanitize_identifier};
-use db2worm_db_mssql::{MsSqlClient, MsSqlConfig};
-use db2worm_db_postgres::{DEFAULT_POSTGRES_PORT, PgConfig, dump_database_and_verify};
-use tracing::warn;
+use db2worm_db_mssql::{MsSqlClient, MsSqlConfig, evaluate_database_readiness};
+use db2worm_db_postgres::{
+    DEFAULT_POSTGRES_PORT, PgConfig, dump_database_and_verify, dump_globals,
+};
+use tracing::{info, warn};
 
 use crate::config::DatabaseTargetConfig;
 use crate::pipeline::{BackupProducer, PipelineError, ProducedBackup};
@@ -67,6 +69,16 @@ impl BackupProducer for MsSqlBackupProducer {
         let mut client = MsSqlClient::connect(&cfg)
             .await
             .map_err(|e| PipelineError::Producer(format!("MS SQL connect failed: {e}")))?;
+
+        // Inspect sys.databases readiness (ONLINE, recovery model, pseudo-simple guard).
+        if let Ok(dbs) = client.discover_databases().await
+            && let Some(db_info) = dbs
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(database_name))
+        {
+            evaluate_database_readiness(db_info, backup_kind)
+                .map_err(|issue| PipelineError::Producer(issue.to_string()))?;
+        }
 
         // Detect competing foreign backup tools (e.g. SqlBak) before taking LOG/DIFF backups.
         if matches!(backup_kind, BackupKind::Diff | BackupKind::Log)
@@ -168,6 +180,17 @@ impl BackupProducer for PostgresBackupProducer {
         dump_database_and_verify(&pg_cfg, database_name, &out_path)
             .await
             .map_err(|e| PipelineError::Producer(format!("PostgreSQL dump/verify failed: {e}")))?;
+
+        // Also export cluster globals (`roles`, `tablespaces`) alongside the dump when permitted.
+        let globals_path = staging_dir.join(format!(
+            "{}_globals.sql",
+            sanitize_identifier(database_name)
+        ));
+        if let Err(err) = dump_globals(&pg_cfg, &globals_path).await {
+            warn!(database = database_name, error = %err, "Optional pg_dumpall --globals-only skipped");
+        } else {
+            info!(database = database_name, path = %globals_path.display(), "Exported PostgreSQL cluster globals");
+        }
 
         let original_size_bytes = std::fs::metadata(&out_path)?.len();
         Ok(ProducedBackup {
