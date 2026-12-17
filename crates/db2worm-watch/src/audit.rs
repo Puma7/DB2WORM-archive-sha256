@@ -709,31 +709,7 @@ pub fn write_file_atomic(path: &Path, contents: &str) -> Result<(), std::io::Err
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
     }
-    #[cfg(unix)]
-    std::fs::rename(&tmp, path)?;
-    #[cfg(not(unix))]
-    {
-        // Retry atomic replace on Windows without deleting the live target first (#99).
-        let mut last_err = None;
-        for attempt in 0..5 {
-            match std::fs::rename(&tmp, path) {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt < 4 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                }
-            }
-        }
-        if let Some(err) = last_err {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-    }
+    db2worm_core::atomic_replace_file(&tmp, path)?;
     Ok(())
 }
 

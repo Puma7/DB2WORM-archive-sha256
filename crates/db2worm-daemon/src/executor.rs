@@ -181,24 +181,7 @@ pub fn save_observed_worm_level(
             Ok(())
         })();
         if write_ok.is_ok() {
-            #[cfg(unix)]
-            let _ = std::fs::rename(&tmp, &path);
-            #[cfg(not(unix))]
-            {
-                let mut renamed = false;
-                for attempt in 0..5 {
-                    if std::fs::rename(&tmp, &path).is_ok() {
-                        renamed = true;
-                        break;
-                    }
-                    if attempt < 4 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                }
-                if !renamed {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
+            let _ = db2worm_core::atomic_replace_file(&tmp, &path);
         } else {
             let _ = std::fs::remove_file(&tmp);
         }

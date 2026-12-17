@@ -13,8 +13,8 @@ pub const MAX_STUCK_PART_FILES: usize = 3;
 pub const DEFAULT_KEY_EXPIRY_WARNING_DAYS: i64 = 30;
 
 pub use disk::{
-    DiskCheckResult, DiskGuardConfig, GIB, available_space_bytes, check_available_space,
-    required_staging_bytes,
+    DiskCheckResult, DiskGuardConfig, GIB, atomic_replace_file, available_space_bytes,
+    check_available_space, required_staging_bytes,
 };
 pub use error::CoreError;
 pub use hash::{HASH_BUFFER_SIZE_BYTES, sha256_file, verify_file_sha256};
@@ -311,6 +311,15 @@ mod tests {
             std::path::Path::new("/var/staging"),
             std::path::Path::new("")
         ));
+
+        // Atomic file replacement preserves live target & overwrites cleanly (#99)
+        let target = dir.path().join("live.toml");
+        std::fs::write(&target, b"v1").unwrap();
+        let tmp = dir.path().join(".live.toml.tmp");
+        std::fs::write(&tmp, b"v2").unwrap();
+        atomic_replace_file(&tmp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        assert!(!tmp.exists());
     }
 
     #[test]

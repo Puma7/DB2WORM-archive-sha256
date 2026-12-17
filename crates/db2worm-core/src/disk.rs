@@ -169,3 +169,28 @@ pub(crate) fn normalize_mount_string(raw: &str) -> String {
         raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
     }
 }
+
+/// Atomically replaces `dest` with `tmp` without ever pre-deleting the live destination file (#99).
+/// On Windows, retries transient sharing violations from antivirus/indexers with brief backoff
+/// and cleans up `tmp` if all attempts fail.
+pub fn atomic_replace_file(tmp: &Path, dest: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(tmp, dest)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut last_err = None;
+        for delay_ms in [0u64, 25, 25, 25, 25] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match std::fs::rename(tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let _ = std::fs::remove_file(tmp);
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+    }
+}
