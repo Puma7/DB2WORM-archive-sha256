@@ -60,6 +60,15 @@
       <div class="meta-v">{{ host.connections_enabled }}/{{ host.connections_total }} · {{ host.jobs_enabled }}/{{ host.jobs_total }} · {{ host.restore_tasks_total }}</div>
     </div>
   </div>
+  {% if !host.warnings.is_empty() %}
+  <div class="alert alert-warn" style="margin-top:14px; margin-bottom:0;">
+    <ul style="margin:0 0 0 18px; padding:0;">
+      {% for w in host.warnings %}
+      <li>{{ w }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
 </div>
 
 <!-- KPI GRID -->
@@ -208,7 +217,7 @@
                 <input type="hidden" name="id" value="{{ j.id }}" />
                 <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Diesen Backup-Job sofort im Hintergrund starten{% else %}Run this backup job immediately in the background{% endif %}">{% if is_de %}Starten{% else %}Run{% endif %}</button>
               </form>
-              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
             </div>
           </td>
         </tr>
@@ -258,7 +267,7 @@
           <td class="cell-nowrap">{{ db.recoverable_until }}</td>
           <td class="cell-nowrap"><span class="badge {{ db.worm_badge_class }}">{{ db.worm_label }}</span></td>
           <td class="cell-nowrap">
-            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name }}&lang={{ lang }}&theme={{ theme }}">
+            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name_url }}&lang={{ lang }}&theme={{ theme }}">
               {% if is_de %}Wiederherstellen{% else %}Restore{% endif %}
             </a>
           </td>
@@ -286,6 +295,18 @@
 </div>
 
 <script>
+  async function parseJsonResponse(resp) {
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
+    }
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
+    }
+  }
+
   async function testOverviewConn(btn) {
     const connId = btn.dataset.connId || '';
     const label = btn.dataset.connName || connId;
@@ -299,7 +320,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': '{{ csrf_token }}' },
         body: JSON.stringify({ csrf_token: '{{ csrf_token }}', connection_id: connId })
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       box.className = 'inline-result show ' + (data.ok ? 'ok' : 'err');
       box.textContent = label + ': ' + data.summary + (data.details && data.details.length ? ' — ' + data.details.join(' | ') : '');
     } catch (e) {

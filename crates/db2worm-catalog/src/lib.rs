@@ -954,6 +954,98 @@ mod tests {
         });
     }
 
+    #[test]
+    fn latest_full_original_size_ignores_32_row_log_cap_and_summaries_isolate_sources() {
+        let tmp = tempdir().unwrap();
+        let store = CatalogStore::open(&tmp.path().join("multi.db")).unwrap();
+        let now = Utc::now();
+
+        let mut full_a = mk_manifest_at(
+            "eazybusiness",
+            BackupKind::Full,
+            now - Duration::hours(12),
+            10 * GIB,
+            false,
+        );
+        full_a.original_size_bytes = 25 * GIB;
+        full_a.source_id = Some("mssql:srv-a:1433:-:eazybusiness".to_string());
+        store
+            .record_backup("nas", "DB2WORM/a/FULL/full_a.7z", &full_a)
+            .unwrap();
+
+        let mut full_b = mk_manifest_at(
+            "eazybusiness",
+            BackupKind::Full,
+            now - Duration::hours(10),
+            4 * GIB,
+            false,
+        );
+        full_b.original_size_bytes = 8 * GIB;
+        full_b.source_id = Some("mssql:srv-b:1433:-:eazybusiness".to_string());
+        store
+            .record_backup("nas", "DB2WORM/b/FULL/full_b.7z", &full_b)
+            .unwrap();
+
+        // Insert 40 newer LOG rows so a general 32-row list_backups query would completely miss FULLs (#98)
+        for i in 0..40 {
+            let mut log = mk_manifest_at(
+                "eazybusiness",
+                BackupKind::Log,
+                now - Duration::minutes(40 - i),
+                10 * 1024 * 1024,
+                false,
+            );
+            log.original_size_bytes = 20 * 1024 * 1024;
+            log.source_id = Some("mssql:srv-a:1433:-:eazybusiness".to_string());
+            store
+                .record_backup("nas", &format!("DB2WORM/a/LOG/log_{i}.7z"), &log)
+                .unwrap();
+        }
+
+        assert_eq!(
+            store
+                .latest_full_original_size("eazybusiness", Some("mssql:srv-a:1433:-:eazybusiness"))
+                .unwrap(),
+            Some(25 * GIB)
+        );
+        assert_eq!(
+            store
+                .latest_full_original_size("eazybusiness", Some("mssql:srv-b:1433:-:eazybusiness"))
+                .unwrap(),
+            Some(8 * GIB)
+        );
+        assert_eq!(
+            store
+                .latest_full_original_size("eazybusiness", None)
+                .unwrap(),
+            Some(8 * GIB)
+        );
+        assert_eq!(
+            store
+                .latest_full_original_size("eazybusiness", Some("mssql:srv-c:1433:-:eazybusiness"))
+                .unwrap(),
+            Some(8 * GIB)
+        );
+        assert_eq!(
+            store.latest_full_original_size("unknown", None).unwrap(),
+            None
+        );
+
+        // database_summaries MUST keep srv-a and srv-b separate instead of collapsing them (#103)
+        let summaries = store.database_summaries().unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert!(
+            summaries
+                .iter()
+                .any(|s| s.source_id.as_deref() == Some("mssql:srv-a:1433:-:eazybusiness"))
+        );
+        assert!(
+            summaries
+                .iter()
+                .any(|s| s.source_id.as_deref() == Some("mssql:srv-b:1433:-:eazybusiness"))
+        );
+    }
+
     trait TempHelper {
         fn path_join_sample(&self, name: &str) -> std::path::PathBuf;
     }

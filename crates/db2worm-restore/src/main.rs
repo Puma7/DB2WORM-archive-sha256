@@ -8,11 +8,11 @@ use db2worm_core::{
     ActionableError, DatabaseEngine, Locale, MessageKey, OperationId, SecretString, translate,
 };
 use db2worm_restore::{
-    MsSqlRestoreScriptOptions, RestoreError, build_mssql_best_reachable_from_manifests,
-    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
-    generate_postgres_restore_powershell_script, generate_postgres_restore_script,
-    reconstruct_all_timelines_with_diagnostics, select_latest_postgres_manifest,
-    stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
+    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, RestoreError,
+    build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
+    generate_mssql_restore_script_with_options, generate_postgres_restore_powershell_script,
+    generate_postgres_restore_script, reconstruct_all_timelines_with_diagnostics,
+    select_latest_postgres_manifest, stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
@@ -64,6 +64,9 @@ enum Commands {
     Prepare {
         #[arg(long)]
         database: String,
+        /// Optional source server/connection identifier to disambiguate duplicate database names across servers (#103).
+        #[arg(long)]
+        source_id: Option<String>,
         #[arg(long)]
         target_db: Option<String>,
         #[arg(long, default_value_t = false)]
@@ -185,14 +188,20 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 "Reconstructed timelines"
             );
             for tl in &report.timelines {
+                let source_suffix = tl
+                    .source_id
+                    .as_deref()
+                    .map(|sid| format!(" [source={sid}]"))
+                    .unwrap_or_default();
                 let extra = match (&tl.chain_limitation, &tl.latest_pg_globals_status) {
                     (Some(lim), _) => format!(" | WARNING: {lim}"),
                     (_, Some(g)) => format!(" | pg_globals={g:?}"),
                     _ => String::new(),
                 };
                 println!(
-                    "- {} ({:?}) | backups={} | latest_uploaded={} | recoverable_until={}{}",
+                    "- {}{} ({:?}) | backups={} | latest_uploaded={} | recoverable_until={}{}",
                     tl.database_name,
+                    source_suffix,
                     tl.engine,
                     tl.manifests.len(),
                     tl.latest_uploaded_utc
@@ -212,6 +221,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
         }
         Commands::Prepare {
             database,
+            source_id,
             target_db,
             allow_overwrite,
             stop_at,
@@ -221,11 +231,33 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             output_dir,
             archive_password_file,
         } => {
-            let tl = report
+            let matching: Vec<_> = report
                 .timelines
                 .iter()
-                .find(|t| t.database_name.eq_ignore_ascii_case(&database))
-                .ok_or_else(|| RestoreError::NoManifestsFound(database.clone()))?;
+                .filter(|t| {
+                    t.database_name.eq_ignore_ascii_case(&database)
+                        && source_id.as_deref().is_none_or(|sid| {
+                            t.source_id
+                                .as_deref()
+                                .is_some_and(|ts| ts.eq_ignore_ascii_case(sid))
+                        })
+                })
+                .collect();
+            let tl = match matching.as_slice() {
+                [] => return Err(RestoreError::NoManifestsFound(database.clone()).into()),
+                [only] => *only,
+                many => {
+                    let choices = many
+                        .iter()
+                        .map(|t| t.source_id.as_deref().unwrap_or("<none>"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!(
+                        "Multiple timelines matched database '{database}' (sources: {choices}). Pass --source-id <id> to disambiguate."
+                    )
+                    .into());
+                }
+            };
 
             let stop_utc: Option<DateTime<Utc>> = match stop_at {
                 Some(raw) => Some(DateTime::parse_from_rfc3339(&raw)?.with_timezone(&Utc)),
@@ -310,6 +342,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         server_utc_offset_minutes: tz_offset,
                         logical_files,
                         relocate_data_dir: relocate_data_dir.as_deref(),
+                        recovery_clause: MsSqlRecoveryClause::Recovery,
                     },
                 )?;
                 let script_path = output_dir.join("restore.sql");
@@ -384,6 +417,7 @@ mod tests {
                 server_utc_offset_minutes: Some(120),
                 logical_files: &logical_files,
                 relocate_data_dir: Some(r"F:\RestoreTemp"),
+                recovery_clause: MsSqlRecoveryClause::Recovery,
             },
         )
         .unwrap();
@@ -401,6 +435,47 @@ mod tests {
         assert!(sql.contains("2026-07-16T11:42:00+00:00 UTC"));
         assert!(sql.contains("WITH RECOVERY;"));
         assert!(sql.contains("DBCC CHECKDB (N'eazybusiness_RestoreTest')"));
+
+        // Linux WITH MOVE separator + NoRecovery omits DBCC CHECKDB + Standby quotes path safely (#96, #103)
+        let linux_norec = generate_mssql_restore_script_with_options(
+            "eazybusiness_RestoreTest",
+            &steps,
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: true,
+                stop_at_utc: None,
+                server_utc_offset_minutes: None,
+                logical_files: &logical_files,
+                relocate_data_dir: Some("/var/opt/mssql/restore/"),
+                recovery_clause: MsSqlRecoveryClause::NoRecovery,
+            },
+        )
+        .unwrap();
+        assert!(linux_norec.contains(
+            "MOVE N'eazybusiness' TO N'/var/opt/mssql/restore/eazybusiness_RestoreTest_0.mdf'"
+        ));
+        assert!(linux_norec.contains(
+            "MOVE N'eazybusiness_log' TO N'/var/opt/mssql/restore/eazybusiness_RestoreTest_1.ldf'"
+        ));
+        assert!(!linux_norec.contains("WITH RECOVERY;"));
+        assert!(!linux_norec.contains("DBCC CHECKDB"));
+
+        let standby_sql = generate_mssql_restore_script_with_options(
+            "eazybusiness_RestoreTest",
+            &steps,
+            &MsSqlRestoreScriptOptions {
+                allow_overwrite: true,
+                stop_at_utc: None,
+                server_utc_offset_minutes: None,
+                logical_files: &[],
+                relocate_data_dir: None,
+                recovery_clause: MsSqlRecoveryClause::Standby {
+                    undo_file_path: r"D:\Standby\o'brien.tuf".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(standby_sql.contains(r"WITH STANDBY = N'D:\Standby\o''brien.tuf';"));
+        assert!(standby_sql.contains("DBCC CHECKDB"));
 
         // Overwrite allowed emits REPLACE (#41)
         let steps_no_stop = vec![

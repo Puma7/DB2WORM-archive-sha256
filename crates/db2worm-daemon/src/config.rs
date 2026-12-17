@@ -293,11 +293,24 @@ impl DaemonConfig {
         #[cfg(unix)]
         std::fs::rename(&tmp_path, path)?;
         #[cfg(not(unix))]
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                std::fs::rename(&tmp_path, path)?;
-            } else {
+        {
+            // Retry atomic replace on Windows without deleting the live config file first (#99).
+            let mut last_err = None;
+            for attempt in 0..5 {
+                match std::fs::rename(&tmp_path, path) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt < 4 {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_err {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(ConfigError::Io(err));
             }

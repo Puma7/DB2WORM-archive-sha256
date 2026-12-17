@@ -311,7 +311,7 @@ pub fn build_psql_discover_args(cfg: &PgConfig) -> Vec<String> {
         "--field-separator".to_string(),
         "|".to_string(),
         "--command".to_string(),
-        "SELECT datname, COALESCE(pg_database_size(datname), 0) FROM pg_database WHERE datistemplate = false ORDER BY datname;".to_string(),
+        "SELECT datname, CASE WHEN has_database_privilege(datname, 'CONNECT') THEN COALESCE(pg_database_size(datname), 0) ELSE 0 END FROM pg_database WHERE datistemplate = false ORDER BY datname;".to_string(),
     ]
 }
 

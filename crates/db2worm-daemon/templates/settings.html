@@ -106,8 +106,12 @@
       </div>
     </div>
     <div class="btn-row">
+      <button type="button" class="btn-secondary" id="btn-test-smtp" onclick="testSmtpDelivery()" data-tip="{% if is_de %}Sendet eine Test-E-Mail über die eingetragenen SMTP-Einstellungen (nutzt DB2WORM_SMTP_PASSWORD){% else %}Sends a live test email using the configured SMTP settings (reads DB2WORM_SMTP_PASSWORD){% endif %}">
+        {% if is_de %}SMTP testen{% else %}Test SMTP{% endif %}
+      </button>
       <button type="submit">{% if is_de %}Server- &amp; SMTP-Einstellungen speichern{% else %}Save Server &amp; SMTP Settings{% endif %}</button>
     </div>
+    <div id="smtp-test-result" class="inline-result" role="status"></div>
   </form>
 </div>
 
@@ -169,7 +173,7 @@
 
   <div class="sub-panel">
     <div class="sub-panel-title"><span>{% if is_de %}Neue DBMS-Verbindung hinzufügen / bearbeiten{% else %}Add / Update DBMS Connection{% endif %}</span></div>
-    <form id="conn-editor-form" method="post" action="/settings/connections/save">
+    <form id="conn-editor-form" method="post" action="/settings/connections/save" onreset="setTimeout(toggleConnEngineFields, 0)">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
       <div class="field-grid-3">
         <div class="field">
@@ -178,7 +182,7 @@
         </div>
         <div class="field">
           <label class="field-label" for="conn_engine">Engine</label>
-          <select id="conn_engine" name="engine">
+          <select id="conn_engine" name="engine" onchange="toggleConnEngineFields()">
             <option value="mssql">Microsoft SQL Server</option>
             <option value="postgresql">PostgreSQL</option>
           </select>
@@ -191,7 +195,7 @@
           <label class="field-label" for="conn_port">{% if is_de %}Port (optional){% else %}Port (optional){% endif %}</label>
           <input id="conn_port" type="number" name="port" min="1" max="65535" placeholder="1433 / 5432" />
         </div>
-        <div class="field">
+        <div class="field" id="field-conn-instance">
           <label class="field-label" for="conn_instance">{% if is_de %}MS SQL Instanz (optional){% else %}MS SQL Instance (optional){% endif %}</label>
           <input id="conn_instance" type="text" name="instance_name" placeholder="JTLWAWI" />
         </div>
@@ -209,9 +213,9 @@
         </div>
       </div>
       <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
-        <label class="check-row"><input id="conn_win_auth" type="checkbox" name="windows_auth" value="true" checked /> <span>Windows Integrated Auth (MS SQL SSPI)</span></label>
+        <label class="check-row" id="wrap-conn-win-auth"><input id="conn_win_auth" type="checkbox" name="windows_auth" value="true" checked /> <span>Windows Integrated Auth (MS SQL SSPI)</span></label>
         <label class="check-row"><input id="conn_encrypt" type="checkbox" name="encrypt_connection" value="true" checked /> <span>{% if is_de %}Verschlüsselte Verbindung (TLS Encryption){% else %}Encrypt Connection (TLS){% endif %}</span></label>
-        <label class="check-row"><input id="conn_trust" type="checkbox" name="trust_server_certificate" value="true" /> <span>Trust Server Certificate</span></label>
+        <label class="check-row" id="wrap-conn-trust"><input id="conn_trust" type="checkbox" name="trust_server_certificate" value="true" /> <span>Trust Server Certificate</span></label>
       </div>
       <div class="btn-row">
         <button type="button" class="btn-secondary" onclick="testDraftConnectionEditor(this)">{% if is_de %}Verbindung testen{% else %}Test Connection{% endif %}</button>
@@ -802,7 +806,7 @@
     <div id="draft-db-test-result" class="inline-result" role="status"></div>
 
     <!-- Discovered Databases Interactive Checklist -->
-    <form id="bulk-db-form" method="post" action="/settings/databases/bulk-add" class="sub-panel hidden" style="margin-top:14px; background:var(--surface);">
+    <form id="bulk-db-form" method="post" action="/settings/databases/bulk-add" class="sub-panel hidden" style="margin-top:14px; background:var(--surface);" onsubmit="copyConnFieldsToBulkForm()">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
       <input type="hidden" name="engine" id="bulk_engine" />
       <input type="hidden" name="host" id="bulk_host" />
@@ -836,7 +840,7 @@
       <div id="discovered-db-list" style="max-height:280px; overflow-y:auto; border:1px solid var(--border); border-radius:8px; padding:8px 12px; display:flex; flex-direction:column; gap:6px;"></div>
 
       <div class="btn-row">
-        <button type="submit" class="btn-success" onclick="copyConnFieldsToBulkForm()">
+        <button type="submit" class="btn-success">
           {% if is_de %}Ausgewählte Datenbanken hinzufügen{% else %}Add Selected Databases{% endif %}
         </button>
       </div>
@@ -967,6 +971,52 @@
   const CSRF_TOKEN = "{{ csrf_token }}";
   const IS_DE = {% if is_de %}true{% else %}false{% endif %};
 
+  async function parseJsonResponse(resp) {
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
+    }
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
+    }
+  }
+
+  async function testSmtpDelivery() {
+    const btn = document.getElementById('btn-test-smtp');
+    btn.disabled = true;
+    showInlineResult('smtp-test-result', null, IS_DE ? 'Sende SMTP-Test-E-Mail…' : 'Sending SMTP test email…', []);
+    try {
+      const resp = await fetch('/api/smtp/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          host: document.getElementById('smtp_host').value,
+          port: document.getElementById('smtp_port').value,
+          username: document.getElementById('smtp_username').value,
+          from: document.getElementById('smtp_from').value,
+          to: document.getElementById('smtp_to').value,
+          tls_mode: document.getElementById('smtp_tls_mode').value
+        })
+      });
+      const data = await parseJsonResponse(resp);
+      showInlineResult('smtp-test-result', !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+    } catch (e) {
+      showInlineResult('smtp-test-result', false, (IS_DE ? 'SMTP-Test fehlgeschlagen: ' : 'SMTP test failed: ') + e, []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function toggleConnEngineFields() {
+    const isPg = document.getElementById('conn_engine')?.value === 'postgresql';
+    document.getElementById('field-conn-instance')?.classList.toggle('hidden', isPg);
+    document.getElementById('wrap-conn-win-auth')?.classList.toggle('hidden', isPg);
+    document.getElementById('wrap-conn-trust')?.classList.toggle('hidden', isPg);
+  }
+
   function selectStorageType(kind) {
     document.getElementById('storage_type_input').value = kind;
     document.querySelectorAll('[data-storage-tab]').forEach(function (btn) {
@@ -1033,7 +1083,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
         body: JSON.stringify(payload)
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       const extra = (data.warnings || []).map(function (w) { return (IS_DE ? 'Warnung: ' : 'Warning: ') + w; });
       extra.push('op=' + data.operation_id + ' · ' + data.elapsed_ms + ' ms');
       showInlineResult('storage-test-result', !!data.ok, data.summary || 'Done', extra);
@@ -1080,7 +1130,7 @@
           password_once: document.getElementById('db_password_once')?.value || null
         })
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       const details = (data.details || []).concat(['op=' + data.operation_id]);
       showInlineResult('configured-db-test-result', !!data.ok, dbName + ': ' + data.summary, details);
     } catch (e) {
@@ -1100,7 +1150,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
         body: JSON.stringify(readDraftDbPayload())
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       const details = (data.details || []).concat(['op=' + data.operation_id]);
       showInlineResult('draft-db-test-result', !!data.ok, data.summary || 'Done', details);
     } catch (e) {
@@ -1120,7 +1170,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
         body: JSON.stringify(readDraftDbPayload())
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       if (!data.ok) {
         showInlineResult('draft-db-test-result', false, data.error || 'Discovery failed', ['op=' + data.operation_id]);
         return;
@@ -1220,6 +1270,7 @@
   function copyConnFieldsToSingleForm() { copyConnFieldsToPrefix('single'); }
 
   toggleDbEngineFields();
+  toggleConnEngineFields();
 
   async function testSavedConnection(btn) {
     const connId = btn.dataset.connId || '';
@@ -1232,7 +1283,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
         body: JSON.stringify({ csrf_token: CSRF_TOKEN, connection_id: connId, password_once: document.getElementById('conn_pw_once')?.value || null })
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       showInlineResult('saved-conn-test-result', !!data.ok, label + ': ' + data.summary, (data.details || []).concat(['op=' + data.operation_id]));
     } catch (e) {
       showInlineResult('saved-conn-test-result', false, label + ': ' + e, []);
@@ -1258,10 +1309,11 @@
           password_env: document.getElementById('conn_pw_env').value,
           password_once: document.getElementById('conn_pw_once').value,
           windows_auth: document.getElementById('conn_win_auth').checked,
+          encrypt_connection: document.getElementById('conn_encrypt').checked,
           trust_server_certificate: document.getElementById('conn_trust').checked
         })
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       showInlineResult('conn-editor-test-result', !!data.ok, data.summary || 'Done', (data.details || []).concat(['op=' + data.operation_id]));
     } catch (e) {
       showInlineResult('conn-editor-test-result', false, String(e), []);

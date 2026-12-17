@@ -83,16 +83,29 @@ pub struct ReconstructionReport {
     pub diagnostics: Vec<ManifestDiagnostic>,
 }
 
+/// Final SQL Server recovery state for generated restore scripts (#96).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MsSqlRecoveryClause {
+    #[default]
+    Recovery,
+    NoRecovery,
+    Standby {
+        undo_file_path: String,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MsSqlRestoreScriptOptions<'a> {
     pub allow_overwrite: bool,
     pub stop_at_utc: Option<DateTime<Utc>>,
-    /// Source SQL Server local timezone offset in minutes from UTC (`DATEDIFF(MINUTE, GETUTCDATE(), GETDATE())`, #41).
+    /// Source SQL Server local timezone offset in minutes from UTC (`DATEPART(TZOFFSET, SYSDATETIMEOFFSET())`, #41).
     pub server_utc_offset_minutes: Option<i32>,
     /// Logical files captured via `RESTORE FILELISTONLY` for emitting `WITH MOVE` clauses (#41).
     pub logical_files: &'a [MsSqlLogicalFile],
-    /// Target directory on SQL Server host for relocated `.mdf`/`.ldf` files (defaults to `C:\SQLRestore\<target_db>`).
+    /// Target directory on SQL Server host for relocated `.mdf`/`.ldf` files (defaults to `C:\SQLRestore`).
     pub relocate_data_dir: Option<&'a str>,
+    /// Final recovery state (`RECOVERY`, `NORECOVERY`, or `STANDBY = N'...'`, #96).
+    pub recovery_clause: MsSqlRecoveryClause,
 }
 
 /// Scans a NAS backup root without SQLite and rebuilds all database timelines fault-tolerantly,
@@ -490,7 +503,12 @@ pub fn generate_mssql_restore_script_with_options(
                         } else {
                             "ndf"
                         };
-                        let dest_phys = format!(r"{relocate_root}\{safe_dir_name}_{fidx}.{ext}");
+                        let sep = if relocate_root.starts_with('/') {
+                            '/'
+                        } else {
+                            '\\'
+                        };
+                        let dest_phys = format!("{relocate_root}{sep}{safe_dir_name}_{fidx}.{ext}");
                         clauses.push(format!(
                             "MOVE {} TO {}",
                             quote_literal(&lf.logical_name)?,
@@ -522,11 +540,31 @@ pub fn generate_mssql_restore_script_with_options(
         }
     }
 
-    sql.push_str(&format!("\nRESTORE DATABASE {q_target} WITH RECOVERY;\n"));
-    sql.push_str(&format!(
-        "DBCC CHECKDB ({}) WITH NO_INFOMSGS, ALL_ERRORMSGS;\n",
-        quote_literal(target_db_name)?
-    ));
+    match &opts.recovery_clause {
+        MsSqlRecoveryClause::Recovery => {
+            sql.push_str(&format!("\nRESTORE DATABASE {q_target} WITH RECOVERY;\n"));
+            sql.push_str(&format!(
+                "DBCC CHECKDB ({}) WITH NO_INFOMSGS, ALL_ERRORMSGS;\n",
+                quote_literal(target_db_name)?
+            ));
+        }
+        MsSqlRecoveryClause::NoRecovery => {
+            // Do NOT emit a redundant `WITH NORECOVERY` or `DBCC CHECKDB` (Msg 927 on RESTORING DBs, #96).
+            sql.push_str(
+                "\n-- Database intentionally left in RESTORING (NORECOVERY) state for continuous DIFF/LOG log shipping (#96).\n",
+            );
+        }
+        MsSqlRecoveryClause::Standby { undo_file_path } => {
+            let q_undo = quote_literal(undo_file_path)?;
+            sql.push_str(&format!(
+                "\nRESTORE DATABASE {q_target} WITH STANDBY = {q_undo};\n"
+            ));
+            sql.push_str(&format!(
+                "DBCC CHECKDB ({}) WITH NO_INFOMSGS, ALL_ERRORMSGS;\n",
+                quote_literal(target_db_name)?
+            ));
+        }
+    }
 
     Ok(sql)
 }

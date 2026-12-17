@@ -68,7 +68,7 @@
                 <input type="hidden" name="id" value="{{ j.id }}" />
                 <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Job sofort im Hintergrund starten{% else %}Start this job immediately in background{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
               </form>
-              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
               <form method="post" action="/backup-jobs/delete" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ j.id }}" />
@@ -103,9 +103,10 @@
     <a class="btn btn-secondary btn-sm" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Schließen{% else %}Close{% endif %}</a>
   </div>
 
-  <form method="post" action="/backup-jobs/save">
+  <form id="job-editor-form" method="post" action="/backup-jobs/save" onsubmit="syncJobChecklistToCsv()">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
     <input type="hidden" name="id" value="{{ editing.id }}" />
+    <input type="hidden" name="editing_id" value="{{ editing.id }}" />
 
     <!-- 1. BASICS & CONNECTION -->
     <div class="sub-panel" style="margin-top:0;">
@@ -520,6 +521,30 @@
 <script>
   const JOB_CSRF = "{{ csrf_token }}";
   const JOB_IS_DE = {% if is_de %}true{% else %}false{% endif %};
+  let JOB_CHECKLIST_LOADED = false;
+
+  async function parseJsonResponse(resp) {
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
+    }
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
+    }
+  }
+
+  function syncJobChecklistToCsv() {
+    if (!JOB_CHECKLIST_LOADED) return;
+    const csvInput = document.getElementById('selected_databases_csv');
+    if (!csvInput) return;
+    const checked = [];
+    document.querySelectorAll('#job-db-checklist input[name="selected_db"]:checked').forEach(function (cb) {
+      checked.push(cb.value);
+    });
+    csvInput.value = checked.join(', ');
+  }
 
   function toggleJobDbSelection() {
     const mode = document.getElementById('selection_mode')?.value;
@@ -554,7 +579,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
         body: JSON.stringify({ csrf_token: JOB_CSRF, connection_id: connId })
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       if (!data.ok) {
         box.className = 'inline-result show err';
         box.textContent = data.error || 'Discovery failed';
@@ -574,6 +599,7 @@
         cb.name = 'selected_db';
         cb.value = db.name;
         cb.checked = existing.length ? existing.includes(db.name.toLowerCase()) : !db.is_system;
+        cb.addEventListener('change', syncJobChecklistToCsv);
         const nameEl = document.createElement('strong');
         nameEl.textContent = db.name;
         const meta = document.createElement('span');
@@ -584,8 +610,10 @@
         label.appendChild(meta);
         list.appendChild(label);
       });
+      JOB_CHECKLIST_LOADED = true;
       list.classList.remove('hidden');
       refreshJobDbChecklistVisibility();
+      syncJobChecklistToCsv();
     } catch (e) {
       box.className = 'inline-result show err';
       box.textContent = String(e);

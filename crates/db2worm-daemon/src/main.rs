@@ -1096,7 +1096,7 @@ mod tests {
             }),
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
-            pg_globals_status: None,
+            pg_globals_status: Some(db2worm_core::PgGlobalsStatus::Included),
         };
         store
             .record_backup(
@@ -1127,7 +1127,7 @@ mod tests {
             mssql_lsn: None,
             tool_version: "1.0.0-rc.1".to_string(),
             source_id: None,
-            pg_globals_status: None,
+            pg_globals_status: Some(db2worm_core::PgGlobalsStatus::Included),
         };
         store
             .record_backup(
@@ -1206,6 +1206,44 @@ mod tests {
         assert!(restore_html.contains("RESTORE DATABASE [eazybusiness_RestoreTest]"));
         assert!(restore_html.contains("eazy.bak"));
         assert!(!restore_html.contains("FROM DISK = N'eazy_full.7z'"));
+        // Timeline URLs use Z UTC suffix & percent-encoding (never raw `+00:00`, #97)
+        assert!(!restore_html.contains("+00:00&amp;lang="));
+
+        // Blank numeric setting returns friendly inline error instead of raw Axum 422 (#101)
+        let bad_num_resp = client
+            .post(format!("{base}/settings/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&locale=en&theme=light&mode=test&quota_gb=&retention_days=35&worm_lock_days=30&full_hour_utc=1&full_minute_utc=5&log_interval_minutes=10"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_num_resp.status(), reqwest::StatusCode::OK);
+        let bad_num_body = bad_num_resp.text().await.unwrap();
+        assert!(
+            bad_num_body.contains("Invalid number") && bad_num_body.contains("quota_gb"),
+            "unexpected body: {bad_num_body}"
+        );
+
+        // SMTP live test API validates required fields cleanly (#101)
+        let smtp_test: serde_json::Value = client
+            .post(format!("{base}/api/smtp/test"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "host": "smtp.example.com",
+                "port": "587",
+                "from": "",
+                "to": ""
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(smtp_test["ok"], serde_json::json!(false));
 
         // PostgreSQL restore wizard preview
         let pg_restore_html = client
@@ -1992,6 +2030,20 @@ mod tests {
             .await
             .unwrap();
         assert!(rt_save.status().is_success() || rt_save.status().is_redirection());
+
+        // Duplicate create with empty editing_id rejects accidental overwrite (#101) and renders inline alert (#96)
+        let dup_rt = client
+            .post(format!("{base}/restore/tasks/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=ERP+Standby&enabled=true&target_connection_id=standby-sql-mirror"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_rt.status(), reqwest::StatusCode::OK);
+        let dup_rt_body = dup_rt.text().await.unwrap();
+        assert!(dup_rt_body.contains("already exists"));
 
         let rt_preview: serde_json::Value = client
             .post(format!("{base}/api/restore/tasks/preview"))

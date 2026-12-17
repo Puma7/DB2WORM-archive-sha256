@@ -91,10 +91,18 @@ mod tests {
         let utc_dt = naive_server_local_to_utc(local_cest, 120);
         assert_eq!(utc_dt.to_rfc3339(), "2026-07-15T12:30:00+00:00");
 
-        // SQL LIKE prefix escaping (#35)
+        // SQL LIKE prefix escaping with directory boundary separator (#35, #103)
         assert_eq!(
             build_sql_like_prefix_pattern(r"C:\SQL_Backup\100%[a]!\"),
-            r"C:\SQL!_Backup\100!%![a]!!%"
+            r"C:\SQL!_Backup\100!%![a]!!\%"
+        );
+        assert_eq!(
+            build_sql_like_prefix_pattern(r"C:\staging"),
+            r"C:\staging\%"
+        );
+        assert_eq!(
+            build_sql_like_prefix_pattern("/var/opt/mssql/staging"),
+            "/var/opt/mssql/staging/%"
         );
     }
 
