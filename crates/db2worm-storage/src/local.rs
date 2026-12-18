@@ -480,6 +480,50 @@ mod local_tests {
         ));
         assert_eq!(backend.read_bytes("sub/to.7z").await.unwrap(), b"old");
 
+        // Cover `read_bytes_capped`, `read_file_to_local`, `compute_remote_sha256`, `overwrite_existing`,
+        // missing dir/file paths, and `is_hardlink_unsupported`.
+        assert!(matches!(
+            backend.read_bytes_capped("sub/to.7z", 2).await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+        assert_eq!(
+            backend.read_bytes_capped("sub/to.7z", 10).await.unwrap(),
+            b"old"
+        );
+        assert!(matches!(
+            backend
+                .read_file_to_local("sub/missing.7z", &dir.path().join("out.7z"))
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend.compute_remote_sha256("sub/missing.7z").await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(backend.list_dir("no_such_dir").await.unwrap().is_empty());
+        assert!(matches!(
+            backend.delete_file("sub/missing.7z").await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend.overwrite_existing("sub/missing.7z", b"x").await,
+            Err(StorageError::NotFound(_))
+        ));
+        backend
+            .overwrite_existing("sub/to.7z", b"updated")
+            .await
+            .unwrap();
+        assert_eq!(backend.read_bytes("sub/to.7z").await.unwrap(), b"updated");
+        let (sha, len) = backend.compute_remote_sha256("sub/to.7z").await.unwrap();
+        assert_eq!(len, 7);
+        assert_eq!(sha.len(), 64);
+        assert!(is_hardlink_unsupported(&std::io::Error::from(
+            ErrorKind::Unsupported
+        )));
+        assert!(!is_hardlink_unsupported(&std::io::Error::from(
+            ErrorKind::NotFound
+        )));
+
         // On Unix (including Linux CI coverage), verify symlink escape is blocked in resolve & list_dir (#50).
         #[cfg(unix)]
         {

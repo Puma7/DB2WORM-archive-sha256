@@ -1171,6 +1171,53 @@ mod tests {
         let (pruned_audit, pruned_deleted) = store.prune_old_records(90, 90, now).unwrap();
         assert_eq!(pruned_audit, 1);
         assert_eq!(pruned_deleted, 1);
+
+        // Cover retention fresh-FULL clamp boundary (`MAX_POLICY_DAYS * 24` kills `* -> +` and `* -> /` mutants)
+        let ancient_full = mk_manifest_at(
+            "long_ret",
+            BackupKind::Full,
+            now - Duration::hours(50_000),
+            1024,
+            false,
+        );
+        let very_old_full = mk_manifest_at(
+            "long_ret",
+            BackupKind::Full,
+            now - Duration::hours(60_000),
+            1024,
+            false,
+        );
+        let long_policy = RetentionPolicy {
+            retention_days: 2200,
+            worm_lock_days: 30,
+            require_fresh_full_hours: 100_000,
+        };
+        let long_plan = plan_retention(&[very_old_full, ancient_full], &long_policy, now);
+        assert!(
+            !long_plan.aborted_no_fresh_full,
+            "50,000h-old FULL must satisfy require_fresh_full_hours=100,000 (clamped at MAX_POLICY_DAYS*24)"
+        );
+        assert_eq!(long_plan.deletable.len(), 1);
+
+        // Exercise remaining CatalogStore query & update paths
+        assert_eq!(
+            store
+                .update_worm_level(old_m.backup_id, "nas", WormProtectionLevel::Verified)
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .latest_full_original_size("nonexistent_db", None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .list_backups(Some("nonexistent_db"), 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     trait TempHelper {

@@ -65,7 +65,7 @@ impl Drop for ActivePartGuard {
 fn is_active_part(rel_path: &str) -> bool {
     active_part_registry()
         .lock()
-        .is_ok_and(|guard| guard.get(rel_path).is_some_and(|&c| c > 0))
+        .is_ok_and(|guard| guard.contains_key(rel_path))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -734,5 +734,296 @@ mod protocol_tests {
             .await,
             Err(StorageError::RemoteSizeMismatch { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn part_cleanup_on_write_error_and_reconstruct_filters_kill_mutants() {
+        use std::sync::Mutex;
+
+        use crate::RemoteEntry;
+
+        // Direct test of `temp_download_path` with nested dir vs bare filename (kills backend.rs mutants)
+        let nested_tmp = crate::backend::temp_download_path(Path::new("nested/dir/dump.7z"));
+        assert_eq!(nested_tmp.parent(), Some(Path::new("nested/dir")));
+        let bare_tmp = crate::backend::temp_download_path(Path::new("dump.7z"));
+        assert_eq!(bare_tmp.parent(), Some(Path::new("")));
+        assert!(
+            bare_tmp
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".dump.7z.dl.")
+        );
+
+        #[derive(Clone, Copy)]
+        enum FailMode {
+            ArchiveAlreadyExists,
+            ArchiveIo,
+            ManifestAlreadyExists,
+            ManifestIo,
+        }
+
+        struct FaultBackend {
+            inner: LocalStorageBackend,
+            mode: FailMode,
+            deleted: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for FaultBackend {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                self.inner.list_dir(rel_dir).await
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                self.inner.file_size(rel_path).await
+            }
+            async fn write_bytes(&self, rel_path: &str, data: &[u8]) -> Result<(), StorageError> {
+                match self.mode {
+                    FailMode::ManifestAlreadyExists => {
+                        return Err(StorageError::AlreadyExists(rel_path.to_string()));
+                    }
+                    FailMode::ManifestIo => {
+                        return Err(StorageError::Io(std::io::Error::other("manifest io fail")));
+                    }
+                    _ => {}
+                }
+                self.inner.write_bytes(rel_path, data).await
+            }
+            async fn write_file_from_local(
+                &self,
+                local_path: &Path,
+                rel_path: &str,
+            ) -> Result<u64, StorageError> {
+                match self.mode {
+                    FailMode::ArchiveAlreadyExists => {
+                        return Err(StorageError::AlreadyExists(rel_path.to_string()));
+                    }
+                    FailMode::ArchiveIo => {
+                        return Err(StorageError::Io(std::io::Error::other("archive io fail")));
+                    }
+                    _ => {}
+                }
+                self.inner.write_file_from_local(local_path, rel_path).await
+            }
+            async fn overwrite_existing(
+                &self,
+                rel_path: &str,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(rel_path, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(rel_path).await
+            }
+            async fn rename_no_replace(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(from_rel, to_rel).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.deleted.lock().unwrap().push(rel_path.to_string());
+                let _ = self.inner.delete_file(rel_path).await;
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("db.7z");
+        std::fs::write(&src, b"payload-bytes").unwrap();
+        let (sha, sz) = db2worm_core::sha256_file(&src).unwrap();
+        let now = Utc::now();
+        let m = BackupManifest {
+            schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION,
+            backup_id: db2worm_core::BackupId::new(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            database_name: "sales".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "sales_full.7z".to_string(),
+            archive_size_bytes: sz,
+            archive_sha256: sha,
+            original_file_name: "sales.bak".to_string(),
+            original_size_bytes: sz,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 1024,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.7".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+
+        for (i, mode) in [
+            FailMode::ArchiveAlreadyExists,
+            FailMode::ArchiveIo,
+            FailMode::ManifestAlreadyExists,
+            FailMode::ManifestIo,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fb = FaultBackend {
+                inner: LocalStorageBackend::new(dir.path().join(format!("b_{i}"))).unwrap(),
+                mode,
+                deleted: Mutex::new(Vec::new()),
+            };
+            let res = upload_backup_atomic(&fb, "DB2WORM", &src, &m).await;
+            assert!(res.is_err());
+            let dels = fb.deleted.lock().unwrap().clone();
+            match mode {
+                FailMode::ArchiveAlreadyExists | FailMode::ManifestAlreadyExists => {
+                    assert!(
+                        dels.is_empty(),
+                        "AlreadyExists must NEVER delete pre-existing .part file: {dels:?}"
+                    );
+                }
+                FailMode::ArchiveIo | FailMode::ManifestIo => {
+                    assert_eq!(
+                        dels.len(),
+                        1,
+                        "non-AlreadyExists write error MUST clean up partial .part file"
+                    );
+                }
+            }
+        }
+
+        // Recording mock backend for `reconstruct_manifests_in_dir` (kills `|| -> &&`, `> -> ==`, `> -> >=`)
+        let valid_json = m.to_pretty_json().unwrap();
+        let exact_pad_len = MAX_REMOTE_MANIFEST_BYTES - valid_json.len();
+        let exact_boundary_bytes =
+            format!("{valid_json}{}", " ".repeat(exact_pad_len)).into_bytes();
+        assert_eq!(exact_boundary_bytes.len(), MAX_REMOTE_MANIFEST_BYTES);
+
+        let mut wrong_name_m = m.clone();
+        wrong_name_m.archive_file_name = "other_name.7z".to_string();
+        let wrong_name_bytes = wrong_name_m.to_pretty_json().unwrap().into_bytes();
+
+        struct ReconstructMock {
+            exact_name: String,
+            exact_bytes: Vec<u8>,
+            wrong_name_bytes: Vec<u8>,
+            read_paths: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for ReconstructMock {
+            async fn ensure_dir(&self, _: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn write_file_from_local(&self, _: &Path, _: &str) -> Result<u64, StorageError> {
+                Ok(0)
+            }
+            async fn list_dir(&self, _: &str) -> Result<Vec<RemoteEntry>, StorageError> {
+                Ok(vec![
+                    RemoteEntry {
+                        name: "dir_trick.manifest.json".to_string(),
+                        is_dir: true,
+                        size_bytes: 0,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "sales_full.7z".to_string(),
+                        is_dir: false,
+                        size_bytes: 128,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "too_big.manifest.json".to_string(),
+                        is_dir: false,
+                        size_bytes: (MAX_REMOTE_MANIFEST_BYTES + 2) as u64,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "unreadable.manifest.json".to_string(),
+                        is_dir: false,
+                        size_bytes: 100,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "bad_utf8.manifest.json".to_string(),
+                        is_dir: false,
+                        size_bytes: 4,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "bad_json.manifest.json".to_string(),
+                        is_dir: false,
+                        size_bytes: 4,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: "mismatch.manifest.json".to_string(),
+                        is_dir: false,
+                        size_bytes: self.wrong_name_bytes.len() as u64,
+                        modified_at_utc: None,
+                    },
+                    RemoteEntry {
+                        name: self.exact_name.clone(),
+                        is_dir: false,
+                        size_bytes: MAX_REMOTE_MANIFEST_BYTES as u64,
+                        modified_at_utc: None,
+                    },
+                ])
+            }
+            async fn file_size(&self, _: &str) -> Result<Option<u64>, StorageError> {
+                Ok(None)
+            }
+            async fn write_bytes(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn overwrite_existing(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.read_paths.lock().unwrap().push(rel_path.to_string());
+                if rel_path.ends_with("unreadable.manifest.json") {
+                    Err(StorageError::Io(std::io::Error::other("read failed")))
+                } else if rel_path.ends_with("bad_utf8.manifest.json") {
+                    Ok(vec![0xFF, 0xFE, 0xFD, 0xFC])
+                } else if rel_path.ends_with("bad_json.manifest.json") {
+                    Ok(b"{bad".to_vec())
+                } else if rel_path.ends_with("mismatch.manifest.json") {
+                    Ok(self.wrong_name_bytes.clone())
+                } else if rel_path.ends_with(&self.exact_name) {
+                    Ok(self.exact_bytes.clone())
+                } else {
+                    panic!("unexpected read_bytes call for filtered entry: {rel_path}");
+                }
+            }
+            async fn rename_no_replace(&self, _: &str, _: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+            async fn delete_file(&self, _: &str) -> Result<(), StorageError> {
+                Ok(())
+            }
+        }
+
+        let rm = ReconstructMock {
+            exact_name: m.manifest_file_name(),
+            exact_bytes: exact_boundary_bytes,
+            wrong_name_bytes,
+            read_paths: Mutex::new(Vec::new()),
+        };
+        let found = reconstruct_manifests_in_dir(&rm, "DB2WORM/sales/FULL")
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0], m);
+        let reads = rm.read_paths.lock().unwrap().clone();
+        assert!(
+            !reads.iter().any(|p| p.ends_with("dir_trick.manifest.json")
+                || p.ends_with("sales_full.7z")
+                || p.ends_with("too_big.manifest.json")),
+            "filtered dir/non-manifest/oversized entries must never be read: {reads:?}"
+        );
     }
 }

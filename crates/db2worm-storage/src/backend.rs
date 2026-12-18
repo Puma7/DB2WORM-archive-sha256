@@ -202,7 +202,7 @@ pub(crate) fn temp_download_path(local_dest: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|| "download".to_string());
     let tmp_name = format!(".{fname}.dl.{}.tmp", db2worm_core::BackupId::new());
     match local_dest.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => std::path::PathBuf::from(tmp_name),
+        Some(parent) => parent.join(tmp_name),
+        None => std::path::PathBuf::from(tmp_name),
     }
 }
