@@ -45,7 +45,7 @@ Kein Cloud-Zwang. Keine permanent gemounteten Netzlaufwerke. Kein proprietäres 
 | Proprietäre Formate, die im Notfall den Original-Server erfordern | **Offenes Notfallformat** — unveränderte native `.bak`/`.trn`/`.dump`-Dateien in AES-256-`.7z` (`-mhe=on`) + `.manifest.json` |
 | Selbstüberwachung auf demselben Server, der beim Ausfall tot ist | **Unabhängiger NAS-Wächter (`db2worm-watch`)** + Dead-Man's-Switch (`PING_URL`) + SMTP/Webhooks |
 | Lokale Katalog-DB verloren = Backups nicht mehr zuordenbar | **SQLite ist nie ein Single Point of Failure** — kompletter Katalog wird direkt aus NAS-/S3-Manifesten rekonstruiert (`db2worm-restore`) |
-| Ungeprüfte Backups bis zum Ernstfall | **Automatische Restore-Tests** mit SHA-256-Prüfung, Entschlüsselung, sicheren `_RestoreTest`-Skripten & gemessener RTO |
+| Ungeprüfte Backups bis zum Ernstfall | **Automatisierter Warm-Standby-Mirror & nächtliche `DBCC CHECKDB`-Prüfung (`DATA_PURITY`)** — inkrementeller `FULL`/`DIFF`/`LOG`-Hotspare + isolierte `*_DB2WORM_Check`-Korruptionsprüfung, gemessene RTO & Notfall-Failover (`WITH RECOVERY`) |
 
 ---
 
@@ -66,7 +66,7 @@ Kein Cloud-Zwang. Keine permanent gemounteten Netzlaufwerke. Kein proprietäres 
 </p>
 
 - **Übersicht (Dashboard):** Letzter gesicherter Zeitpunkt (*„Wiederherstellbar bis“*), Statusmatrix aller Datenbanken, ehrliche WORM-Schutzstufen, Speicherprognose (Resttage) und Ergebnis samt Dauer des letzten Restore-Tests.
-- **Zeitpunkt-Wiederherstellung (`/restore`):** Datenbank und UTC-Zeitpunkt (`STOPAT`) wählen -> vollständige Kettenprüfung für MS SQL oder PostgreSQL und sicheres `_RestoreTest`-Skript erzeugen.
+- **Zeitpunkt-Wiederherstellung, Warm-Standby & nächtliche `DBCC CHECKDB`-Prüfung (`/restore`):** Datenbank und UTC-Zeitpunkt (`STOPAT`) wählen oder einen autonomen **Warm-Standby-Hotspare-Server** betreiben (liest mit Read-Only-Zugang direkt vom WORM-Speicher ohne SQLite von Server A), inklusive isolierter `*_DB2WORM_Check`-Wiederherstellung + `DBCC CHECKDB (DATA_PURITY)`, sofortiger Alarmierung bei Korruption/LSN-Lücken und abgesichertem **Notfall-Failover (`WITH RECOVERY`)**. Auch per CLI: `db2wormd run-standby --config db2worm.toml --task <id> [--verify-now]`.
 - **Durchsuchbarer Verlauf & Datenhoheit (`/history`):** Suche nach `operation_id` (`ULID`), Aktion oder Detail sowie 1-Klick-Export von Backups (`CSV`), Restore-Testberichten (`JSON`) und bereinigter Konfiguration (`TOML`).
 - **Fokussierte Einstellungen & geführter Cutover (`/settings`):** Verwaltung von Datenbankzielen, Netzwerkprofil, NAS-/S3-Speicher, Zeitplänen, Webhook/Dead-Man's-Switch, WORM-Probe, NAS-Katalogrekonstruktion und 3-stufiger `Test -> Produktion`-Umstellung — Passwörter landen niemals im Klartext in der TOML-Datei.
 

@@ -2,20 +2,32 @@ use std::collections::BTreeMap;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+use chrono::{DateTime, Timelike, Utc};
+use db2worm_archiver::SevenZipArchiver;
+use db2worm_catalog::{CatalogStore, RestoreTestRecord};
 use db2worm_core::{
-    BackupManifest, DatabaseEngine, GIB, PgGlobalsStatus, available_space_bytes,
-    sanitize_identifier,
+    AuditEvent, BackupKind, BackupManifest, DatabaseEngine, GIB, MsSqlLogicalFile, OperationId,
+    PgGlobalsStatus, SecretString, available_space_bytes, sanitize_identifier,
+};
+use db2worm_db_mssql::{
+    BackupHeaderInfo, CheckDbReport, MsSqlStepRecovery, RestorePlan, TargetDbState,
+    build_mssql_restore_step_sql,
 };
 use db2worm_restore::{
-    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
-    generate_mssql_restore_script_with_options, generate_postgres_restore_script,
-    select_latest_postgres_manifest,
+    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, build_mssql_best_reachable_from_manifests,
+    build_mssql_plan_from_manifests, generate_mssql_restore_script_with_options,
+    generate_postgres_restore_script, reconstruct_all_timelines, select_latest_postgres_manifest,
+    stage_and_decrypt_chain, stage_and_decrypt_postgres_dump,
 };
-use serde::Serialize;
+use db2worm_storage::StorageBackend;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tracing::{info, warn};
 
 use crate::config::DaemonConfig;
 use crate::jobs::{DbmsConnectionConfig, RestoreMirrorMode, RestoreMirrorTaskConfig};
@@ -591,6 +603,1374 @@ pub fn build_standby_restore_plan(
     })
 }
 
+/// Persistent warm-standby cursor & verification state file under `<data_dir>/standby_state.json`.
+pub const STANDBY_STATE_FILE: &str = "standby_state.json";
+
+/// Persisted cursor and verification state for one `(task_id, source_key)` warm-standby database.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StandbyDbState {
+    pub task_id: String,
+    pub source_key: String,
+    pub source_database: String,
+    pub target_database: String,
+    pub engine: DatabaseEngine,
+    pub applied_full_guid: Option<String>,
+    pub applied_recovery_fork_id: Option<String>,
+    pub applied_last_lsn: Option<String>,
+    pub applied_backup_id: Option<String>,
+    pub covered_until_utc: Option<DateTime<Utc>>,
+    pub last_sync_utc: Option<DateTime<Utc>>,
+    pub last_checkdb_utc: Option<DateTime<Utc>>,
+    pub last_checkdb_passed: Option<bool>,
+    pub last_checkdb_summary: Option<String>,
+    pub verified_full_guid: Option<String>,
+    pub last_applied_steps: usize,
+    pub last_error: Option<String>,
+}
+
+/// Atomic JSON store tracking incremental warm-standby restore progress and `DBCC CHECKDB` results.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StandbyStateStore {
+    pub entries: BTreeMap<String, StandbyDbState>,
+}
+
+impl StandbyStateStore {
+    #[must_use]
+    pub fn entry_key(task_id: &str, source_key: &str) -> String {
+        format!(
+            "{}::{}",
+            task_id.trim().to_ascii_lowercase(),
+            source_key.trim().to_ascii_lowercase()
+        )
+    }
+
+    #[must_use]
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join(STANDBY_STATE_FILE);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(data_dir).map_err(|e| format!("create data_dir failed: {e}"))?;
+        let path = data_dir.join(STANDBY_STATE_FILE);
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize standby state failed: {e}"))?;
+        let tmp = data_dir.join(format!(".standby_state.{}.tmp", OperationId::new()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("create standby state tmp failed: {e}"))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("write standby state tmp failed: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("sync standby state tmp failed: {e}"))?;
+        }
+        db2worm_core::atomic_replace_file(&tmp, &path)
+            .map_err(|e| format!("atomic replace standby_state.json failed: {e}"))
+    }
+
+    #[must_use]
+    pub fn get(&self, task_id: &str, source_key: &str) -> Option<&StandbyDbState> {
+        self.entries.get(&Self::entry_key(task_id, source_key))
+    }
+
+    pub fn upsert(&mut self, state: StandbyDbState) {
+        let key = Self::entry_key(&state.task_id, &state.source_key);
+        self.entries.insert(key, state);
+    }
+
+    #[must_use]
+    pub fn entries_for_task(&self, task_id: &str) -> Vec<&StandbyDbState> {
+        let prefix = format!("{}::", task_id.trim().to_ascii_lowercase());
+        self.entries
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, v)| v)
+            .collect()
+    }
+}
+
+/// Deterministic incremental sync plan comparing WORM backup chain against live standby state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StandbySyncDecision {
+    UpToDate,
+    ApplyIncremental {
+        steps: Vec<BackupHeaderInfo>,
+    },
+    FullReseed {
+        reason: String,
+        steps: Vec<BackupHeaderInfo>,
+    },
+}
+
+/// Computes the minimal MS SQL restore action (`UpToDate`, incremental `DIFF`/`LOG`, or `FullReseed`).
+#[must_use]
+pub fn plan_incremental_standby_sync(
+    plan: &RestorePlan,
+    prev_state: Option<&StandbyDbState>,
+    db_state: TargetDbState,
+    restore_mode: RestoreMirrorMode,
+) -> StandbySyncDecision {
+    let Some(full_step) = plan.steps.first() else {
+        return StandbySyncDecision::UpToDate;
+    };
+    let latest_lsn = plan.steps.last().map_or(0, |s| s.last_lsn);
+
+    if restore_mode == RestoreMirrorMode::Recovery {
+        if db_state == TargetDbState::Online
+            && let Some(prev) = prev_state
+            && prev.applied_full_guid.as_deref() == Some(full_step.backup_set_guid.as_str())
+            && prev.applied_last_lsn.as_deref() == Some(latest_lsn.to_string().as_str())
+        {
+            return StandbySyncDecision::UpToDate;
+        }
+        return StandbySyncDecision::FullReseed {
+            reason: "Recovery mode requires full restore to update online copy".to_string(),
+            steps: plan.steps.clone(),
+        };
+    }
+
+    if db_state == TargetDbState::NotFound {
+        return StandbySyncDecision::FullReseed {
+            reason: "Target standby database does not exist yet".to_string(),
+            steps: plan.steps.clone(),
+        };
+    }
+    if !matches!(db_state, TargetDbState::Restoring | TargetDbState::Standby) {
+        return StandbySyncDecision::FullReseed {
+            reason: format!("Target database is {db_state:?} instead of RESTORING/STANDBY"),
+            steps: plan.steps.clone(),
+        };
+    }
+
+    let Some(prev) = prev_state else {
+        return StandbySyncDecision::FullReseed {
+            reason: "No prior standby cursor recorded".to_string(),
+            steps: plan.steps.clone(),
+        };
+    };
+    if prev.applied_full_guid.as_deref() != Some(full_step.backup_set_guid.as_str()) {
+        return StandbySyncDecision::FullReseed {
+            reason: "New FULL backup anchor detected in WORM storage".to_string(),
+            steps: plan.steps.clone(),
+        };
+    }
+    if prev.applied_recovery_fork_id.as_deref() != Some(full_step.recovery_fork_id.as_str()) {
+        return StandbySyncDecision::FullReseed {
+            reason: "Recovery fork changed".to_string(),
+            steps: plan.steps.clone(),
+        };
+    }
+    let Some(prev_lsn) = prev
+        .applied_last_lsn
+        .as_deref()
+        .and_then(|s| s.parse::<u128>().ok())
+    else {
+        return StandbySyncDecision::FullReseed {
+            reason: "Prior standby LSN cursor missing".to_string(),
+            steps: plan.steps.clone(),
+        };
+    };
+
+    if latest_lsn <= prev_lsn {
+        return StandbySyncDecision::UpToDate;
+    }
+
+    let pending: Vec<BackupHeaderInfo> = plan.steps[1..]
+        .iter()
+        .filter(|s| s.last_lsn > prev_lsn)
+        .cloned()
+        .collect();
+    let Some(first_pending) = pending.first() else {
+        return StandbySyncDecision::UpToDate;
+    };
+
+    if first_pending.backup_kind == BackupKind::Diff || first_pending.first_lsn <= prev_lsn {
+        StandbySyncDecision::ApplyIncremental { steps: pending }
+    } else {
+        StandbySyncDecision::FullReseed {
+            reason: "Incremental LSN continuity mismatch; re-seeding from FULL".to_string(),
+            steps: plan.steps.clone(),
+        }
+    }
+}
+
+/// Decides whether isolated `DBCC CHECKDB` / PostgreSQL verification should run for this database now.
+#[must_use]
+pub fn should_run_checkdb(
+    task: &RestoreMirrorTaskConfig,
+    prev_state: Option<&StandbyDbState>,
+    current_full_id: &str,
+    force_verify: bool,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    if force_verify {
+        return true;
+    }
+    if !task.verify_checkdb {
+        return false;
+    }
+    if let Some(hour) = task.checkdb_hour_utc {
+        if now_utc.hour() != hour {
+            return false;
+        }
+        if let Some(prev) = prev_state
+            && let Some(last_chk) = prev.last_checkdb_utc
+            && last_chk.date_naive() == now_utc.date_naive()
+            && prev.verified_full_guid.as_deref() == Some(current_full_id)
+        {
+            return false;
+        }
+        return true;
+    }
+    prev_state.is_none_or(|p| p.verified_full_guid.as_deref() != Some(current_full_id))
+}
+
+/// Evaluates whether the background scheduler should dispatch a warm-standby / nightly CHECKDB task.
+#[must_use]
+pub fn standby_task_is_due(
+    task: &RestoreMirrorTaskConfig,
+    state: &StandbyStateStore,
+    last_dispatched_utc: Option<DateTime<Utc>>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    if !task.enabled {
+        return false;
+    }
+    let entries = state.entries_for_task(&task.id);
+    let last_recorded_sync = entries.iter().filter_map(|e| e.last_sync_utc).max();
+    let effective_last_sync = match (last_dispatched_utc, last_recorded_sync) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    if task.poll_interval_minutes > 0 {
+        let interval = chrono::Duration::minutes(i64::from(task.poll_interval_minutes));
+        if effective_last_sync.is_none_or(|t| now_utc.signed_duration_since(t) >= interval) {
+            return true;
+        }
+    }
+
+    if task.verify_checkdb
+        && let Some(hour) = task.checkdb_hour_utc
+        && now_utc.hour() == hour
+    {
+        let recent_dispatch = last_dispatched_utc
+            .is_some_and(|t| now_utc.signed_duration_since(t) < chrono::Duration::minutes(15));
+        if !recent_dispatch
+            && (entries.is_empty()
+                || entries.iter().any(|e| {
+                    e.last_checkdb_utc
+                        .is_none_or(|t| t.date_naive() != now_utc.date_naive())
+                }))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Builds the OS-appropriate standby `.undo` path for SQL Server `WITH STANDBY`.
+#[must_use]
+pub fn build_standby_undo_path(base_dir: &str, target_db: &str) -> String {
+    let clean = base_dir.trim().trim_end_matches(['\\', '/']);
+    let sep = if clean.starts_with('/') { '/' } else { '\\' };
+    format!(
+        "{clean}{sep}{}_standby.undo",
+        sanitize_identifier(target_db)
+    )
+}
+
+/// Pluggable execution layer for live MS SQL & PostgreSQL warm-standby targets (production or test double).
+#[async_trait]
+pub trait StandbyTargetExecutor: Send + Sync {
+    async fn query_mssql_db_state(&self, db_name: &str) -> Result<TargetDbState, String>;
+    async fn query_mssql_default_dirs(&self) -> Result<(String, String), String>;
+    async fn read_mssql_filelist(
+        &self,
+        server_backup_path: &str,
+    ) -> Result<Vec<MsSqlLogicalFile>, String>;
+    async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String>;
+    async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String>;
+    async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String>;
+    async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String>;
+    async fn promote_mssql_database(&self, db_name: &str) -> Result<(), String>;
+    fn translate_mssql_backup_path(&self, daemon_local_path: &Path, _work_dir: &Path) -> String {
+        daemon_local_path.to_string_lossy().into_owned()
+    }
+    async fn restore_and_verify_postgres(
+        &self,
+        target_db: &str,
+        dump_path: &Path,
+        overwrite_existing: bool,
+        drop_after: bool,
+    ) -> Result<String, String>;
+}
+
+/// Per-database execution report from a warm-standby sync / `DBCC CHECKDB` run.
+#[derive(Debug, Clone, Serialize)]
+pub struct StandbyDbRunResult {
+    pub source_database: String,
+    pub target_database: String,
+    pub sync_action: String,
+    pub applied_steps: usize,
+    pub covered_until_utc: Option<String>,
+    pub checkdb_ran: bool,
+    pub checkdb_passed: Option<bool>,
+    pub checkdb_summary: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Overall report for a warm-standby / nightly verification task run.
+#[derive(Debug, Clone, Serialize)]
+pub struct StandbyTaskRunSummary {
+    pub operation_id: OperationId,
+    pub task_id: String,
+    pub task_name: String,
+    pub results: Vec<StandbyDbRunResult>,
+    pub succeeded_dbs: Vec<String>,
+    pub failed_dbs: Vec<(String, String)>,
+    pub alert_decision: String,
+}
+
+/// Report returned by Emergency Failover (`WITH RECOVERY`) promotion of a standby task.
+#[derive(Debug, Clone, Serialize)]
+pub struct StandbyPromoteSummary {
+    pub operation_id: OperationId,
+    pub task_id: String,
+    pub promoted_dbs: Vec<String>,
+    pub failed_dbs: Vec<(String, String)>,
+}
+
+struct StandbyWorkGuard(PathBuf);
+
+impl Drop for StandbyWorkGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn resolve_mssql_relocate_dirs(
+    task: &RestoreMirrorTaskConfig,
+    executor: &dyn StandbyTargetExecutor,
+) -> (String, String) {
+    if let Some(ref reloc) = task.relocate_data_dir {
+        let s = reloc.to_string_lossy().trim().to_string();
+        if !s.is_empty() {
+            return (s.clone(), s);
+        }
+    }
+    match executor.query_mssql_default_dirs().await {
+        Ok((d, l)) if !d.trim().is_empty() => (
+            d,
+            if l.trim().is_empty() {
+                r"C:\SQLRestore".to_string()
+            } else {
+                l
+            },
+        ),
+        _ => (r"C:\SQLRestore".to_string(), r"C:\SQLRestore".to_string()),
+    }
+}
+
+/// Executes Spur 1 (incremental Warm-Standby sync from WORM storage without requiring Server A's SQLite)
+/// and Spur 2 (isolated `*_DB2WORM_Check` restore + `DBCC CHECKDB DATA_PURITY` / `pg_restore` with
+/// guaranteed drop cleanup and real `RestoreTestRecord` recording).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_standby_task_with_executor(
+    task: &RestoreMirrorTaskConfig,
+    target_conn: &DbmsConnectionConfig,
+    backend: &dyn StorageBackend,
+    archiver: &SevenZipArchiver,
+    catalog: &Mutex<CatalogStore>,
+    data_dir: &Path,
+    archive_password: Option<&SecretString>,
+    executor: &dyn StandbyTargetExecutor,
+    force_verify: bool,
+    op_id: OperationId,
+) -> StandbyTaskRunSummary {
+    let mut summary = StandbyTaskRunSummary {
+        operation_id: op_id,
+        task_id: task.id.clone(),
+        task_name: task.name.clone(),
+        results: Vec::new(),
+        succeeded_dbs: Vec::new(),
+        failed_dbs: Vec::new(),
+        alert_decision: "none".to_string(),
+    };
+
+    let timelines = match reconstruct_all_timelines(backend, &task.source_worm_subdir).await {
+        Ok(t) => t,
+        Err(err) => {
+            summary.failed_dbs.push((
+                task.source_worm_subdir.clone(),
+                format!(
+                    "Failed to scan WORM storage '{}': {err}",
+                    task.source_worm_subdir
+                ),
+            ));
+            return summary;
+        }
+    };
+
+    let wildcard = task.source_database.trim() == "*" || task.source_database.trim().is_empty();
+    let matching: Vec<_> = timelines
+        .into_iter()
+        .filter(|t| {
+            t.engine == target_conn.engine
+                && (wildcard
+                    || t.database_name
+                        .eq_ignore_ascii_case(task.source_database.trim()))
+        })
+        .collect();
+
+    if matching.is_empty() {
+        summary.failed_dbs.push((
+            task.source_database.clone(),
+            format!(
+                "No {:?} backups found in WORM folder '{}' matching '{}'",
+                target_conn.engine, task.source_worm_subdir, task.source_database
+            ),
+        ));
+        return summary;
+    }
+
+    let custom_target = task
+        .target_database_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let multi_db = matching.len() > 1;
+    let mut state_store = StandbyStateStore::load(data_dir);
+    let now_utc = Utc::now();
+
+    for timeline in matching {
+        let source_db = timeline.database_name.clone();
+        let source_key = timeline
+            .source_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| source_db.clone());
+        let target_db = match (multi_db, custom_target) {
+            (false, Some(t)) => t.to_string(),
+            (true, Some(prefix)) => format!("{prefix}_{source_db}"),
+            (_, None) => source_db.clone(),
+        };
+
+        let prev_state = state_store.get(&task.id, &source_key).cloned();
+        let work_dir = data_dir
+            .join("standby_work")
+            .join(format!("{op_id}_{}", sanitize_identifier(&source_db)));
+        let _cleanup_guard = StandbyWorkGuard(work_dir.clone());
+
+        let db_result = match target_conn.engine {
+            DatabaseEngine::MsSql => {
+                execute_single_mssql_standby_db(
+                    task,
+                    &timeline.manifests,
+                    &source_db,
+                    &source_key,
+                    &target_db,
+                    prev_state,
+                    &mut state_store,
+                    data_dir,
+                    &work_dir,
+                    backend,
+                    archiver,
+                    catalog,
+                    archive_password,
+                    executor,
+                    force_verify,
+                    now_utc,
+                    op_id,
+                )
+                .await
+            }
+            DatabaseEngine::PostgreSql => {
+                execute_single_postgres_standby_db(
+                    task,
+                    &timeline.manifests,
+                    &source_db,
+                    &source_key,
+                    &target_db,
+                    prev_state,
+                    &mut state_store,
+                    data_dir,
+                    &work_dir,
+                    backend,
+                    archiver,
+                    catalog,
+                    archive_password,
+                    executor,
+                    force_verify,
+                    now_utc,
+                    op_id,
+                )
+                .await
+            }
+        };
+
+        if let Some(ref err) = db_result.error {
+            summary.failed_dbs.push((source_db.clone(), err.clone()));
+        } else {
+            summary.succeeded_dbs.push(source_db.clone());
+        }
+        summary.results.push(db_result);
+    }
+
+    let _ = state_store.save(data_dir);
+    summary
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_mssql_standby_db(
+    task: &RestoreMirrorTaskConfig,
+    manifests: &[BackupManifest],
+    source_db: &str,
+    source_key: &str,
+    target_db: &str,
+    prev_state: Option<StandbyDbState>,
+    state_store: &mut StandbyStateStore,
+    data_dir: &Path,
+    work_dir: &Path,
+    backend: &dyn StorageBackend,
+    archiver: &SevenZipArchiver,
+    catalog: &Mutex<CatalogStore>,
+    archive_password: Option<&SecretString>,
+    executor: &dyn StandbyTargetExecutor,
+    force_verify: bool,
+    now_utc: DateTime<Utc>,
+    op_id: OperationId,
+) -> StandbyDbRunResult {
+    let mut cur_state = prev_state.clone().unwrap_or_else(|| StandbyDbState {
+        task_id: task.id.clone(),
+        source_key: source_key.to_string(),
+        source_database: source_db.to_string(),
+        target_database: target_db.to_string(),
+        engine: DatabaseEngine::MsSql,
+        applied_full_guid: None,
+        applied_recovery_fork_id: None,
+        applied_last_lsn: None,
+        applied_backup_id: None,
+        covered_until_utc: None,
+        last_sync_utc: None,
+        last_checkdb_utc: None,
+        last_checkdb_passed: None,
+        last_checkdb_summary: None,
+        verified_full_guid: None,
+        last_applied_steps: 0,
+        last_error: None,
+    });
+    cur_state.target_database = target_db.to_string();
+
+    let plan = match build_mssql_plan_from_manifests(manifests, None) {
+        Ok(p) => p,
+        Err(err) => {
+            let hint = build_mssql_best_reachable_from_manifests(manifests, None)
+                .ok()
+                .map(|b| {
+                    format!(
+                        " (best intact fallback: {})",
+                        b.plan.covered_until_utc.to_rfc3339()
+                    )
+                })
+                .unwrap_or_default();
+            let msg = format!("Broken MS SQL backup chain for '{source_db}': {err}{hint}");
+            cur_state.last_sync_utc = Some(now_utc);
+            cur_state.last_error = Some(msg.clone());
+            state_store.upsert(cur_state);
+            return StandbyDbRunResult {
+                source_database: source_db.to_string(),
+                target_database: target_db.to_string(),
+                sync_action: "chain_error".to_string(),
+                applied_steps: 0,
+                covered_until_utc: None,
+                checkdb_ran: false,
+                checkdb_passed: None,
+                checkdb_summary: None,
+                error: Some(msg),
+            };
+        }
+    };
+
+    let full_step = &plan.steps[0];
+    let latest_step = plan.steps.last().unwrap_or(full_step);
+    let latest_backup_id = manifests
+        .iter()
+        .find(|m| m.archive_file_name == latest_step.file_path)
+        .map(|m| m.backup_id.to_string());
+
+    let db_state = match executor.query_mssql_db_state(target_db).await {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("Failed querying state of target DB '{target_db}': {err}");
+            cur_state.last_sync_utc = Some(now_utc);
+            cur_state.last_error = Some(msg.clone());
+            state_store.upsert(cur_state);
+            return StandbyDbRunResult {
+                source_database: source_db.to_string(),
+                target_database: target_db.to_string(),
+                sync_action: "error".to_string(),
+                applied_steps: 0,
+                covered_until_utc: None,
+                checkdb_ran: false,
+                checkdb_passed: None,
+                checkdb_summary: None,
+                error: Some(msg),
+            };
+        }
+    };
+
+    let decision = plan_incremental_standby_sync(
+        &plan,
+        prev_state.as_ref(),
+        db_state.clone(),
+        task.restore_mode,
+    );
+
+    let mut reusable_full_chain: Option<Vec<(BackupKind, String)>> = None;
+    let mut cached_dirs: Option<(String, String)> = None;
+    let mut cached_logical_files: Option<Vec<MsSqlLogicalFile>> = None;
+    let mut sync_action = "up_to_date".to_string();
+    let mut applied_steps = 0usize;
+
+    let sync_res: Result<(), String> = match decision {
+        StandbySyncDecision::UpToDate => Ok(()),
+        StandbySyncDecision::ApplyIncremental { steps } => {
+            sync_action = "incremental".to_string();
+            let sub_plan = RestorePlan {
+                database_name: plan.database_name.clone(),
+                steps,
+                stop_at_utc: None,
+                covered_until_utc: plan.covered_until_utc,
+            };
+            let sync_dir = work_dir.join("sync");
+            let extracted = stage_and_decrypt_chain(
+                backend,
+                &task.source_worm_subdir,
+                manifests,
+                &sub_plan,
+                archiver,
+                archive_password,
+                &sync_dir,
+            )
+            .await
+            .map_err(|e| format!("Failed staging incremental chain for '{source_db}': {e}"));
+            match extracted {
+                Err(e) => Err(e),
+                Ok(files) => {
+                    let (data_d, log_d) = resolve_mssql_relocate_dirs(task, executor).await;
+                    cached_dirs = Some((data_d.clone(), log_d));
+                    let res = async {
+                        if matches!(db_state, TargetDbState::Online | TargetDbState::Standby) {
+                            executor.disconnect_mssql_sessions(target_db).await?;
+                        }
+                        for (idx, (kind, local_path)) in files.iter().enumerate() {
+                            let is_last = idx + 1 == files.len();
+                            let recovery = step_recovery_for_mode(
+                                task.restore_mode,
+                                is_last,
+                                &data_d,
+                                target_db,
+                            );
+                            let server_path = executor
+                                .translate_mssql_backup_path(Path::new(local_path), work_dir);
+                            let sql = build_mssql_restore_step_sql(
+                                target_db,
+                                *kind,
+                                &server_path,
+                                &recovery,
+                                false,
+                                &[],
+                                None,
+                                None,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            executor.execute_mssql_sql(&sql).await?;
+                        }
+                        Ok::<(), String>(())
+                    }
+                    .await;
+                    if res.is_ok() {
+                        applied_steps = files.len();
+                    }
+                    res
+                }
+            }
+        }
+        StandbySyncDecision::FullReseed { reason, steps: _ } => {
+            sync_action = "full_reseed".to_string();
+            info!(task_id = %task.id, db = source_db, target = target_db, reason = %reason, "Re-seeding warm-standby database from FULL");
+            if db_state != TargetDbState::NotFound && !task.overwrite_existing {
+                Err(format!(
+                    "Target database '{target_db}' already exists ({db_state:?}) and overwrite_existing = false"
+                ))
+            } else {
+                let sync_dir = work_dir.join("sync");
+                let extracted = stage_and_decrypt_chain(
+                    backend,
+                    &task.source_worm_subdir,
+                    manifests,
+                    &plan,
+                    archiver,
+                    archive_password,
+                    &sync_dir,
+                )
+                .await
+                .map_err(|e| format!("Failed staging FULL chain for '{source_db}': {e}"));
+                match extracted {
+                    Err(e) => Err(e),
+                    Ok(files) => {
+                        let (data_d, log_d) = resolve_mssql_relocate_dirs(task, executor).await;
+                        cached_dirs = Some((data_d.clone(), log_d.clone()));
+                        let res = async {
+                            let first_server_path = executor
+                                .translate_mssql_backup_path(Path::new(&files[0].1), work_dir);
+                            let logical_files = if full_step.logical_files.is_empty() {
+                                executor.read_mssql_filelist(&first_server_path).await?
+                            } else {
+                                full_step.logical_files.clone()
+                            };
+                            cached_logical_files = Some(logical_files.clone());
+                            if matches!(db_state, TargetDbState::Online | TargetDbState::Standby) {
+                                executor.disconnect_mssql_sessions(target_db).await?;
+                            }
+                            for (idx, (kind, local_path)) in files.iter().enumerate() {
+                                let is_first = idx == 0;
+                                let is_last = idx + 1 == files.len();
+                                let recovery = step_recovery_for_mode(
+                                    task.restore_mode,
+                                    is_last,
+                                    &data_d,
+                                    target_db,
+                                );
+                                let server_path = executor
+                                    .translate_mssql_backup_path(Path::new(local_path), work_dir);
+                                let sql = build_mssql_restore_step_sql(
+                                    target_db,
+                                    *kind,
+                                    &server_path,
+                                    &recovery,
+                                    is_first && task.overwrite_existing,
+                                    if is_first {
+                                        logical_files.as_slice()
+                                    } else {
+                                        &[]
+                                    },
+                                    Some(&data_d),
+                                    Some(&log_d),
+                                )
+                                .map_err(|e| e.to_string())?;
+                                executor.execute_mssql_sql(&sql).await?;
+                            }
+                            Ok::<(), String>(())
+                        }
+                        .await;
+                        if res.is_ok() {
+                            applied_steps = files.len();
+                            reusable_full_chain = Some(files);
+                        }
+                        res
+                    }
+                }
+            }
+        }
+    };
+
+    if let Err(err) = sync_res {
+        cur_state.last_sync_utc = Some(now_utc);
+        cur_state.last_error = Some(err.clone());
+        state_store.upsert(cur_state);
+        let _ = state_store.save(data_dir);
+        return StandbyDbRunResult {
+            source_database: source_db.to_string(),
+            target_database: target_db.to_string(),
+            sync_action,
+            applied_steps,
+            covered_until_utc: None,
+            checkdb_ran: false,
+            checkdb_passed: None,
+            checkdb_summary: None,
+            error: Some(err),
+        };
+    }
+
+    // Commit Spur 1 progress immediately so Spur 2 failures never lose standby LSN cursor.
+    cur_state.applied_full_guid = Some(full_step.backup_set_guid.clone());
+    cur_state.applied_recovery_fork_id = Some(full_step.recovery_fork_id.clone());
+    cur_state.applied_last_lsn = Some(latest_step.last_lsn.to_string());
+    cur_state.applied_backup_id = latest_backup_id;
+    cur_state.covered_until_utc = Some(plan.covered_until_utc);
+    cur_state.last_sync_utc = Some(now_utc);
+    cur_state.last_applied_steps = applied_steps;
+    cur_state.last_error = None;
+
+    // Spur 2: Isolated nightly / post-FULL restore + DBCC CHECKDB (DATA_PURITY) + guaranteed DROP!
+    let mut checkdb_ran = false;
+    let mut checkdb_passed = None;
+    let mut checkdb_summary = None;
+    let mut final_error = None;
+
+    if should_run_checkdb(
+        task,
+        prev_state.as_ref(),
+        &full_step.backup_set_guid,
+        force_verify,
+        now_utc,
+    ) {
+        checkdb_ran = true;
+        let check_started = Instant::now();
+        let check_db = format!("{}_DB2WORM_Check", sanitize_identifier(target_db));
+        let check_res: Result<(CheckDbReport, usize), String> = async {
+            let files = if let Some(reused) = reusable_full_chain {
+                reused
+            } else {
+                let verify_dir = work_dir.join("verify");
+                stage_and_decrypt_chain(
+                    backend,
+                    &task.source_worm_subdir,
+                    manifests,
+                    &plan,
+                    archiver,
+                    archive_password,
+                    &verify_dir,
+                )
+                .await
+                .map_err(|e| format!("Failed staging chain for CHECKDB on '{source_db}': {e}"))?
+            };
+            let (data_d, log_d) = match cached_dirs {
+                Some(pair) => pair,
+                None => resolve_mssql_relocate_dirs(task, executor).await,
+            };
+            let first_server_path =
+                executor.translate_mssql_backup_path(Path::new(&files[0].1), work_dir);
+            let logical_files = match cached_logical_files {
+                Some(lf) => lf,
+                None if !full_step.logical_files.is_empty() => full_step.logical_files.clone(),
+                None => executor.read_mssql_filelist(&first_server_path).await?,
+            };
+
+            // Clean any leftover check DB from a prior hard crash before restoring.
+            if executor
+                .query_mssql_db_state(&check_db)
+                .await
+                .unwrap_or(TargetDbState::NotFound)
+                != TargetDbState::NotFound
+            {
+                let _ = executor.drop_mssql_database(&check_db).await;
+            }
+
+            let inner = async {
+                for (idx, (kind, local_path)) in files.iter().enumerate() {
+                    let is_first = idx == 0;
+                    let is_last = idx + 1 == files.len();
+                    let recovery = if is_last {
+                        MsSqlStepRecovery::Recovery
+                    } else {
+                        MsSqlStepRecovery::NoRecovery
+                    };
+                    let server_path =
+                        executor.translate_mssql_backup_path(Path::new(local_path), work_dir);
+                    let sql = build_mssql_restore_step_sql(
+                        &check_db,
+                        *kind,
+                        &server_path,
+                        &recovery,
+                        is_first,
+                        if is_first {
+                            logical_files.as_slice()
+                        } else {
+                            &[]
+                        },
+                        Some(&data_d),
+                        Some(&log_d),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    executor.execute_mssql_sql(&sql).await?;
+                }
+                executor.run_mssql_checkdb(&check_db).await
+            }
+            .await;
+
+            // ALWAYS drop temporary verification DB whether restore/CHECKDB succeeded or failed!
+            if let Err(drop_err) = executor.drop_mssql_database(&check_db).await {
+                warn!(check_db = %check_db, error = %drop_err, "Failed dropping temporary CHECKDB database");
+            }
+            inner.map(|report| (report, files.len()))
+        }
+        .await;
+
+        let duration_secs = check_started.elapsed().as_secs();
+        match check_res {
+            Ok((report, files_restored)) => {
+                let passed = report.passed;
+                let summary_text = if passed {
+                    format!(
+                        "Live MS SQL restore + DBCC CHECKDB (DATA_PURITY) passed for '{source_db}' via '{check_db}' ({files_restored} file(s), 0 errors) in {duration_secs}s"
+                    )
+                } else {
+                    format!(
+                        "DBCC CHECKDB CORRUPTION DETECTED on '{source_db}' ({} issue(s)): {}",
+                        report.issues.len(),
+                        report.summary
+                    )
+                };
+                record_standby_restore_test(
+                    catalog,
+                    op_id,
+                    source_db,
+                    plan.covered_until_utc,
+                    duration_secs,
+                    files_restored,
+                    passed,
+                    &summary_text,
+                );
+                cur_state.last_checkdb_utc = Some(Utc::now());
+                cur_state.last_checkdb_passed = Some(passed);
+                cur_state.last_checkdb_summary = Some(summary_text.clone());
+                if passed {
+                    cur_state.verified_full_guid = Some(full_step.backup_set_guid.clone());
+                } else {
+                    cur_state.last_error = Some(summary_text.clone());
+                    final_error = Some(summary_text.clone());
+                }
+                checkdb_passed = Some(passed);
+                checkdb_summary = Some(summary_text);
+            }
+            Err(err) => {
+                let summary_text = format!(
+                    "Isolated restore / DBCC CHECKDB failed for '{source_db}' in {duration_secs}s: {err}"
+                );
+                record_standby_restore_test(
+                    catalog,
+                    op_id,
+                    source_db,
+                    plan.covered_until_utc,
+                    duration_secs,
+                    plan.steps.len(),
+                    false,
+                    &summary_text,
+                );
+                cur_state.last_checkdb_utc = Some(Utc::now());
+                cur_state.last_checkdb_passed = Some(false);
+                cur_state.last_checkdb_summary = Some(summary_text.clone());
+                cur_state.last_error = Some(summary_text.clone());
+                checkdb_passed = Some(false);
+                checkdb_summary = Some(summary_text.clone());
+                final_error = Some(summary_text);
+            }
+        }
+    }
+
+    state_store.upsert(cur_state);
+    let _ = state_store.save(data_dir);
+
+    StandbyDbRunResult {
+        source_database: source_db.to_string(),
+        target_database: target_db.to_string(),
+        sync_action,
+        applied_steps,
+        covered_until_utc: Some(plan.covered_until_utc.to_rfc3339()),
+        checkdb_ran,
+        checkdb_passed,
+        checkdb_summary,
+        error: final_error,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_postgres_standby_db(
+    task: &RestoreMirrorTaskConfig,
+    manifests: &[BackupManifest],
+    source_db: &str,
+    source_key: &str,
+    target_db: &str,
+    prev_state: Option<StandbyDbState>,
+    state_store: &mut StandbyStateStore,
+    data_dir: &Path,
+    work_dir: &Path,
+    backend: &dyn StorageBackend,
+    archiver: &SevenZipArchiver,
+    catalog: &Mutex<CatalogStore>,
+    archive_password: Option<&SecretString>,
+    executor: &dyn StandbyTargetExecutor,
+    force_verify: bool,
+    now_utc: DateTime<Utc>,
+    op_id: OperationId,
+) -> StandbyDbRunResult {
+    let mut cur_state = prev_state.clone().unwrap_or_else(|| StandbyDbState {
+        task_id: task.id.clone(),
+        source_key: source_key.to_string(),
+        source_database: source_db.to_string(),
+        target_database: target_db.to_string(),
+        engine: DatabaseEngine::PostgreSql,
+        applied_full_guid: None,
+        applied_recovery_fork_id: None,
+        applied_last_lsn: None,
+        applied_backup_id: None,
+        covered_until_utc: None,
+        last_sync_utc: None,
+        last_checkdb_utc: None,
+        last_checkdb_passed: None,
+        last_checkdb_summary: None,
+        verified_full_guid: None,
+        last_applied_steps: 0,
+        last_error: None,
+    });
+    cur_state.target_database = target_db.to_string();
+
+    let manifest = match select_latest_postgres_manifest(manifests, None) {
+        Ok(m) => m,
+        Err(err) => {
+            let msg = format!("No PostgreSQL backup found for '{source_db}': {err}");
+            cur_state.last_sync_utc = Some(now_utc);
+            cur_state.last_error = Some(msg.clone());
+            state_store.upsert(cur_state);
+            return StandbyDbRunResult {
+                source_database: source_db.to_string(),
+                target_database: target_db.to_string(),
+                sync_action: "error".to_string(),
+                applied_steps: 0,
+                covered_until_utc: None,
+                checkdb_ran: false,
+                checkdb_passed: None,
+                checkdb_summary: None,
+                error: Some(msg),
+            };
+        }
+    };
+
+    let latest_id = manifest.backup_id.to_string();
+    let up_to_date = prev_state
+        .as_ref()
+        .is_some_and(|p| p.applied_backup_id.as_deref() == Some(latest_id.as_str()));
+    let need_verify =
+        should_run_checkdb(task, prev_state.as_ref(), &latest_id, force_verify, now_utc);
+
+    if up_to_date && !need_verify {
+        cur_state.last_sync_utc = Some(now_utc);
+        cur_state.last_applied_steps = 0;
+        cur_state.last_error = None;
+        state_store.upsert(cur_state);
+        return StandbyDbRunResult {
+            source_database: source_db.to_string(),
+            target_database: target_db.to_string(),
+            sync_action: "up_to_date".to_string(),
+            applied_steps: 0,
+            covered_until_utc: Some(manifest.created_at_utc.to_rfc3339()),
+            checkdb_ran: false,
+            checkdb_passed: None,
+            checkdb_summary: None,
+            error: None,
+        };
+    }
+
+    let dump_path = match stage_and_decrypt_postgres_dump(
+        backend,
+        &task.source_worm_subdir,
+        manifest,
+        archiver,
+        archive_password,
+        work_dir,
+    )
+    .await
+    {
+        Ok((dump, _)) => dump,
+        Err(err) => {
+            let msg = format!("Failed staging PostgreSQL dump for '{source_db}': {err}");
+            cur_state.last_sync_utc = Some(now_utc);
+            cur_state.last_error = Some(msg.clone());
+            state_store.upsert(cur_state);
+            return StandbyDbRunResult {
+                source_database: source_db.to_string(),
+                target_database: target_db.to_string(),
+                sync_action: "error".to_string(),
+                applied_steps: 0,
+                covered_until_utc: None,
+                checkdb_ran: false,
+                checkdb_passed: None,
+                checkdb_summary: None,
+                error: Some(msg),
+            };
+        }
+    };
+
+    let mut sync_action = "up_to_date".to_string();
+    let mut applied_steps = 0usize;
+    if !up_to_date {
+        sync_action = "pg_restore".to_string();
+        if let Err(err) = executor
+            .restore_and_verify_postgres(
+                target_db,
+                Path::new(&dump_path),
+                task.overwrite_existing,
+                false,
+            )
+            .await
+        {
+            cur_state.last_sync_utc = Some(now_utc);
+            cur_state.last_error = Some(err.clone());
+            state_store.upsert(cur_state);
+            return StandbyDbRunResult {
+                source_database: source_db.to_string(),
+                target_database: target_db.to_string(),
+                sync_action,
+                applied_steps: 0,
+                covered_until_utc: None,
+                checkdb_ran: false,
+                checkdb_passed: None,
+                checkdb_summary: None,
+                error: Some(err),
+            };
+        }
+        applied_steps = 1;
+        cur_state.applied_backup_id = Some(latest_id.clone());
+        cur_state.covered_until_utc = Some(manifest.created_at_utc);
+    }
+    cur_state.last_sync_utc = Some(now_utc);
+    cur_state.last_applied_steps = applied_steps;
+    cur_state.last_error = None;
+
+    let mut checkdb_ran = false;
+    let mut checkdb_passed = None;
+    let mut checkdb_summary = None;
+    let mut final_error = None;
+
+    if need_verify {
+        checkdb_ran = true;
+        let started = Instant::now();
+        let check_db = format!("{}_db2worm_check", sanitize_identifier(target_db));
+        let res = executor
+            .restore_and_verify_postgres(&check_db, Path::new(&dump_path), true, true)
+            .await;
+        let duration_secs = started.elapsed().as_secs();
+        match res {
+            Ok(detail) => {
+                let text = format!(
+                    "Live PostgreSQL restore verified for '{source_db}' via '{check_db}' in {duration_secs}s: {detail}"
+                );
+                record_standby_restore_test(
+                    catalog,
+                    op_id,
+                    source_db,
+                    manifest.created_at_utc,
+                    duration_secs,
+                    1,
+                    true,
+                    &text,
+                );
+                cur_state.last_checkdb_utc = Some(Utc::now());
+                cur_state.last_checkdb_passed = Some(true);
+                cur_state.last_checkdb_summary = Some(text.clone());
+                cur_state.verified_full_guid = Some(latest_id);
+                checkdb_passed = Some(true);
+                checkdb_summary = Some(text);
+            }
+            Err(err) => {
+                let text = format!(
+                    "Isolated PostgreSQL restore check failed for '{source_db}' in {duration_secs}s: {err}"
+                );
+                record_standby_restore_test(
+                    catalog,
+                    op_id,
+                    source_db,
+                    manifest.created_at_utc,
+                    duration_secs,
+                    1,
+                    false,
+                    &text,
+                );
+                cur_state.last_checkdb_utc = Some(Utc::now());
+                cur_state.last_checkdb_passed = Some(false);
+                cur_state.last_checkdb_summary = Some(text.clone());
+                cur_state.last_error = Some(text.clone());
+                checkdb_passed = Some(false);
+                checkdb_summary = Some(text.clone());
+                final_error = Some(text);
+            }
+        }
+    }
+
+    state_store.upsert(cur_state);
+    let _ = state_store.save(data_dir);
+
+    StandbyDbRunResult {
+        source_database: source_db.to_string(),
+        target_database: target_db.to_string(),
+        sync_action,
+        applied_steps,
+        covered_until_utc: Some(manifest.created_at_utc.to_rfc3339()),
+        checkdb_ran,
+        checkdb_passed,
+        checkdb_summary,
+        error: final_error,
+    }
+}
+
+fn step_recovery_for_mode(
+    mode: RestoreMirrorMode,
+    is_last: bool,
+    data_dir: &str,
+    target_db: &str,
+) -> MsSqlStepRecovery {
+    if !is_last {
+        return MsSqlStepRecovery::NoRecovery;
+    }
+    match mode {
+        RestoreMirrorMode::NoRecovery => MsSqlStepRecovery::NoRecovery,
+        RestoreMirrorMode::Recovery => MsSqlStepRecovery::Recovery,
+        RestoreMirrorMode::Standby => MsSqlStepRecovery::Standby {
+            undo_file_path: build_standby_undo_path(data_dir, target_db),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_standby_restore_test(
+    catalog: &Mutex<CatalogStore>,
+    op_id: OperationId,
+    database_name: &str,
+    target_point_in_time_utc: DateTime<Utc>,
+    duration_secs: u64,
+    files_restored: usize,
+    passed: bool,
+    summary: &str,
+) {
+    let rec = RestoreTestRecord {
+        operation_id: op_id,
+        database_name: database_name.to_string(),
+        tested_at_utc: Utc::now(),
+        target_point_in_time_utc,
+        duration_secs,
+        files_restored,
+        checkdb_passed: passed,
+        passed,
+        summary: summary.to_string(),
+    };
+    if let Ok(cat) = catalog.lock() {
+        let _ = cat.record_restore_test(&rec);
+        let ev = if passed {
+            AuditEvent::success(op_id, "standby.checkdb.passed", summary.to_string())
+        } else {
+            AuditEvent::failure(
+                op_id,
+                "standby.checkdb.failed",
+                "E_CHECKDB_FAILED",
+                summary.to_string(),
+            )
+        };
+        let _ = cat.record_audit_event(&ev);
+    }
+}
+
+/// Emergency Disaster-Recovery Failover: promotes MS SQL warm-standby database(s) from
+/// `RESTORING` / `STANDBY` to read-write `ONLINE` (`RESTORE DATABASE [db] WITH RECOVERY`).
+pub async fn promote_standby_task_with_executor(
+    task: &RestoreMirrorTaskConfig,
+    target_conn: &DbmsConnectionConfig,
+    data_dir: &Path,
+    target_db_override: Option<&str>,
+    executor: &dyn StandbyTargetExecutor,
+    op_id: OperationId,
+) -> StandbyPromoteSummary {
+    let mut summary = StandbyPromoteSummary {
+        operation_id: op_id,
+        task_id: task.id.clone(),
+        promoted_dbs: Vec::new(),
+        failed_dbs: Vec::new(),
+    };
+
+    if target_conn.engine != DatabaseEngine::MsSql {
+        summary.failed_dbs.push((
+            task.id.clone(),
+            "Emergency Promote (WITH RECOVERY) applies only to MS SQL warm-standby databases; PostgreSQL mirrors are already online."
+                .to_string(),
+        ));
+        return summary;
+    }
+
+    let state_store = StandbyStateStore::load(data_dir);
+    let targets: Vec<String> = if let Some(explicit) =
+        target_db_override.map(str::trim).filter(|s| !s.is_empty())
+    {
+        vec![explicit.to_string()]
+    } else {
+        let from_state: Vec<String> = state_store
+            .entries_for_task(&task.id)
+            .into_iter()
+            .map(|e| e.target_database.clone())
+            .collect();
+        if !from_state.is_empty() {
+            from_state
+        } else if let Some(explicit_target) = task
+            .target_database_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            vec![explicit_target.to_string()]
+        } else if task.source_database.trim() != "*" && !task.source_database.trim().is_empty() {
+            vec![task.source_database.trim().to_string()]
+        } else {
+            Vec::new()
+        }
+    };
+
+    if targets.is_empty() {
+        summary.failed_dbs.push((
+            task.id.clone(),
+            "No standby target databases found to promote. Run a sync first or specify a target database."
+                .to_string(),
+        ));
+        return summary;
+    }
+
+    for db in targets {
+        match executor.query_mssql_db_state(&db).await {
+            Ok(TargetDbState::Online) => {
+                summary.promoted_dbs.push(db);
+            }
+            Ok(TargetDbState::NotFound) => {
+                summary.failed_dbs.push((
+                    db.clone(),
+                    format!("Cannot promote '{db}': database does not exist on target SQL Server"),
+                ));
+            }
+            Ok(state) => {
+                if state == TargetDbState::Standby
+                    && let Err(err) = executor.disconnect_mssql_sessions(&db).await
+                {
+                    summary.failed_dbs.push((db, err));
+                    continue;
+                }
+                if let Err(err) = executor.promote_mssql_database(&db).await {
+                    summary.failed_dbs.push((db, err));
+                    continue;
+                }
+                match executor.query_mssql_db_state(&db).await {
+                    Ok(TargetDbState::Online) => summary.promoted_dbs.push(db),
+                    Ok(other) => summary.failed_dbs.push((
+                        db.clone(),
+                        format!(
+                            "Promote executed for '{db}', but database state is still {other:?}"
+                        ),
+                    )),
+                    Err(err) => summary.failed_dbs.push((db, err)),
+                }
+            }
+            Err(err) => summary.failed_dbs.push((db, err)),
+        }
+    }
+
+    summary
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -781,6 +2161,8 @@ mod tests {
             overwrite_existing: true,
             run_after_backup: true,
             poll_interval_minutes: 10,
+            verify_checkdb: true,
+            checkdb_hour_utc: None,
         };
 
         let norec = build_standby_restore_plan(&task, &mssql_conn, std::slice::from_ref(&manifest))
@@ -900,6 +2282,1107 @@ mod tests {
             pg_with_globals
                 .script_preview
                 .contains("shopdb_globals.sql")
+        );
+    }
+
+    struct MockStandbyExecutor {
+        db_states: Mutex<BTreeMap<String, TargetDbState>>,
+        executed_sql: Mutex<Vec<String>>,
+        disconnected: Mutex<Vec<String>>,
+        dropped: Mutex<Vec<String>>,
+        promoted: Mutex<Vec<String>>,
+        pg_calls: Mutex<Vec<(String, bool, bool)>>,
+        inject_checkdb_corruption: Mutex<bool>,
+        inject_checkdb_exec_err: Mutex<bool>,
+        inject_pg_err: Mutex<bool>,
+        fail_query_state: Mutex<bool>,
+    }
+
+    impl MockStandbyExecutor {
+        fn new() -> Self {
+            Self {
+                db_states: Mutex::new(BTreeMap::new()),
+                executed_sql: Mutex::new(Vec::new()),
+                disconnected: Mutex::new(Vec::new()),
+                dropped: Mutex::new(Vec::new()),
+                promoted: Mutex::new(Vec::new()),
+                pg_calls: Mutex::new(Vec::new()),
+                inject_checkdb_corruption: Mutex::new(false),
+                inject_checkdb_exec_err: Mutex::new(false),
+                inject_pg_err: Mutex::new(false),
+                fail_query_state: Mutex::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StandbyTargetExecutor for MockStandbyExecutor {
+        async fn query_mssql_db_state(&self, db_name: &str) -> Result<TargetDbState, String> {
+            if *self.fail_query_state.lock().unwrap() {
+                return Err("simulated SQL connect timeout".to_string());
+            }
+            Ok(self
+                .db_states
+                .lock()
+                .unwrap()
+                .get(&db_name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or(TargetDbState::NotFound))
+        }
+
+        async fn query_mssql_default_dirs(&self) -> Result<(String, String), String> {
+            Ok((
+                r"D:\SQLDefault\Data".to_string(),
+                r"E:\SQLDefault\Log".to_string(),
+            ))
+        }
+
+        async fn read_mssql_filelist(
+            &self,
+            _server_backup_path: &str,
+        ) -> Result<Vec<MsSqlLogicalFile>, String> {
+            Ok(vec![
+                MsSqlLogicalFile {
+                    logical_name: "eazy_Data".to_string(),
+                    physical_name: r"C:\Old\eazy.mdf".to_string(),
+                    file_type: "D".to_string(),
+                },
+                MsSqlLogicalFile {
+                    logical_name: "eazy_Log".to_string(),
+                    physical_name: r"C:\Old\eazy_log.ldf".to_string(),
+                    file_type: "L".to_string(),
+                },
+            ])
+        }
+
+        async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String> {
+            self.disconnected.lock().unwrap().push(db_name.to_string());
+            Ok(())
+        }
+
+        async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
+            self.executed_sql.lock().unwrap().push(sql.to_string());
+            // Track simulated state transitions from executed RESTORE statements
+            if let Some(start) = sql.find('[')
+                && let Some(end) = sql[start + 1..].find(']')
+            {
+                let db = sql[start + 1..start + 1 + end].to_ascii_lowercase();
+                let next_state = if sql.contains("WITH STANDBY") || sql.contains(", STANDBY =") {
+                    TargetDbState::Standby
+                } else if sql.contains("NORECOVERY") {
+                    TargetDbState::Restoring
+                } else {
+                    TargetDbState::Online
+                };
+                self.db_states.lock().unwrap().insert(db, next_state);
+            }
+            Ok(())
+        }
+
+        async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
+            if *self.inject_checkdb_exec_err.lock().unwrap() {
+                return Err("simulated CHECKDB transport failure".to_string());
+            }
+            if *self.inject_checkdb_corruption.lock().unwrap() {
+                return Ok(CheckDbReport {
+                    database_name: db_name.to_string(),
+                    passed: false,
+                    issues: vec![db2worm_db_mssql::CheckDbIssue {
+                        error: 8939,
+                        level: 16,
+                        state: 98,
+                        message: "Table error: Object ID 100, page (1:512) Test failed".to_string(),
+                        repair_level: Some("repair_allow_data_loss".to_string()),
+                    }],
+                    summary: "Err 8939 (Lv 16): Table error: Object ID 100".to_string(),
+                });
+            }
+            Ok(CheckDbReport {
+                database_name: db_name.to_string(),
+                passed: true,
+                issues: Vec::new(),
+                summary: format!("DBCC CHECKDB ({db_name}) completed with 0 errors."),
+            })
+        }
+
+        async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String> {
+            self.dropped.lock().unwrap().push(db_name.to_string());
+            self.db_states
+                .lock()
+                .unwrap()
+                .remove(&db_name.to_ascii_lowercase());
+            Ok(())
+        }
+
+        async fn promote_mssql_database(&self, db_name: &str) -> Result<(), String> {
+            self.promoted.lock().unwrap().push(db_name.to_string());
+            self.db_states
+                .lock()
+                .unwrap()
+                .insert(db_name.to_ascii_lowercase(), TargetDbState::Online);
+            Ok(())
+        }
+
+        async fn restore_and_verify_postgres(
+            &self,
+            target_db: &str,
+            _dump_path: &Path,
+            overwrite_existing: bool,
+            drop_after: bool,
+        ) -> Result<String, String> {
+            self.pg_calls.lock().unwrap().push((
+                target_db.to_string(),
+                overwrite_existing,
+                drop_after,
+            ));
+            if *self.inject_pg_err.lock().unwrap() {
+                return Err("simulated pg_restore failure".to_string());
+            }
+            Ok(format!("pg_restore verified {target_db} (12 relations)"))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_test_archive(
+        backend: &dyn StorageBackend,
+        archiver: &SevenZipArchiver,
+        subdir: &str,
+        db_name: &str,
+        engine: DatabaseEngine,
+        kind: BackupKind,
+        original_file_name: &str,
+        payload: &[u8],
+        pw: &SecretString,
+        created_at: DateTime<Utc>,
+        lsn: Option<MsSqlLsnMetadata>,
+    ) -> BackupManifest {
+        let tmp = tempdir().unwrap();
+        let native_path = tmp.path().join(original_file_name);
+        std::fs::write(&native_path, payload).unwrap();
+        let backup_id = BackupId::new();
+        let archive_name = format!(
+            "{}_{}_{}.7z",
+            sanitize_identifier(db_name),
+            kind.as_str(),
+            backup_id
+        );
+        let archive_path = tmp.path().join(&archive_name);
+        let packed = archiver
+            .compress_file(&native_path, &archive_path, Some(pw))
+            .await
+            .unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id,
+            engine,
+            database_name: db_name.to_string(),
+            backup_kind: kind,
+            is_copy_only: false,
+            created_at_utc: created_at,
+            created_at_epoch: created_at.timestamp(),
+            archive_file_name: archive_name,
+            archive_size_bytes: packed.archive_size_bytes,
+            archive_sha256: packed.archive_sha256,
+            original_file_name: original_file_name.to_string(),
+            original_size_bytes: payload.len() as u64,
+            encrypted: packed.encrypted,
+            header_encrypted: packed.header_encrypted,
+            compression_level: packed.compression_level,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Verified,
+            mssql_lsn: lsn,
+            tool_version: "1.0.0-rc.4".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+        };
+        db2worm_storage::upload_backup_atomic(backend, subdir, &archive_path, &manifest)
+            .await
+            .unwrap();
+        manifest
+    }
+
+    #[test]
+    fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
+        use chrono::TimeZone;
+
+        let dir = tempdir().unwrap();
+        assert!(StandbyStateStore::load(dir.path()).entries.is_empty());
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 18, 3, 15, 0).unwrap();
+        let step_full = BackupHeaderInfo {
+            database_name: "erp".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            first_lsn: 100,
+            last_lsn: 200,
+            checkpoint_lsn: 150,
+            database_backup_lsn: 100,
+            backup_set_guid: "guid-full-1".to_string(),
+            differential_base_guid: None,
+            recovery_fork_id: "fork-1".to_string(),
+            backup_start_utc: now,
+            backup_finish_utc: now,
+            is_damaged: false,
+            file_path: "erp_full.7z".to_string(),
+            server_utc_offset_minutes: None,
+            logical_files: Vec::new(),
+        };
+        let step_diff = BackupHeaderInfo {
+            backup_kind: BackupKind::Diff,
+            first_lsn: 200,
+            last_lsn: 300,
+            differential_base_guid: Some("guid-full-1".to_string()),
+            backup_set_guid: "guid-diff-1".to_string(),
+            file_path: "erp_diff.7z".to_string(),
+            ..step_full.clone()
+        };
+        let step_log = BackupHeaderInfo {
+            backup_kind: BackupKind::Log,
+            first_lsn: 300,
+            last_lsn: 400,
+            backup_set_guid: "guid-log-1".to_string(),
+            file_path: "erp_log.7z".to_string(),
+            ..step_full.clone()
+        };
+
+        let empty_plan = RestorePlan {
+            database_name: "erp".to_string(),
+            steps: Vec::new(),
+            stop_at_utc: None,
+            covered_until_utc: now,
+        };
+        assert_eq!(
+            plan_incremental_standby_sync(
+                &empty_plan,
+                None,
+                TargetDbState::NotFound,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::UpToDate
+        );
+
+        let full_chain = RestorePlan {
+            database_name: "erp".to_string(),
+            steps: vec![step_full.clone(), step_diff.clone(), step_log.clone()],
+            stop_at_utc: None,
+            covered_until_utc: now,
+        };
+
+        // Recovery mode re-seeds unless online + matching GUID + LSN
+        assert!(matches!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                None,
+                TargetDbState::Online,
+                RestoreMirrorMode::Recovery
+            ),
+            StandbySyncDecision::FullReseed { .. }
+        ));
+        let mut st = StandbyDbState {
+            task_id: "t1".to_string(),
+            source_key: "erp".to_string(),
+            source_database: "erp".to_string(),
+            target_database: "erp".to_string(),
+            engine: DatabaseEngine::MsSql,
+            applied_full_guid: Some("guid-full-1".to_string()),
+            applied_recovery_fork_id: Some("fork-1".to_string()),
+            applied_last_lsn: Some("400".to_string()),
+            applied_backup_id: None,
+            covered_until_utc: Some(now),
+            last_sync_utc: Some(now),
+            last_checkdb_utc: None,
+            last_checkdb_passed: None,
+            last_checkdb_summary: None,
+            verified_full_guid: None,
+            last_applied_steps: 3,
+            last_error: None,
+        };
+        assert_eq!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&st),
+                TargetDbState::Online,
+                RestoreMirrorMode::Recovery
+            ),
+            StandbySyncDecision::UpToDate
+        );
+
+        // NoRecovery / Standby state transitions
+        assert!(matches!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&st),
+                TargetDbState::NotFound,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::FullReseed { .. }
+        ));
+        assert!(matches!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&st),
+                TargetDbState::Online,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::FullReseed { .. }
+        ));
+        assert!(matches!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                None,
+                TargetDbState::Restoring,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::FullReseed { .. }
+        ));
+        assert_eq!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&st),
+                TargetDbState::Restoring,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::UpToDate
+        );
+
+        // Incremental LOG tail (LSN 300 -> 400)
+        st.applied_last_lsn = Some("300".to_string());
+        assert_eq!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&st),
+                TargetDbState::Standby,
+                RestoreMirrorMode::Standby
+            ),
+            StandbySyncDecision::ApplyIncremental {
+                steps: vec![step_log.clone()]
+            }
+        );
+
+        // Incremental DIFF + LOG tail (LSN 200 -> 300..400)
+        st.applied_last_lsn = Some("200".to_string());
+        assert_eq!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&st),
+                TargetDbState::Restoring,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::ApplyIncremental {
+                steps: vec![step_diff.clone(), step_log.clone()]
+            }
+        );
+
+        // LSN continuity gap triggers safe FullReseed
+        let gapped_log = BackupHeaderInfo {
+            first_lsn: 350,
+            last_lsn: 450,
+            ..step_log.clone()
+        };
+        let gapped_chain = RestorePlan {
+            database_name: "erp".to_string(),
+            steps: vec![step_full.clone(), gapped_log],
+            stop_at_utc: None,
+            covered_until_utc: now,
+        };
+        st.applied_last_lsn = Some("200".to_string());
+        assert!(matches!(
+            plan_incremental_standby_sync(
+                &gapped_chain,
+                Some(&st),
+                TargetDbState::Restoring,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::FullReseed { .. }
+        ));
+
+        // GUID / Fork / Missing-LSN mismatches trigger FullReseed
+        let mut bad_guid = st.clone();
+        bad_guid.applied_full_guid = Some("old-guid".to_string());
+        assert!(matches!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&bad_guid),
+                TargetDbState::Restoring,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::FullReseed { .. }
+        ));
+        let mut bad_fork = st.clone();
+        bad_fork.applied_recovery_fork_id = Some("other-fork".to_string());
+        assert!(matches!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&bad_fork),
+                TargetDbState::Restoring,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::FullReseed { .. }
+        ));
+        let mut bad_lsn = st.clone();
+        bad_lsn.applied_last_lsn = None;
+        assert!(matches!(
+            plan_incremental_standby_sync(
+                &full_chain,
+                Some(&bad_lsn),
+                TargetDbState::Restoring,
+                RestoreMirrorMode::NoRecovery
+            ),
+            StandbySyncDecision::FullReseed { .. }
+        ));
+
+        // should_run_checkdb & standby_task_is_due + StandbyStateStore persistence
+        let mut task = RestoreMirrorTaskConfig {
+            id: "t1".to_string(),
+            name: "ERP Standby".to_string(),
+            target_connection_id: "sql-b".to_string(),
+            poll_interval_minutes: 10,
+            verify_checkdb: true,
+            checkdb_hour_utc: None,
+            ..Default::default()
+        };
+        assert!(should_run_checkdb(&task, None, "guid-full-1", false, now));
+        st.verified_full_guid = Some("guid-full-1".to_string());
+        st.last_checkdb_utc = Some(now);
+        assert!(!should_run_checkdb(
+            &task,
+            Some(&st),
+            "guid-full-1",
+            false,
+            now
+        ));
+        assert!(should_run_checkdb(
+            &task,
+            Some(&st),
+            "guid-full-1",
+            true,
+            now
+        ));
+        assert!(should_run_checkdb(
+            &task,
+            Some(&st),
+            "guid-full-2",
+            false,
+            now
+        ));
+
+        task.checkdb_hour_utc = Some(3);
+        assert!(!should_run_checkdb(
+            &task,
+            Some(&st),
+            "guid-full-1",
+            false,
+            now
+        ));
+        assert!(should_run_checkdb(
+            &task,
+            Some(&st),
+            "guid-full-2",
+            false,
+            now
+        ));
+        let wrong_hour = Utc.with_ymd_and_hms(2026, 12, 18, 4, 0, 0).unwrap();
+        assert!(!should_run_checkdb(
+            &task,
+            None,
+            "guid-full-1",
+            false,
+            wrong_hour
+        ));
+
+        task.verify_checkdb = false;
+        assert!(!should_run_checkdb(&task, None, "guid-full-1", false, now));
+        assert!(should_run_checkdb(&task, None, "guid-full-1", true, now));
+
+        // StateStore save + reload + due checks
+        let mut store = StandbyStateStore::default();
+        store.upsert(st.clone());
+        store.save(dir.path()).unwrap();
+        let loaded = StandbyStateStore::load(dir.path());
+        assert_eq!(loaded.entries_for_task("t1").len(), 1);
+        assert!(loaded.get("t1", "erp").is_some());
+
+        task.enabled = false;
+        assert!(!standby_task_is_due(&task, &loaded, None, now));
+        task.enabled = true;
+        assert!(!standby_task_is_due(&task, &loaded, None, now));
+        let later = now + chrono::Duration::minutes(11);
+        assert!(standby_task_is_due(&task, &loaded, None, later));
+        assert!(!standby_task_is_due(
+            &task,
+            &loaded,
+            Some(now + chrono::Duration::minutes(5)),
+            later
+        ));
+
+        // Nightly checkdb hour triggers even with poll_interval_minutes = 0
+        task.poll_interval_minutes = 0;
+        task.verify_checkdb = true;
+        task.checkdb_hour_utc = Some(3);
+        let next_day = Utc.with_ymd_and_hms(2026, 12, 19, 3, 5, 0).unwrap();
+        assert!(standby_task_is_due(&task, &loaded, None, next_day));
+        assert!(!standby_task_is_due(
+            &task,
+            &loaded,
+            Some(next_day - chrono::Duration::minutes(5)),
+            next_day
+        ));
+
+        assert_eq!(
+            build_standby_undo_path(r"D:\SQL\", "eazybusiness"),
+            r"D:\SQL\eazybusiness_standby.undo"
+        );
+        assert_eq!(
+            build_standby_undo_path("/var/opt/mssql/", "eazybusiness"),
+            "/var/opt/mssql/eazybusiness_standby.undo"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_standby_sync_checkdb_corruption_and_failover_promote_work_e2e() {
+        let Ok(sz_cfg) = db2worm_archiver::SevenZipConfig::discover() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("7-Zip binary must be installed in CI");
+            }
+            return;
+        };
+        let archiver = SevenZipArchiver::new(sz_cfg).unwrap();
+        let dir = tempdir().unwrap();
+        let worm_dir = dir.path().join("worm");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let backend = db2worm_storage::LocalStorageBackend::new(&worm_dir).unwrap();
+        let catalog = Mutex::new(CatalogStore::open(&data_dir.join("catalog.db")).unwrap());
+        let pw = SecretString::new("StandbyTestPass#2026!".to_string());
+        let executor = MockStandbyExecutor::new();
+
+        let mssql_conn = DbmsConnectionConfig {
+            id: "sql-b".to_string(),
+            name: "Hotspare SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "10.0.0.50".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let mut task = RestoreMirrorTaskConfig {
+            id: "rt-erp".to_string(),
+            name: "ERP Hotspare".to_string(),
+            enabled: true,
+            source_job_id: None,
+            source_database: "*".to_string(),
+            source_worm_subdir: "DB2WORM".to_string(),
+            target_connection_id: "sql-b".to_string(),
+            target_database_name: None,
+            restore_mode: RestoreMirrorMode::NoRecovery,
+            relocate_data_dir: None,
+            overwrite_existing: true,
+            run_after_backup: true,
+            poll_interval_minutes: 10,
+            verify_checkdb: true,
+            checkdb_hour_utc: None,
+        };
+
+        // Empty WORM folder surfaces clear error
+        let empty_run = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(!empty_run.failed_dbs.is_empty());
+
+        // 1) Publish encrypted FULL -> FullReseed + automatic isolated DBCC CHECKDB PASS + DROP!
+        let t0 = Utc::now() - chrono::Duration::minutes(30);
+        publish_test_archive(
+            &backend,
+            &archiver,
+            "DB2WORM",
+            "eazybusiness",
+            DatabaseEngine::MsSql,
+            BackupKind::Full,
+            "eazybusiness_FULL.bak",
+            b"MSSQL-FULL-PAYLOAD-BYTES",
+            &pw,
+            t0,
+            Some(MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "200".to_string(),
+                checkpoint_lsn: "150".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-full-001".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-001".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        let run1 = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(run1.failed_dbs.is_empty(), "{:?}", run1.failed_dbs);
+        assert_eq!(run1.succeeded_dbs, vec!["eazybusiness"]);
+        assert_eq!(run1.results[0].sync_action, "full_reseed");
+        assert_eq!(run1.results[0].applied_steps, 1);
+        assert!(run1.results[0].checkdb_ran);
+        assert_eq!(run1.results[0].checkdb_passed, Some(true));
+        // Isolated check DB MUST have been dropped cleanly
+        assert!(
+            executor
+                .dropped
+                .lock()
+                .unwrap()
+                .contains(&"eazybusiness_DB2WORM_Check".to_string())
+        );
+        // Catalog MUST hold a real passing RestoreTestRecord!
+        let tests = catalog.lock().unwrap().list_restore_tests(5).unwrap();
+        assert_eq!(tests.len(), 1);
+        assert!(tests[0].passed && tests[0].checkdb_passed);
+
+        // 2) Immediate second run is UpToDate & skips redundant CHECKDB
+        let run2 = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(run2.failed_dbs.is_empty());
+        assert_eq!(run2.results[0].sync_action, "up_to_date");
+        assert!(!run2.results[0].checkdb_ran);
+
+        // 3) Publish incremental LOG (200..300) -> ONLY LOG applied incrementally, no re-seed!
+        publish_test_archive(
+            &backend,
+            &archiver,
+            "DB2WORM",
+            "eazybusiness",
+            DatabaseEngine::MsSql,
+            BackupKind::Log,
+            "eazybusiness_LOG.trn",
+            b"MSSQL-LOG-1-BYTES",
+            &pw,
+            t0 + chrono::Duration::minutes(10),
+            Some(MsSqlLsnMetadata {
+                first_lsn: "200".to_string(),
+                last_lsn: "300".to_string(),
+                checkpoint_lsn: "250".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-log-001".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-001".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+        task.restore_mode = RestoreMirrorMode::Standby;
+        let run3 = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(run3.failed_dbs.is_empty(), "{:?}", run3.failed_dbs);
+        assert_eq!(run3.results[0].sync_action, "incremental");
+        assert_eq!(run3.results[0].applied_steps, 1);
+        assert!(!run3.results[0].checkdb_ran);
+
+        // 4) Next LOG onto STANDBY DB disconnects sessions before applying!
+        publish_test_archive(
+            &backend,
+            &archiver,
+            "DB2WORM",
+            "eazybusiness",
+            DatabaseEngine::MsSql,
+            BackupKind::Log,
+            "eazybusiness_LOG.trn",
+            b"MSSQL-LOG-2-BYTES",
+            &pw,
+            t0 + chrono::Duration::minutes(20),
+            Some(MsSqlLsnMetadata {
+                first_lsn: "300".to_string(),
+                last_lsn: "400".to_string(),
+                checkpoint_lsn: "350".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-log-002".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-001".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let run4 = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(run4.failed_dbs.is_empty(), "{:?}", run4.failed_dbs);
+        assert_eq!(run4.results[0].sync_action, "incremental");
+        assert!(
+            executor
+                .disconnected
+                .lock()
+                .unwrap()
+                .contains(&"eazybusiness".to_string())
+        );
+
+        // 5) Inject DBCC CHECKDB corruption (Err 8939) + force_verify -> fails loudly AND drops check DB!
+        *executor.inject_checkdb_corruption.lock().unwrap() = true;
+        let drops_before = executor.dropped.lock().unwrap().len();
+        let run5 = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            true,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(run5.failed_dbs.len(), 1);
+        assert!(run5.failed_dbs[0].1.contains("8939"));
+        assert_eq!(run5.results[0].checkdb_passed, Some(false));
+        assert!(executor.dropped.lock().unwrap().len() > drops_before);
+        *executor.inject_checkdb_corruption.lock().unwrap() = false;
+
+        // 5b) Inject CHECKDB transport error -> still drops check DB & records failed RestoreTestRecord
+        *executor.inject_checkdb_exec_err.lock().unwrap() = true;
+        let run5b = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            true,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(run5b.failed_dbs.len(), 1);
+        *executor.inject_checkdb_exec_err.lock().unwrap() = false;
+
+        // 6) Emergency Failover Promote: STANDBY -> ONLINE!
+        let promo = promote_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert!(promo.failed_dbs.is_empty(), "{:?}", promo.failed_dbs);
+        assert_eq!(promo.promoted_dbs, vec!["eazybusiness"]);
+        // Second promote is idempotent on ONLINE DB
+        let promo_again = promote_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(promo_again.promoted_dbs, vec!["eazybusiness"]);
+        // Promoting a missing DB returns clean failure
+        let promo_missing = promote_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &data_dir,
+            Some("ghost_db"),
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(promo_missing.failed_dbs.len(), 1);
+
+        // 7) overwrite_existing = false refuses to clobber existing ONLINE DB
+        task.overwrite_existing = false;
+        let blocked = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(blocked.failed_dbs.len(), 1);
+        assert!(
+            blocked.failed_dbs[0]
+                .1
+                .contains("overwrite_existing = false")
+        );
+        task.overwrite_existing = true;
+
+        // 8) Broken LSN chain (gap 400 -> 900) alerts loudly with fallback hint
+        publish_test_archive(
+            &backend,
+            &archiver,
+            "DB2WORM",
+            "eazybusiness",
+            DatabaseEngine::MsSql,
+            BackupKind::Log,
+            "eazybusiness_LOG.trn",
+            b"MSSQL-LOG-GAP",
+            &pw,
+            t0 + chrono::Duration::minutes(25),
+            Some(MsSqlLsnMetadata {
+                first_lsn: "900".to_string(),
+                last_lsn: "950".to_string(),
+                checkpoint_lsn: "910".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "guid-log-gap".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork-001".to_string(),
+                is_damaged: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let gap_run = execute_standby_task_with_executor(
+            &task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(gap_run.failed_dbs.len(), 1);
+        assert_eq!(gap_run.results[0].sync_action, "chain_error");
+        assert!(gap_run.failed_dbs[0].1.contains("best intact fallback"));
+
+        // 9) PostgreSQL standby sync + isolated drop_after verify + UpToDate + Promote rejection
+        let pg_conn = DbmsConnectionConfig {
+            id: "pg-b".to_string(),
+            name: "Standby PG".to_string(),
+            engine: DatabaseEngine::PostgreSql,
+            host: "10.0.0.51".to_string(),
+            port: Some(5432),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("postgres".to_string()),
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        };
+        let pg_task = RestoreMirrorTaskConfig {
+            id: "rt-pg".to_string(),
+            name: "Shop PG Standby".to_string(),
+            target_connection_id: "pg-b".to_string(),
+            source_database: "shopdb".to_string(),
+            ..Default::default()
+        };
+        publish_test_archive(
+            &backend,
+            &archiver,
+            "DB2WORM",
+            "shopdb",
+            DatabaseEngine::PostgreSql,
+            BackupKind::Full,
+            "shopdb_FULL.dump",
+            b"PGDMP\x01\x0e\x00test-pg-custom-dump",
+            &pw,
+            t0,
+            None,
+        )
+        .await;
+        let pg_run1 = execute_standby_task_with_executor(
+            &pg_task,
+            &pg_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(pg_run1.failed_dbs.is_empty(), "{:?}", pg_run1.failed_dbs);
+        assert_eq!(pg_run1.results[0].sync_action, "pg_restore");
+        assert_eq!(pg_run1.results[0].checkdb_passed, Some(true));
+        let pg_calls = executor.pg_calls.lock().unwrap().clone();
+        assert_eq!(pg_calls.len(), 2);
+        assert_eq!(pg_calls[0], ("shopdb".to_string(), true, false));
+        assert_eq!(
+            pg_calls[1],
+            ("shopdb_db2worm_check".to_string(), true, true)
+        );
+
+        // Second PG run is UpToDate
+        let pg_run2 = execute_standby_task_with_executor(
+            &pg_task,
+            &pg_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(pg_run2.results[0].sync_action, "up_to_date");
+
+        // PG promote returns clear diagnostic
+        let pg_promo = promote_standby_task_with_executor(
+            &pg_task,
+            &pg_conn,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(pg_promo.failed_dbs.len(), 1);
+
+        // PG verify failure path records failed RestoreTestRecord
+        *executor.inject_pg_err.lock().unwrap() = true;
+        let pg_fail = execute_standby_task_with_executor(
+            &pg_task,
+            &pg_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            true,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(pg_fail.failed_dbs.len(), 1);
+        assert_eq!(pg_fail.results[0].checkdb_passed, Some(false));
+        *executor.inject_pg_err.lock().unwrap() = false;
+
+        // Query-state transport failure & promote-with-empty-state fallbacks
+        *executor.fail_query_state.lock().unwrap() = true;
+        let fresh_task = RestoreMirrorTaskConfig {
+            id: "rt-fresh".to_string(),
+            name: "Fresh".to_string(),
+            target_connection_id: "sql-b".to_string(),
+            source_database: "*".to_string(),
+            restore_mode: RestoreMirrorMode::Recovery,
+            ..Default::default()
+        };
+        let promo_empty = promote_standby_task_with_executor(
+            &fresh_task,
+            &mssql_conn,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(promo_empty.failed_dbs.len(), 1);
+
+        let mut named_fresh = fresh_task.clone();
+        named_fresh.source_database = "eazybusiness".to_string();
+        let promo_err = promote_standby_task_with_executor(
+            &named_fresh,
+            &mssql_conn,
+            &data_dir,
+            None,
+            &executor,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(promo_err.failed_dbs.len(), 1);
+
+        let mut state_err_task = task.clone();
+        state_err_task.source_database = "eazybusiness".to_string();
+        let _ = execute_standby_task_with_executor(
+            &state_err_task,
+            &mssql_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        *executor.fail_query_state.lock().unwrap() = false;
+
+        // Recovery mode step helper check
+        assert_eq!(
+            step_recovery_for_mode(RestoreMirrorMode::Recovery, true, r"D:\SQL", "db"),
+            MsSqlStepRecovery::Recovery
+        );
+        assert_eq!(
+            step_recovery_for_mode(RestoreMirrorMode::Recovery, false, r"D:\SQL", "db"),
+            MsSqlStepRecovery::NoRecovery
         );
     }
 }

@@ -428,6 +428,13 @@ pub struct RestoreMirrorTaskConfig {
     pub run_after_backup: bool,
     /// Optional polling interval (minutes) when running as a dedicated standby mirror server (`0` = manual/post-backup only).
     pub poll_interval_minutes: u32,
+    /// Run isolated `RESTORE ... WITH RECOVERY` + `DBCC CHECKDB` (or PostgreSQL `pg_restore` check)
+    /// and alert immediately on any physical/logical corruption.
+    #[serde(default = "default_true")]
+    pub verify_checkdb: bool,
+    /// Optional nightly UTC hour (`0..=23`) to run isolated `DBCC CHECKDB` verification (`None` = verify every new FULL).
+    #[serde(default)]
+    pub checkdb_hour_utc: Option<u32>,
 }
 
 impl Default for RestoreMirrorTaskConfig {
@@ -446,6 +453,8 @@ impl Default for RestoreMirrorTaskConfig {
             overwrite_existing: true,
             run_after_backup: true,
             poll_interval_minutes: 0,
+            verify_checkdb: true,
+            checkdb_hour_utc: None,
         }
     }
 }
@@ -905,6 +914,14 @@ pub fn validate_multi_server_config(
                 task.name, sj
             ));
         }
+        if let Some(h) = task.checkdb_hour_utc
+            && h > 23
+        {
+            return Err(format!(
+                "Restore task '{}': checkdb_hour_utc must be 0..=23 (got {h})",
+                task.name
+            ));
+        }
     }
 
     Ok(())
@@ -1286,6 +1303,32 @@ mod tests {
                 std::slice::from_ref(&conn),
                 &[bad_none_enc],
                 &[]
+            )
+            .is_err()
+        );
+
+        // Standby CHECKDB verification defaults & hour bounds validation
+        assert!(rt.verify_checkdb);
+        assert!(rt.checkdb_hour_utc.is_none());
+        let mut valid_rt_hour = rt.clone();
+        valid_rt_hour.checkdb_hour_utc = Some(23);
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&job),
+                &[valid_rt_hour]
+            )
+            .is_ok()
+        );
+        let mut bad_rt_hour = rt.clone();
+        bad_rt_hour.checkdb_hour_utc = Some(24);
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&job),
+                &[bad_rt_hour]
             )
             .is_err()
         );

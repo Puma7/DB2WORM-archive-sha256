@@ -422,6 +422,110 @@ pub async fn check_pg_tool_version(cfg: &PgConfig, tool: &str) -> Result<String,
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Builds `pg_restore --exit-on-error --no-owner --dbname <target_db> -- <dump>` arguments for live restore verification.
+#[must_use]
+pub fn build_pg_restore_live_args(
+    cfg: &PgConfig,
+    target_db: &str,
+    dump_file: &Path,
+) -> Vec<String> {
+    vec![
+        "--host".to_string(),
+        cfg.host.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--username".to_string(),
+        cfg.username.clone(),
+        "--no-password".to_string(),
+        "--exit-on-error".to_string(),
+        "--no-owner".to_string(),
+        "--dbname".to_string(),
+        target_db.to_string(),
+        "--".to_string(),
+        dump_file.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Restores a PostgreSQL Custom-format dump live into `target_db`, runs a catalog integrity sanity
+/// query (`SELECT count(*) FROM pg_class`), and always drops `target_db` when `drop_after = true`.
+pub async fn restore_database_and_verify(
+    cfg: &PgConfig,
+    target_db: &str,
+    dump_file: &Path,
+    overwrite_existing: bool,
+    drop_after: bool,
+) -> Result<String, PgError> {
+    cfg.validate()?;
+    validate_pg_database_name(target_db)?;
+    let quoted_ident = format!("\"{}\"", target_db.replace('"', "\"\""));
+
+    let run_psql_admin = |sql: String| async move {
+        let args = vec![
+            "--host".to_string(),
+            cfg.host.clone(),
+            "--port".to_string(),
+            cfg.port.to_string(),
+            "--username".to_string(),
+            cfg.username.clone(),
+            "--no-password".to_string(),
+            "--dbname".to_string(),
+            "postgres".to_string(),
+            "-v".to_string(),
+            "ON_ERROR_STOP=1".to_string(),
+            "-c".to_string(),
+            sql,
+        ];
+        run_pg_command(cfg, "psql", &args, true).await
+    };
+
+    if overwrite_existing || drop_after {
+        let drop_force = format!("DROP DATABASE IF EXISTS {quoted_ident} WITH (FORCE);");
+        if run_psql_admin(drop_force).await.is_err() {
+            let _ = run_psql_admin(format!("DROP DATABASE IF EXISTS {quoted_ident};")).await;
+        }
+    }
+    run_psql_admin(format!("CREATE DATABASE {quoted_ident};")).await?;
+
+    let restore_args = build_pg_restore_live_args(cfg, target_db, dump_file);
+    let restore_res = run_pg_command(cfg, "pg_restore", &restore_args, true).await;
+
+    let verify_res = if restore_res.is_ok() {
+        let check_args = vec![
+            "--host".to_string(),
+            cfg.host.clone(),
+            "--port".to_string(),
+            cfg.port.to_string(),
+            "--username".to_string(),
+            cfg.username.clone(),
+            "--no-password".to_string(),
+            "--dbname".to_string(),
+            target_db.to_string(),
+            "-v".to_string(),
+            "ON_ERROR_STOP=1".to_string(),
+            "-t".to_string(),
+            "-A".to_string(),
+            "-c".to_string(),
+            "SELECT count(*) FROM pg_class;".to_string(),
+        ];
+        run_pg_command(cfg, "psql", &check_args, true).await
+    } else {
+        Ok(())
+    };
+
+    if drop_after {
+        let drop_force = format!("DROP DATABASE IF EXISTS {quoted_ident} WITH (FORCE);");
+        if run_psql_admin(drop_force).await.is_err() {
+            let _ = run_psql_admin(format!("DROP DATABASE IF EXISTS {quoted_ident};")).await;
+        }
+    }
+
+    restore_res?;
+    verify_res?;
+    Ok(format!(
+        "pg_restore --exit-on-error + pg_class integrity check passed on '{target_db}'"
+    ))
+}
+
 async fn run_pg_command(
     cfg: &PgConfig,
     tool: &str,

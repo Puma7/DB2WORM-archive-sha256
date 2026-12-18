@@ -18,9 +18,11 @@ pub use maintenance::{
     MSDB_SLICE_DAYS, MsSqlReadinessIssue, evaluate_database_readiness, plan_msdb_weekly_slices,
 };
 pub use sql::{
-    DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions, SqlCompressionArg, SqlServiceInfo,
-    build_sql_like_prefix_pattern, decode_backup_type_code, naive_server_local_to_utc, quote_ident,
-    quote_literal,
+    CheckDbIssue, CheckDbReport, DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions,
+    MsSqlStepRecovery, SqlCompressionArg, SqlServiceInfo, TargetDbState, build_mssql_checkdb_sql,
+    build_mssql_drop_db_sql, build_mssql_kick_sessions_sql, build_mssql_promote_sql,
+    build_mssql_restore_step_sql, build_sql_like_prefix_pattern, decode_backup_type_code,
+    evaluate_checkdb_rows, naive_server_local_to_utc, quote_ident, quote_literal,
 };
 
 #[cfg(test)]
@@ -140,6 +142,151 @@ mod tests {
         assert_eq!(def_opts.compression, SqlCompressionArg::DoNotCompress);
         assert!(def_opts.checksum);
         assert!(def_opts.verify_after_backup);
+    }
+
+    #[test]
+    fn live_restore_step_sql_target_state_and_checkdb_evaluation() {
+        assert_eq!(
+            TargetDbState::from_sys_databases("ONLINE", false),
+            TargetDbState::Online
+        );
+        assert_eq!(
+            TargetDbState::from_sys_databases("RESTORING", false),
+            TargetDbState::Restoring
+        );
+        assert_eq!(
+            TargetDbState::from_sys_databases("ONLINE", true),
+            TargetDbState::Standby
+        );
+        assert_eq!(
+            TargetDbState::from_sys_databases("SUSPECT", false),
+            TargetDbState::Other("SUSPECT".to_string())
+        );
+        assert!(TargetDbState::Restoring.accepts_incremental_restore());
+        assert!(TargetDbState::Standby.accepts_incremental_restore());
+        assert!(!TargetDbState::Online.accepts_incremental_restore());
+        assert!(!TargetDbState::NotFound.accepts_incremental_restore());
+
+        let logical = vec![
+            db2worm_core::MsSqlLogicalFile {
+                logical_name: "ShopData".to_string(),
+                physical_name: r"C:\Data\Shop.mdf".to_string(),
+                file_type: "D".to_string(),
+            },
+            db2worm_core::MsSqlLogicalFile {
+                logical_name: "ShopData2".to_string(),
+                physical_name: r"C:\Data\Shop2.ndf".to_string(),
+                file_type: "D".to_string(),
+            },
+            db2worm_core::MsSqlLogicalFile {
+                logical_name: "ShopLog".to_string(),
+                physical_name: r"L:\Log\Shop.ldf".to_string(),
+                file_type: "L".to_string(),
+            },
+        ];
+        let full_sql = build_mssql_restore_step_sql(
+            "Shop_Mirror",
+            BackupKind::Full,
+            r"D:\Stage\Shop_FULL.bak",
+            &MsSqlStepRecovery::NoRecovery,
+            true,
+            &logical,
+            Some(r"E:\SQLData\"),
+            Some(r"F:\SQLLog\"),
+        )
+        .unwrap();
+        assert!(full_sql.contains("RESTORE DATABASE [Shop_Mirror]"));
+        assert!(full_sql.contains("NORECOVERY, CHECKSUM, REPLACE"));
+        assert!(full_sql.contains(r"MOVE N'ShopData' TO N'E:\SQLData\Shop_Mirror_0.mdf'"));
+        assert!(full_sql.contains(r"MOVE N'ShopData2' TO N'E:\SQLData\Shop_Mirror_1.ndf'"));
+        assert!(full_sql.contains(r"MOVE N'ShopLog' TO N'F:\SQLLog\Shop_Mirror_2.ldf'"));
+
+        // Linux path separator + STANDBY undo file
+        let linux_log_sql = build_mssql_restore_step_sql(
+            "Shop_Mirror",
+            BackupKind::Log,
+            "/var/opt/mssql/stage/Shop_LOG.trn",
+            &MsSqlStepRecovery::Standby {
+                undo_file_path: "/var/opt/mssql/data/Shop_Mirror_standby.tuf".to_string(),
+            },
+            false,
+            &[],
+            Some("/var/opt/mssql/data"),
+            None,
+        )
+        .unwrap();
+        assert!(linux_log_sql.contains("RESTORE LOG [Shop_Mirror]"));
+        assert!(linux_log_sql.contains("STANDBY = N'/var/opt/mssql/data/Shop_Mirror_standby.tuf'"));
+
+        let rec_sql = build_mssql_restore_step_sql(
+            "Shop_Check",
+            BackupKind::Full,
+            "/tmp/a.bak",
+            &MsSqlStepRecovery::Recovery,
+            false,
+            &logical,
+            Some("/var/opt/mssql/data/"),
+            None,
+        )
+        .unwrap();
+        assert!(rec_sql.contains("WITH RECOVERY, CHECKSUM"));
+        assert!(rec_sql.contains("MOVE N'ShopData' TO N'/var/opt/mssql/data/Shop_Check_0.mdf'"));
+
+        assert_eq!(
+            build_mssql_checkdb_sql("Shop_Check").unwrap(),
+            "DBCC CHECKDB ([Shop_Check]) WITH NO_INFOMSGS, ALL_ERRORMSGS, DATA_PURITY, TABLERESULTS;"
+        );
+        assert!(
+            build_mssql_drop_db_sql("Shop_Check")
+                .unwrap()
+                .contains("DROP DATABASE [Shop_Check]")
+        );
+        assert!(
+            build_mssql_kick_sessions_sql("Shop_Mirror")
+                .unwrap()
+                .contains("SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
+        );
+        assert_eq!(
+            build_mssql_promote_sql("Shop_Mirror").unwrap(),
+            "RESTORE DATABASE [Shop_Mirror] WITH RECOVERY;"
+        );
+
+        let healthy = evaluate_checkdb_rows(
+            "Shop_Check",
+            vec![CheckDbIssue {
+                error: 0,
+                level: 0,
+                state: 0,
+                message: "CHECKDB found 0 allocation errors".to_string(),
+                repair_level: None,
+            }],
+        );
+        assert!(healthy.passed);
+        assert!(healthy.issues.is_empty());
+
+        let corrupt = evaluate_checkdb_rows(
+            "Shop_Check",
+            vec![
+                CheckDbIssue {
+                    error: 8939,
+                    level: 16,
+                    state: 98,
+                    message: "Table error: Object ID 123, page (1:4096) test failed".to_string(),
+                    repair_level: Some("repair_allow_data_loss".to_string()),
+                },
+                CheckDbIssue {
+                    error: 824,
+                    level: 24,
+                    state: 2,
+                    message: "Logical consistency-based I/O error: incorrect checksum".to_string(),
+                    repair_level: None,
+                },
+            ],
+        );
+        assert!(!corrupt.passed);
+        assert_eq!(corrupt.issues.len(), 2);
+        assert!(corrupt.summary.contains("8939"));
+        assert!(corrupt.summary.contains("repair_allow_data_loss"));
     }
 
     #[cfg(feature = "client")]

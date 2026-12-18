@@ -51,6 +51,7 @@ jobs:
           cargo run -p db2worm-daemon -- print-systemd
           cargo run -p db2worm-daemon -- print-windows-service
           cargo run -p db2worm-daemon -- test-storage --help
+          cargo run -p db2worm-daemon -- run-standby --help
           cargo run -p db2worm-watch -- --help
           cargo run -p db2worm-restore -- --help
 

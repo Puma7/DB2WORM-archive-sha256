@@ -34,7 +34,8 @@ pub use executor::{
     ActionRunSummary, JobExecutionOptions, execute_named_backup_job,
     execute_named_backup_job_with_op_id, execute_scheduled_action,
     execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
-    load_observed_worm_level, save_observed_worm_level,
+    execute_standby_mirror_task, load_observed_worm_level, promote_standby_mirror_task,
+    save_observed_worm_level,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -71,9 +72,13 @@ pub use service::{
     rotate_service_log_if_needed, service_log_path_for_config,
 };
 pub use standby::{
-    HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan, build_standby_restore_plan,
-    collect_host_health_snapshot, configured_scripts_dir, is_sensitive_env_key,
-    resolve_script_invocation, run_custom_os_script, run_custom_os_script_in_dir,
+    HostHealthSnapshot, SCRIPTS_DIR_ENV, STANDBY_STATE_FILE, StandbyDbRunResult, StandbyDbState,
+    StandbyPromoteSummary, StandbyRestorePlan, StandbyStateStore, StandbySyncDecision,
+    StandbyTargetExecutor, StandbyTaskRunSummary, build_standby_restore_plan,
+    build_standby_undo_path, collect_host_health_snapshot, configured_scripts_dir,
+    execute_standby_task_with_executor, is_sensitive_env_key, plan_incremental_standby_sync,
+    promote_standby_task_with_executor, resolve_script_invocation, run_custom_os_script,
+    run_custom_os_script_in_dir, should_run_checkdb, standby_task_is_due,
     validate_script_path_in_root,
 };
 pub use updater::{
@@ -276,7 +281,24 @@ impl JobCoordinator {
                 &opts,
             )
             .await;
+            let trigger_standby = !summary.succeeded_dbs.is_empty()
+                && !matches!(action, ScheduledAction::RestoreTest);
             state.coordinator.finish_job_entry(op_id, summary);
+            drop(_guard);
+            if trigger_standby {
+                for rt in cfg_snap
+                    .restore_tasks
+                    .iter()
+                    .filter(|t| t.enabled && t.run_after_backup && t.source_job_id.is_none())
+                {
+                    info!(task_id = %rt.id, "Triggering post-backup warm-standby sync");
+                    let _ = state.coordinator.spawn_standby_task(
+                        Arc::clone(&state),
+                        rt.id.clone(),
+                        false,
+                    );
+                }
+            }
         });
         op_id
     }
@@ -347,7 +369,113 @@ impl JobCoordinator {
                 op_id,
             )
             .await;
+            let trigger_standby = !summary.succeeded_dbs.is_empty()
+                && !matches!(action, ScheduledAction::RestoreTest);
             state.coordinator.finish_job_entry(op_id, summary);
+            drop(_guard);
+            if trigger_standby {
+                for rt in cfg_snap.restore_tasks.iter().filter(|t| {
+                    t.enabled
+                        && t.run_after_backup
+                        && t.source_job_id
+                            .as_deref()
+                            .is_none_or(|jid| jid.eq_ignore_ascii_case(&job_id))
+                }) {
+                    info!(
+                        job_id = %job_id,
+                        task_id = %rt.id,
+                        "Triggering post-backup warm-standby sync & CHECKDB"
+                    );
+                    let _ = state.coordinator.spawn_standby_task(
+                        Arc::clone(&state),
+                        rt.id.clone(),
+                        false,
+                    );
+                }
+            }
+        });
+        op_id
+    }
+
+    /// Spawns a daemon-owned Warm-Standby incremental sync & isolated `DBCC CHECKDB` task
+    /// serialized on `execution_lock`, tracked in `/jobs/{id}` & `/health`, and drained on shutdown.
+    pub fn spawn_standby_task(
+        &self,
+        state: Arc<AppState>,
+        task_id: String,
+        force_verify: bool,
+    ) -> OperationId {
+        let dedup_key = format!(
+            "standby:{}:{force_verify}",
+            task_id.trim().to_ascii_lowercase()
+        );
+        if let Some(existing) = self
+            .queued_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&dedup_key)
+            .copied()
+        {
+            return existing;
+        }
+        let op_id = OperationId::new();
+        self.queued_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(dedup_key.clone(), op_id);
+        self.record_job_entry(
+            op_id,
+            BackgroundJobStatus {
+                operation_id: op_id,
+                action: ScheduledAction::RestoreTest,
+                state: "queued".to_string(),
+                started_at_utc: Utc::now(),
+                finished_at_utc: None,
+                summary: None,
+            },
+        );
+        self.running_count.fetch_add(1, Ordering::SeqCst);
+        let run_guard = RunningCountGuard {
+            counter: Arc::clone(&self.running_count),
+        };
+        let exec_lock = Arc::clone(&self.execution_lock);
+        tokio::spawn(async move {
+            let _run_guard = run_guard;
+            let _guard = exec_lock.lock().await;
+            state
+                .coordinator
+                .queued_keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&dedup_key);
+            if let Some(entry) = state
+                .coordinator
+                .jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(&op_id.to_string())
+            {
+                entry.state = "running".to_string();
+            }
+            let cfg_snap = state.config_snapshot();
+            let sb_summary = execute_standby_mirror_task(
+                &cfg_snap,
+                &state.catalog,
+                &task_id,
+                force_verify,
+                op_id,
+            )
+            .await;
+            let action_summary = ActionRunSummary {
+                operation_id: sb_summary.operation_id,
+                action: ScheduledAction::RestoreTest,
+                succeeded_dbs: sb_summary.succeeded_dbs,
+                failed_dbs: sb_summary.failed_dbs,
+                preflight_warnings: Vec::new(),
+                alert_decision: sb_summary.alert_decision,
+                dead_man_pinged: false,
+            };
+            state.coordinator.finish_job_entry(op_id, action_summary);
         });
         op_id
     }
@@ -435,6 +563,7 @@ pub async fn run_daemon_server_with_ready(
     let sched_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         let mut last_evaluated: Option<DateTime<Utc>> = None;
+        let mut last_standby_dispatched: HashMap<String, DateTime<Utc>> = HashMap::new();
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
@@ -472,6 +601,23 @@ pub async fn run_daemon_server_with_ready(
                                 .spawn_action(Arc::clone(&sched_state), action);
                         }
                     }
+
+                    // Evaluate autonomous Warm-Standby polling & nightly DBCC CHECKDB tasks (`[[restore_tasks]]`).
+                    if !cfg_snap.restore_tasks.is_empty() {
+                        let sb_state = StandbyStateStore::load(&cfg_snap.data_dir);
+                        for rt in cfg_snap.restore_tasks.iter().filter(|t| t.enabled) {
+                            let prev_disp = last_standby_dispatched.get(&rt.id).copied();
+                            if standby_task_is_due(rt, &sb_state, prev_disp, now) {
+                                last_standby_dispatched.insert(rt.id.clone(), now);
+                                info!(task_id = %rt.id, task_name = %rt.name, "Dispatching scheduled warm-standby sync / CHECKDB via JobCoordinator");
+                                let _ = sched_state.coordinator.spawn_standby_task(
+                                    Arc::clone(&sched_state),
+                                    rt.id.clone(),
+                                    false,
+                                );
+                            }
+                        }
+                    }
                     last_evaluated = Some(now);
                 }
                 _ = sched_shutdown.changed() => {
@@ -497,6 +643,7 @@ pub async fn run_daemon_server_with_ready(
     let prune_state = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
         cleanup_stale_restore_test_dirs(&cleanup_data_dir);
+        let _ = std::fs::remove_dir_all(cleanup_data_dir.join("standby_work"));
         if let Ok(cat) = prune_state.catalog.lock() {
             let _ = cat.prune_old_records(90, 90, Utc::now());
         }

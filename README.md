@@ -45,7 +45,7 @@ No cloud lock-in. No exposed OS network drive mounts. No proprietary backup cont
 | Proprietary formats requiring the vendor's server to recover | **Open Recovery Format** — untouched native `.bak`/`.trn`/`.dump` inside AES-256 `.7z` (`-mhe=on`) + `.manifest.json` |
 | Self-monitoring on the same machine that dies during an outage | **Independent NAS Watcher (`db2worm-watch`)** + Dead-Man's-Switch (`PING_URL`) + SMTP/Webhooks |
 | Local database lost = backups become unreadable | **SQLite is never a SPOF** — rebuild the full catalog directly from NAS/S3 manifests (`db2worm-restore`) |
-| Unverified backups until disaster strikes | **Automated Restore Tests** with SHA-256 check, decryption, safe `_RestoreTest` scripts & measured RTO |
+| Unverified backups until disaster strikes | **Automated Warm-Standby Mirror & Nightly `DBCC CHECKDB` (`DATA_PURITY`)** — incremental `FULL`/`DIFF`/`LOG` hotspare + isolated `*_DB2WORM_Check` corruption detection, measured RTO & 1-click Emergency Failover (`WITH RECOVERY`) |
 
 ---
 
@@ -99,7 +99,7 @@ flowchart LR
 </p>
 
 - **Overview Dashboard:** Latest *"Recoverable Until"* timestamp, protected database matrix, honest WORM protection badges, storage exhaustion forecast, and last automated restore test RTO.
-- **Point-in-Time Restore Assistant (`/restore`):** Select any MS SQL or PostgreSQL database + UTC `STOPAT` timestamp -> validates the full LSN/dump chain and generates a safe `_RestoreTest` script.
+- **Point-in-Time Restore, Automated Warm-Standby & Nightly `DBCC CHECKDB` (`/restore`):** Select any MS SQL or PostgreSQL database + UTC `STOPAT` timestamp to verify chains, OR run an autonomous **Warm-Standby Hotspare** (`NORECOVERY`/`STANDBY` from Read-Only WORM storage with zero SQLite from Server A) plus automatic isolated `*_DB2WORM_Check` + `DBCC CHECKDB (DATA_PURITY)` verification, immediate corruption alerting, and confirmation-gated **Emergency Failover (`WITH RECOVERY`)**. Also available via CLI: `db2wormd run-standby --config db2worm.toml --task <id> [--verify-now]`.
 - **Searchable Audit History & Data Sovereignty Exports (`/history`):** Filter by `operation_id` (`ULID`), action, or detail, plus 1-click export of backups (`CSV`), restore test proofs (`JSON`), and sanitized config (`TOML`).
 - **Focused Settings & Guided Cutover (`/settings`):** Configure databases, network profile, NAS/S3 targets, schedules, webhooks/Dead-Man's-Switch, WORM probe, catalog reconstruction, and the 3-step `Test -> Production` cutover guard — never storing plaintext passwords in TOML.
 

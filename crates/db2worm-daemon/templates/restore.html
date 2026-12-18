@@ -166,9 +166,9 @@
 <div class="card" id="section-standby">
   <div class="card-header">
     <div>
-      <h2>{% if is_de %}Restore- &amp; Warm-Standby-Mirror-Pläne (Skript-Generator){% else %}Restore &amp; Warm-Standby Mirror Plans (Script Generator){% endif %}</h2>
+      <h2>{% if is_de %}Automatisierter Warm-Standby-Mirror &amp; nächtliche DBCC-CHECKDB-Prüfung{% else %}Automated Warm-Standby Mirror &amp; Nightly DBCC CHECKDB Verification{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Konfiguriert und generiert geprüfte Wiederherstellungspläne und SQL-/Shell-Skripte (<code>NORECOVERY</code>, <code>STANDBY</code> oder <code>RECOVERY</code>) auf Basis des lokalen WORM-Katalogs — zur Ausführung über <code>db2worm-restore</code> oder auf dem Ziel-Server.{% else %}Configures and generates verified restore plans and SQL/shell scripts (<code>NORECOVERY</code>, <code>STANDBY</code>, or <code>RECOVERY</code>) from your catalog — ready to execute via <code>db2worm-restore</code> or on your standby server.{% endif %}
+        {% if is_de %}Liest Backups direkt vom WORM-Speicher (ohne SQLite von Server A), spielt inkrementell <code>FULL</code>/<code>DIFF</code>/<code>LOG</code> auf dem Hotspare-Server ein (<code>NORECOVERY</code>/<code>STANDBY</code>), prüft jeden neuen <code>FULL</code>-Stand isoliert in <code>*_DB2WORM_Check</code> mittels <code>DBCC CHECKDB (DATA_PURITY)</code> und alarmiert sofort bei Korruption oder Lücken.{% else %}Reads backups directly from WORM storage (zero SQLite dependency from Server A), applies incremental <code>FULL</code>/<code>DIFF</code>/<code>LOG</code> to your hotspare server (<code>NORECOVERY</code>/<code>STANDBY</code>), verifies every new <code>FULL</code> inside an isolated <code>*_DB2WORM_Check</code> database using <code>DBCC CHECKDB (DATA_PURITY)</code>, and alerts immediately on corruption or gaps.{% endif %}
       </div>
     </div>
     <span class="badge badge-info">{{ restore_tasks.len() }} {% if is_de %}Tasks{% else %}tasks{% endif %}</span>
@@ -186,9 +186,9 @@
       <thead>
         <tr>
           <th>Task</th>
-          <th>{% if is_de %}Quelle (WORM / DB){% else %}Source (WORM / DB){% endif %}</th>
-          <th>{% if is_de %}Ziel-Server &amp; Ziel-DB{% else %}Target Mirror &amp; DB{% endif %}</th>
-          <th>{% if is_de %}Modus &amp; Auslöser{% else %}Mode &amp; Trigger{% endif %}</th>
+          <th>{% if is_de %}Quelle &amp; Ziel{% else %}Source &amp; Target{% endif %}</th>
+          <th>{% if is_de %}Modus &amp; Zeitplan{% else %}Mode &amp; Schedule{% endif %}</th>
+          <th>{% if is_de %}Live-Status &amp; CHECKDB{% else %}Live Status &amp; CHECKDB{% endif %}</th>
           <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
         </tr>
       </thead>
@@ -201,11 +201,8 @@
           </td>
           <td class="cell-wrap">
             <div><code>{{ t.source_worm_subdir }}</code> · <strong>{{ t.source_database }}</strong></div>
+            <div class="small muted">→ <strong>{{ t.target_connection_name }}</strong> ({% if t.target_database_name.is_empty() %}{{ t.source_database }}{% else %}{{ t.target_database_name }}{% endif %})</div>
             {% if !t.source_job_id.is_empty() %}<div class="small muted">Job: {{ t.source_job_id }}</div>{% endif %}
-          </td>
-          <td class="cell-wrap">
-            <div><strong>{{ t.target_connection_name }}</strong></div>
-            <div class="small muted">DB: {% if t.target_database_name.is_empty() %}{{ t.source_database }}{% else %}{{ t.target_database_name }}{% endif %}</div>
           </td>
           <td class="cell-nowrap">
             <span class="badge badge-info">{{ t.restore_mode }}</span>
@@ -213,9 +210,34 @@
               {% if t.run_after_backup %}{% if is_de %}Nach Backup{% else %}After backup{% endif %}{% endif %}
               {% if t.poll_interval_minutes > 0 %} · Poll /{{ t.poll_interval_minutes }}m{% endif %}
             </div>
+            <div class="small muted">CHECKDB: {{ t.checkdb_hour_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <div><span class="badge {{ t.last_checkdb_badge_class }}">{{ t.last_checkdb_label }}</span></div>
+            <div class="small muted" style="margin-top:4px;">
+              {% if is_de %}Sync:{% else %}Synced:{% endif %} {{ t.last_sync_label }}<br/>
+              {% if is_de %}Stand:{% else %}Covered:{% endif %} {{ t.covered_until_label }}
+            </div>
+            {% if !t.last_error.is_empty() %}
+            <div class="small" style="color:var(--err); margin-top:4px; max-width:280px; word-break:break-word;">{{ t.last_error }}</div>
+            {% endif %}
           </td>
           <td class="cell-nowrap">
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+              <form method="post" action="/restore/tasks/run" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ t.id }}" />
+                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Startet sofort einen inkrementellen Warm-Standby-Sync vom WORM-Speicher im Hintergrund{% else %}Starts an incremental warm-standby sync from WORM storage in the background{% endif %}">
+                  {% if is_de %}Jetzt syncen{% else %}Sync Now{% endif %}
+                </button>
+              </form>
+              <form method="post" action="/restore/tasks/verify" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ t.id }}" />
+                <button type="submit" class="btn btn-success btn-sm" data-tip="{% if is_de %}Stellt die Kette sofort isoliert in *_DB2WORM_Check wieder her, führt DBCC CHECKDB (DATA_PURITY) aus und löscht die Prüf-DB wieder{% else %}Immediately restores into isolated *_DB2WORM_Check, runs DBCC CHECKDB (DATA_PURITY), and drops the temporary check DB{% endif %}">
+                  {% if is_de %}Verify + CHECKDB{% else %}Verify + CHECKDB{% endif %}
+                </button>
+              </form>
               <button type="button" class="btn btn-secondary btn-sm" data-task-id="{{ t.id }}" onclick="previewStandbyTask(this)" data-tip="{% if is_de %}Berechnet die aktuelle WORM-Kette und zeigt das fertige Mirror-Restore-Skript{% else %}Computes the live WORM chain and previews the exact standby restore script{% endif %}">
                 {% if is_de %}Plan prüfen{% else %}Preview Plan{% endif %}
               </button>
@@ -225,6 +247,22 @@
                 <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Entfernen{% else %}Delete{% endif %}</button>
               </form>
             </div>
+            {% if t.can_promote %}
+            <details style="margin-top:8px;">
+              <summary class="small" style="cursor:pointer; color:var(--err); font-weight:600;">
+                {% if is_de %}Notfall-Failover (ONLINE schalten){% else %}Emergency Failover (Promote ONLINE){% endif %}
+              </summary>
+              <form method="post" action="/restore/tasks/promote" style="margin-top:6px; padding:8px; border:1px solid var(--err); border-radius:6px;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ t.id }}" />
+                <label class="check-row small" style="margin-bottom:6px; white-space:normal;">
+                  <input type="checkbox" name="confirm_promote" value="true" required />
+                  <span>{% if is_de %}Ja, Standby-DB jetzt per WITH RECOVERY beschreibbar ONLINE schalten (beendet Log-Shipping){% else %}Yes, promote standby DB read-write ONLINE via WITH RECOVERY (stops log shipping){% endif %}</span>
+                </label>
+                <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Failover jetzt auslösen{% else %}Promote ONLINE Now{% endif %}</button>
+              </form>
+            </details>
+            {% endif %}
           </td>
         </tr>
         {% endfor %}
@@ -299,12 +337,20 @@
           <label class="field-label" for="rt_poll">{% if is_de %}WORM-Polling-Intervall (Min., 0 = aus){% else %}WORM Poll Interval (min, 0 = off){% endif %}</label>
           <input id="rt_poll" type="number" name="poll_interval_minutes" min="0" value="10" />
         </div>
+        <div class="field">
+          <label class="field-label" for="rt_checkdb_hour">
+            {% if is_de %}CHECKDB-Stunde (UTC 0–23, leer = nach jedem FULL){% else %}CHECKDB Hour (UTC 0–23, blank = after every FULL){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer lassen, damit jeder neue nächtliche FULL-Stand automatisch in *_DB2WORM_Check wiederhergestellt und geprüft wird. Oder feste UTC-Stunde (z. B. 3 für 03:00 UTC) festlegen.{% else %}Leave blank to automatically restore and DBCC CHECKDB every new nightly FULL backup inside *_DB2WORM_Check, or pin a fixed UTC hour (e.g., 3 for 03:00 UTC).{% endif %}">?</span>
+          </label>
+          <input id="rt_checkdb_hour" type="number" name="checkdb_hour_utc" min="0" max="23" placeholder="{% if is_de %}Leer = nach jedem FULL{% else %}Blank = after every FULL{% endif %}" />
+        </div>
       </div>
 
       <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
         <label class="check-row"><input type="checkbox" name="enabled" value="true" checked /> <span>{% if is_de %}Task aktiv{% else %}Task Enabled{% endif %}</span></label>
         <label class="check-row"><input type="checkbox" name="run_after_backup" value="true" checked /> <span>{% if is_de %}Sofort nach neuem Backup ausführen{% else %}Run automatically after backup{% endif %}</span></label>
         <label class="check-row"><input type="checkbox" name="overwrite_existing" value="true" checked /> <span>{% if is_de %}Bestehende Ziel-DB überschreiben (REPLACE){% else %}Overwrite existing target DB (REPLACE){% endif %}</span></label>
+        <label class="check-row"><input type="checkbox" name="verify_checkdb" value="true" checked /> <span>{% if is_de %}Isolierte DBCC-CHECKDB- / pg_restore-Prüfung aktiv (*_DB2WORM_Check){% else %}Automated isolated DBCC CHECKDB / pg_restore check (*_DB2WORM_Check){% endif %}</span></label>
       </div>
 
       <div class="btn-row">
