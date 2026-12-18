@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -26,7 +26,8 @@ use db2worm_notify::{
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script,
-    reconstruct_all_timelines, select_latest_postgres_manifest,
+    reconstruct_all_timelines, reconstruct_all_timelines_with_diagnostics,
+    select_latest_postgres_manifest,
 };
 use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use crate::JobCoordinator;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme, UpdateChannel};
 use crate::executor::{
-    execute_named_backup_job, execute_scheduled_action_with_options, promote_standby_mirror_task,
+    ActionRunSummary, JobExecutionOptions, execute_named_backup_job_with_options,
+    execute_scheduled_action_with_job_options, promote_standby_mirror_task,
     save_observed_worm_level,
 };
 use crate::jobs::{
@@ -49,7 +51,7 @@ use crate::scheduler::{
     CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
 };
 use crate::secrets::{
-    delete_secret, list_vault_keys, resolve_secret, save_secret, secret_source, vault_file_path,
+    SecretVault, delete_secret, resolve_secret, save_secret, validate_secret_key, vault_file_path,
 };
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 use crate::standby::{
@@ -63,6 +65,9 @@ const SESSION_COOKIE_NAME: &str = "db2worm_session";
 const THEME_COOKIE_NAME: &str = "db2worm_theme";
 const LANG_COOKIE_NAME: &str = "db2worm_lang";
 const MAX_ACTIVE_SESSIONS: usize = 64;
+const SESSION_TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
+const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
+const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
 const HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
 const APP_CSS: &str = include_str!("../templates/app.css");
 
@@ -145,12 +150,18 @@ pub struct AppState {
     pub config: Mutex<DaemonConfig>,
     /// Serializes concurrent config read-modify-save handlers to prevent lost updates (#99).
     pub config_write_lock: tokio::sync::Mutex<()>,
+    /// Serializes manual software updates against concurrent update requests (#117, #126).
+    pub update_lock: tokio::sync::Mutex<()>,
     pub catalog: Mutex<CatalogStore>,
     pub config_path: PathBuf,
     pub coordinator: Arc<JobCoordinator>,
     pub csrf_token: String,
     pub admin_token: Option<String>,
-    pub session_tokens: Mutex<VecDeque<String>>,
+    pub session_tokens: Mutex<VecDeque<(String, Instant)>>,
+    /// Sliding-window timestamps of failed `/login` attempts to throttle brute force (#119).
+    login_failures: Mutex<VecDeque<Instant>>,
+    /// Active delayed WORM probe target keys to prevent duplicate grace-period tasks (#126).
+    active_worm_probes: Arc<Mutex<HashSet<String>>>,
     /// Short-lived (20s) cache for `collect_host_health_snapshot` (`sysinfo::Disks` + IP probe, #104).
     host_health_cache: Mutex<Option<(Instant, String, HostHealthSnapshot)>>,
 }
@@ -172,12 +183,15 @@ impl AppState {
         Self {
             config: Mutex::new(config),
             config_write_lock: tokio::sync::Mutex::new(()),
+            update_lock: tokio::sync::Mutex::new(()),
             catalog: Mutex::new(catalog),
             config_path,
             coordinator: Arc::new(JobCoordinator::new()),
             csrf_token,
             admin_token,
             session_tokens: Mutex::new(VecDeque::new()),
+            login_failures: Mutex::new(VecDeque::new()),
+            active_worm_probes: Arc::new(Mutex::new(HashSet::new())),
             host_health_cache: Mutex::new(None),
         }
     }
@@ -200,25 +214,29 @@ impl AppState {
 
     fn issue_session_token(&self) -> String {
         let tok = generate_random_hex_token();
+        let now = Instant::now();
         let mut sessions = self
             .session_tokens
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if sessions.len() >= MAX_ACTIVE_SESSIONS {
+        sessions.retain(|(_, issued)| now.saturating_duration_since(*issued) < SESSION_TOKEN_TTL);
+        while sessions.len() >= MAX_ACTIVE_SESSIONS {
             sessions.pop_front();
         }
-        sessions.push_back(tok.clone());
+        sessions.push_back((tok.clone(), now));
         tok
     }
 
     fn is_valid_session_token(&self, candidate: &str) -> bool {
-        let sessions = self
+        let now = Instant::now();
+        let mut sessions = self
             .session_tokens
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        sessions.retain(|(_, issued)| now.saturating_duration_since(*issued) < SESSION_TOKEN_TTL);
         sessions
             .iter()
-            .any(|s| constant_time_eq(s.as_bytes(), candidate.as_bytes()))
+            .any(|(s, _)| constant_time_eq(s.as_bytes(), candidate.as_bytes()))
     }
 
     fn revoke_session_token(&self, candidate: &str) {
@@ -226,7 +244,34 @@ impl AppState {
             .session_tokens
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        sessions.retain(|s| !constant_time_eq(s.as_bytes(), candidate.as_bytes()));
+        sessions.retain(|(s, _)| !constant_time_eq(s.as_bytes(), candidate.as_bytes()));
+    }
+
+    fn is_login_rate_limited(&self) -> bool {
+        let now = Instant::now();
+        let mut failures = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        failures.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+        failures.len() >= LOGIN_RATE_LIMIT_MAX_FAILURES
+    }
+
+    fn record_login_failure(&self) {
+        let now = Instant::now();
+        let mut failures = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        failures.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_RATE_LIMIT_WINDOW);
+        failures.push_back(now);
+    }
+
+    fn clear_login_failures(&self) {
+        self.login_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     /// Returns a cloned snapshot of the active configuration, recovering from poisoned locks
@@ -335,29 +380,77 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
     ))
 }
 
-fn render_login_html(error_msg: Option<&str>) -> String {
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_login_html(error_msg: Option<&str>, locale: Locale, theme: Theme) -> String {
+    let is_dark = theme == Theme::Dark;
+    let is_de = locale == Locale::De;
+    let (bg, card_bg, border, text, muted, input_bg, input_border, err_bg, err_fg, err_border) =
+        if is_dark {
+            (
+                "#0f172a", "#1e293b", "#334155", "#f1f5f9", "#94a3b8", "#0f172a", "#475569",
+                "#450a0a", "#fecaca", "#7f1d1d",
+            )
+        } else {
+            (
+                "#f8fafc", "#ffffff", "#e2e8f0", "#0f172a", "#475569", "#ffffff", "#cbd5e1",
+                "#fef2f2", "#b91c1c", "#fecaca",
+            )
+        };
     let err_block = error_msg.map_or_else(String::new, |msg| {
+        let escaped = html_escape(msg);
         format!(
-            r#"<div style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;padding:10px 12px;border-radius:8px;margin-bottom:14px;font-size:13px;">{msg}</div>"#
+            r#"<div style="background:{err_bg};color:{err_fg};border:1px solid {err_border};padding:10px 12px;border-radius:8px;margin-bottom:14px;font-size:13px;">{escaped}</div>"#
         )
     });
+    let (title, subtitle, label, btn) = if is_de {
+        (
+            "DB2WORM Admin-Anmeldung",
+            "Gib das konfigurierte <code>DB2WORM_ADMIN_TOKEN</code> ein, um die Oberfläche freizuschalten.",
+            "Admin-Token",
+            "Anmelden",
+        )
+    } else {
+        (
+            "DB2WORM Admin Login",
+            "Enter the configured <code>DB2WORM_ADMIN_TOKEN</code> to unlock the Web UI.",
+            "Admin Token",
+            "Sign In",
+        )
+    };
+    let lang = locale.code();
+    let theme_str = theme.as_str();
     format!(
         r#"<!DOCTYPE html>
-<html lang="en">
+<html lang="{lang}" data-theme="{theme_str}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DB2WORM — Admin Sign-In</title>
+  <meta name="color-scheme" content="{theme_str}" />
+  <title>DB2WORM — {title}</title>
 </head>
-<body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;">
-  <main style="background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;max-width:420px;width:100%;box-shadow:0 4px 20px rgba(15,23,42,.08);">
-    <h1 style="margin:0 0 6px;font-size:20px;">DB2WORM Admin Login</h1>
-    <p style="margin:0 0 18px;font-size:13px;color:#475569;">Enter the configured <code>DB2WORM_ADMIN_TOKEN</code> to unlock the Web UI.</p>
+<body style="font-family:system-ui,-apple-system,sans-serif;background:{bg};color:{text};display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;">
+  <main style="background:{card_bg};border:1px solid {border};border-radius:12px;padding:28px;max-width:420px;width:100%;box-shadow:0 4px 20px rgba(15,23,42,.12);">
+    <h1 style="margin:0 0 6px;font-size:20px;">{title}</h1>
+    <p style="margin:0 0 18px;font-size:13px;color:{muted};">{subtitle}</p>
     {err_block}
     <form method="post" action="/login">
-      <label for="token" style="display:block;font-size:13px;font-weight:600;margin-bottom:6px;">Admin Token</label>
-      <input id="token" name="token" type="password" autocomplete="current-password" required style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;margin-bottom:14px;" />
-      <button type="submit" style="width:100%;padding:10px 14px;background:#0f766e;color:#ffffff;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;">Sign In</button>
+      <label for="token" style="display:block;font-size:13px;font-weight:600;margin-bottom:6px;">{label}</label>
+      <input id="token" name="token" type="password" autocomplete="current-password" required style="width:100%;box-sizing:border-box;padding:10px 12px;background:{input_bg};color:{text};border:1px solid {input_border};border-radius:8px;font-size:14px;margin-bottom:14px;" />
+      <button type="submit" style="width:100%;padding:10px 14px;background:#0f766e;color:#ffffff;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;">{btn}</button>
     </form>
   </main>
 </body>
@@ -365,27 +458,61 @@ fn render_login_html(error_msg: Option<&str>) -> String {
     )
 }
 
-async fn login_page_handler(State(state): State<Arc<AppState>>) -> Response {
+async fn login_page_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> Response {
     if state.admin_token.is_none() {
         return Redirect::to("/").into_response();
     }
-    Html(render_login_html(None)).into_response()
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    Html(render_login_html(None, locale, theme)).into_response()
 }
 
-async fn login_submit_handler(State(state): State<Arc<AppState>>, body: String) -> Response {
+async fn login_submit_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let Some(expected) = state.admin_token.as_deref() else {
         return Redirect::to("/").into_response();
     };
-    let supplied = extract_urlencoded_field(&body, "token").unwrap_or_default();
-    if !constant_time_eq(supplied.trim().as_bytes(), expected.as_bytes()) {
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &headers, None);
+    if state.is_login_rate_limited() {
+        let msg = if locale == Locale::De {
+            "Zu viele fehlgeschlagene Anmeldeversuche. Bitte 5 Minuten warten."
+        } else {
+            "Too many failed login attempts. Please wait 5 minutes and try again."
+        };
         return (
-            StatusCode::UNAUTHORIZED,
-            Html(render_login_html(Some("Invalid admin token."))),
+            StatusCode::TOO_MANY_REQUESTS,
+            Html(render_login_html(Some(msg), locale, theme)),
         )
             .into_response();
     }
+    let supplied = extract_urlencoded_field(&body, "token").unwrap_or_default();
+    if !constant_time_eq(supplied.trim().as_bytes(), expected.as_bytes()) {
+        state.record_login_failure();
+        let msg = if locale == Locale::De {
+            "Ungültiges Admin-Token."
+        } else {
+            "Invalid admin token."
+        };
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_login_html(Some(msg), locale, theme)),
+        )
+            .into_response();
+    }
+    state.clear_login_failures();
     let session = state.issue_session_token();
-    let cookie = format!("{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/");
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        SESSION_TOKEN_TTL.as_secs()
+    );
     let mut resp = Redirect::to("/").into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
@@ -393,7 +520,35 @@ async fn login_submit_handler(State(state): State<Arc<AppState>>, body: String) 
     resp
 }
 
-async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn logout_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_same_origin_headers(&headers) {
+        return err.into_response();
+    }
+    let supplied_csrf = headers
+        .get("x-db2worm-csrf")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            form_csrf
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if !supplied_csrf
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), state.csrf_token.as_bytes()))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "CSRF validation failed on logout: missing or invalid csrf_token (#119)".to_string(),
+        )
+            .into_response();
+    }
     if let Some(tok) = extract_session_cookie(&headers) {
         state.revoke_session_token(&tok);
     }
@@ -442,7 +597,9 @@ async fn security_and_auth_middleware(
                 && !path.starts_with("/export/")
                 && !path.starts_with("/jobs/");
             if wants_html && req.method() == axum::http::Method::GET {
-                (status, Html(render_login_html(None))).into_response()
+                let cfg_snap = state.config_snapshot();
+                let (locale, theme) = resolve_ui_prefs(&cfg_snap, req.headers(), None);
+                (status, Html(render_login_html(None, locale, theme))).into_response()
             } else {
                 (status, msg).into_response()
             }
@@ -479,13 +636,7 @@ async fn security_and_auth_middleware(
     resp
 }
 
-fn verify_mutating_request(
-    state: &AppState,
-    headers: &HeaderMap,
-    form_csrf: Option<&str>,
-) -> Result<(), (StatusCode, String)> {
-    verify_admin_token(state, headers)?;
-
+fn verify_same_origin_headers(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     if let Some(site) = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -521,6 +672,16 @@ fn verify_mutating_request(
             ));
         }
     }
+    Ok(())
+}
+
+fn verify_mutating_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    form_csrf: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    verify_admin_token(state, headers)?;
+    verify_same_origin_headers(headers)?;
 
     let supplied_csrf = headers
         .get("x-db2worm-csrf")
@@ -877,6 +1038,13 @@ struct DbmsConnectionView {
     id: String,
     name: String,
     engine: String,
+    engine_slug: String,
+    host: String,
+    port_input: String,
+    instance_name: String,
+    username: String,
+    password_env: String,
+    windows_auth: bool,
     endpoint: String,
     encrypt_connection: bool,
     trust_server_certificate: bool,
@@ -968,11 +1136,16 @@ struct RestoreTaskView {
     source_job_id: String,
     source_database: String,
     source_worm_subdir: String,
+    target_connection_id: String,
     target_connection_name: String,
     target_database_name: String,
     restore_mode: String,
+    relocate_data_dir: String,
+    overwrite_existing: bool,
     run_after_backup: bool,
     poll_interval_minutes: u32,
+    verify_checkdb: bool,
+    checkdb_hour_input: String,
     checkdb_hour_label: String,
     last_sync_label: String,
     covered_until_label: String,
@@ -1172,6 +1345,8 @@ struct RestoreTemplate {
     heading_chain: String,
     selected_db_url: String,
     stop_at: String,
+    has_custom_stop_at: bool,
+    default_worm_subdir: String,
     covered_until: String,
     plan_error: String,
     plan_steps: Vec<PlanStepView>,
@@ -1338,6 +1513,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/backup-jobs/run", post(run_backup_job_handler))
         .route("/restore", get(restore_handler))
         .route("/restore/tasks/save", post(save_restore_task_handler))
+        .route("/restore/tasks/toggle", post(toggle_restore_task_handler))
         .route("/restore/tasks/delete", post(delete_restore_task_handler))
         .route("/restore/tasks/run", post(run_restore_task_handler))
         .route("/restore/tasks/verify", post(verify_restore_task_handler))
@@ -1991,6 +2167,10 @@ fn render_restore_page(
         ),
     };
 
+    let has_custom_stop_at =
+        !stop_at.trim().is_empty() && !recovery_points.iter().any(|pt| pt.selected);
+    let vault_snap = SecretVault::load(&cfg.data_dir).unwrap_or_default();
+
     render_template(RestoreTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -2015,6 +2195,8 @@ fn render_restore_page(
         heading_chain: heading_chain.to_string(),
         selected_db_url: percent_encode_query_value(&selected_db),
         stop_at,
+        has_custom_stop_at,
+        default_worm_subdir: cfg.storage.subdir.clone(),
         covered_until,
         plan_error,
         plan_steps,
@@ -2027,7 +2209,7 @@ fn render_restore_page(
         is_postgres,
         has_backups,
         restore_tasks: build_restore_task_views(cfg, locale),
-        connections: build_connection_views(cfg),
+        connections: build_connection_views_with_vault(cfg, &vault_snap),
         jobs: cfg
             .jobs
             .iter()
@@ -2042,6 +2224,54 @@ fn render_restore_page(
     })
 }
 
+async fn render_restore_page_async(
+    state: Arc<AppState>,
+    cfg: DaemonConfig,
+    params: UiParams,
+    locale: Locale,
+    theme: Theme,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
+    tokio::task::spawn_blocking(move || {
+        render_restore_page(
+            &state,
+            &cfg,
+            &params,
+            locale,
+            theme,
+            status_message,
+            status_is_error,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
+}
+
+async fn render_settings_page_async(
+    cfg: DaemonConfig,
+    config_path: PathBuf,
+    csrf_token: String,
+    locale: Locale,
+    theme: Theme,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
+    tokio::task::spawn_blocking(move || {
+        render_settings_page(
+            &cfg,
+            &config_path,
+            &csrf_token,
+            locale,
+            theme,
+            status_message,
+            status_is_error,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Html(format!("Settings render error: {e}")))
+}
+
 async fn history_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2052,14 +2282,20 @@ async fn history_handler(
     let chrome = UiChrome::build(locale, theme, cfg.mode);
     let search_query = params.q.clone().unwrap_or_default();
 
-    let raw_events = state
-        .catalog
-        .lock()
-        .map(|c| {
-            c.list_audit_events(params.q.as_deref(), 200)
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+    let st_bg = Arc::clone(&state);
+    let q_bg = params.q.clone();
+    let raw_events = tokio::task::spawn_blocking(move || {
+        st_bg
+            .catalog
+            .lock()
+            .map(|c| {
+                c.list_audit_events(q_bg.as_deref(), 200)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
 
     let events: Vec<EventRowView> = raw_events
         .into_iter()
@@ -2129,15 +2365,16 @@ async fn settings_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    render_settings_page(
-        &cfg,
-        &state.config_path,
-        &state.csrf_token,
+    render_settings_page_async(
+        cfg,
+        state.config_path.clone(),
+        state.csrf_token.clone(),
         locale,
         theme,
         String::new(),
         false,
     )
+    .await
 }
 
 async fn save_settings_handler(
@@ -2482,10 +2719,25 @@ async fn save_secret_handler(
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
     let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
-    match save_secret(&cfg.data_dir, &req.key, &req.value) {
-        Ok(clean_key) => {
-            let src = secret_source(&cfg.data_dir, &clean_key);
-            let keys = list_vault_keys(&cfg.data_dir);
+    let data_dir = cfg.data_dir.clone();
+    let req_key = req.key.clone();
+    let req_val = req.value;
+    let res = tokio::task::spawn_blocking(move || {
+        let save_res = save_secret(&data_dir, &req_key, &req_val);
+        let vault = SecretVault::load(&data_dir).unwrap_or_default();
+        let keys = vault.keys();
+        match save_res {
+            Ok(clean_key) => {
+                let src = vault.source_for(&clean_key);
+                Ok((clean_key, src, keys))
+            }
+            Err(err) => Err((err.to_string(), keys)),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok((clean_key, src, keys))) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -2512,15 +2764,14 @@ async fn save_secret_handler(
             })
             .into_response()
         }
-        Err(err) => {
-            let keys = list_vault_keys(&cfg.data_dir);
+        Ok(Err((err_msg, keys))) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "secrets.save",
                     "E_VAULT_SAVE",
-                    err.to_string(),
+                    err_msg.clone(),
                 ));
             }
             Json(SecretActionResponse {
@@ -2528,11 +2779,20 @@ async fn save_secret_handler(
                 key: req.key,
                 source: "missing".to_string(),
                 vault_keys: keys,
-                summary: err.to_string(),
+                summary: err_msg,
                 operation_id: op_id.to_string(),
             })
             .into_response()
         }
+        Err(join_err) => Json(SecretActionResponse {
+            ok: false,
+            key: req.key,
+            source: "missing".to_string(),
+            vault_keys: Vec::new(),
+            summary: format!("Vault task failed: {join_err}"),
+            operation_id: op_id.to_string(),
+        })
+        .into_response(),
     }
 }
 
@@ -2547,11 +2807,25 @@ async fn delete_secret_handler(
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
     let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
-    match delete_secret(&cfg.data_dir, &req.key) {
-        Ok(removed) => {
-            let clean_key = req.key.trim().to_string();
-            let src = secret_source(&cfg.data_dir, &clean_key);
-            let keys = list_vault_keys(&cfg.data_dir);
+    let data_dir = cfg.data_dir.clone();
+    let req_key = req.key.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let canonical = validate_secret_key(&req_key);
+        let del_res = delete_secret(&data_dir, &req_key);
+        let vault = SecretVault::load(&data_dir).unwrap_or_default();
+        let keys = vault.keys();
+        match (canonical, del_res) {
+            (Ok(clean_key), Ok(removed)) => {
+                let src = vault.source_for(&clean_key);
+                Ok((clean_key, removed, src, keys))
+            }
+            (_, Err(err)) | (Err(err), _) => Err((err.to_string(), keys)),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok((clean_key, removed, src, keys))) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -2580,12 +2854,21 @@ async fn delete_secret_handler(
             })
             .into_response()
         }
-        Err(err) => Json(SecretActionResponse {
+        Ok(Err((err_msg, keys))) => Json(SecretActionResponse {
             ok: false,
             key: req.key,
             source: "missing".to_string(),
-            vault_keys: list_vault_keys(&cfg.data_dir),
-            summary: err.to_string(),
+            vault_keys: keys,
+            summary: err_msg,
+            operation_id: op_id.to_string(),
+        })
+        .into_response(),
+        Err(join_err) => Json(SecretActionResponse {
+            ok: false,
+            key: req.key,
+            source: "missing".to_string(),
+            vault_keys: Vec::new(),
+            summary: format!("Vault task failed: {join_err}"),
             operation_id: op_id.to_string(),
         })
         .into_response(),
@@ -2657,9 +2940,39 @@ async fn apply_update_handler(
         return err.into_response();
     }
     let op_id = OperationId::new();
+    // Serialize manual updates against both concurrent apply requests and active backup jobs
+    // (eliminates TOCTOU race where a scheduled backup starts mid-update, #117, #126).
+    let Ok(_update_guard) = state.update_lock.try_lock() else {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": "Another software update apply operation is already in progress.",
+            "operation_id": op_id.to_string(),
+        }))
+        .into_response();
+    };
+    let exec_lock = state.coordinator.execution_lock();
+    let Ok(_exec_guard) = exec_lock.try_lock_owned() else {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": format!(
+                "Cannot apply update while {} backup/restore job(s) are running",
+                state.coordinator.running_jobs_count().max(1)
+            ),
+            "operation_id": op_id.to_string(),
+        }))
+        .into_response();
+    };
+    let running = state.coordinator.running_jobs_count();
+    if running > 0 {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": format!("Cannot apply update while {running} backup/restore job(s) are running"),
+            "operation_id": op_id.to_string(),
+        }))
+        .into_response();
+    }
     let cfg = state.config_snapshot();
     let ch_override = req.channel.as_deref().map(UpdateChannel::parse_or_default);
-    let running = state.coordinator.running_jobs_count();
     match apply_verified_update(
         &cfg,
         &state.config_path,
@@ -2730,25 +3043,42 @@ async fn add_database_handler(
     } else {
         DatabaseEngine::MsSql
     };
-    let port = form
+    let port = match form
         .port
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u16>().ok());
+    {
+        None => None,
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                return render_settings_page_async(
+                    current,
+                    state.config_path.clone(),
+                    state.csrf_token.clone(),
+                    ui_locale,
+                    ui_theme,
+                    format!(
+                        "Rejected database target: invalid port '{raw}' (1..=65535, op={op_id})"
+                    ),
+                    true,
+                )
+                .await
+                .into_response();
+            }
+        },
+    };
     let clean_opt =
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let name_trimmed = form.name.trim().to_string();
     let host_trimmed = form.host.trim().to_string();
     let inst_clean = clean_opt(form.instance_name);
-    // Preserve hidden TOML-only fields when updating an existing DB entry (#101).
-    let prev = current.databases.iter().find(|d| {
-        d.name.eq_ignore_ascii_case(&name_trimmed)
-            && d.engine == engine
-            && d.host.eq_ignore_ascii_case(&host_trimmed)
-            && d.port == port
-            && d.instance_name == inst_clean
-    });
+    // Align lookup/replacement by unique database name matching DaemonConfig::validate() (#126).
+    let prev = current
+        .databases
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(&name_trimmed));
     let mut password_env = clean_opt(form.password_env);
     let vault_pw_raw = form.vault_password.filter(|s| !s.trim().is_empty());
     let windows_auth = engine == DatabaseEngine::MsSql
@@ -2782,23 +3112,23 @@ async fn add_database_handler(
     };
 
     let mut candidate = current.clone();
-    // Preserve same-name databases on distinct hosts/instances instead of clobbering by name alone (#14).
-    candidate.databases.retain(|d| {
-        !(d.name.eq_ignore_ascii_case(&target.name)
-            && d.engine == target.engine
-            && d.host.eq_ignore_ascii_case(&target.host)
-            && d.port == target.port
-            && d.instance_name == target.instance_name)
-    });
+    candidate
+        .databases
+        .retain(|d| !d.name.eq_ignore_ascii_case(&target.name));
     candidate.databases.push(target.clone());
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
+            let mut vault_err: Option<String> = None;
             if !windows_auth
-                && let (Some(key), Some(raw_pw)) =
-                    (password_env.as_deref(), vault_pw_raw.as_deref())
+                && let (Some(key), Some(raw_pw)) = (password_env.clone(), vault_pw_raw.clone())
             {
-                let _ = save_secret(&candidate.data_dir, key, raw_pw);
+                let dd = candidate.data_dir.clone();
+                match tokio::task::spawn_blocking(move || save_secret(&dd, &key, &raw_pw)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => vault_err = Some(e.to_string()),
+                    Err(e) => vault_err = Some(e.to_string()),
+                }
             }
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -2809,15 +3139,30 @@ async fn add_database_handler(
                     format!("Configured {:?} database '{}'", target.engine, target.name),
                 ));
             }
-            render_settings_page(
-                &candidate,
-                &state.config_path,
-                &state.csrf_token,
+            let (msg, is_err) = if let Some(ve) = vault_err {
+                (
+                    format!(
+                        "Saved database target '{}', but storing password in Secret Vault failed: {ve} (op={op_id})",
+                        target.name
+                    ),
+                    true,
+                )
+            } else {
+                (
+                    format!("Saved database target '{}' (op={op_id}).", target.name),
+                    false,
+                )
+            };
+            render_settings_page_async(
+                candidate,
+                state.config_path.clone(),
+                state.csrf_token.clone(),
                 ui_locale,
                 ui_theme,
-                format!("Saved database target '{}' (op={op_id}).", target.name),
-                false,
+                msg,
+                is_err,
             )
+            .await
             .into_response()
         }
         Err(err) => {
@@ -2917,13 +3262,10 @@ async fn bulk_add_databases_handler(
 
     let mut candidate = current.clone();
     for db_name in &names {
-        let prev = current.databases.iter().find(|d| {
-            d.name.eq_ignore_ascii_case(db_name)
-                && d.engine == engine
-                && d.host.eq_ignore_ascii_case(&host)
-                && d.port == port
-                && d.instance_name == instance_name
-        });
+        let prev = current
+            .databases
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(db_name));
         let target = DatabaseTargetConfig {
             name: db_name.clone(),
             engine,
@@ -2941,13 +3283,9 @@ async fn bulk_add_databases_handler(
             sql_compress: prev.is_some_and(|p| p.sql_compress),
             enabled: prev.is_none_or(|p| p.enabled),
         };
-        candidate.databases.retain(|d| {
-            !(d.name.eq_ignore_ascii_case(&target.name)
-                && d.engine == target.engine
-                && d.host.eq_ignore_ascii_case(&target.host)
-                && d.port == target.port
-                && d.instance_name == target.instance_name)
-        });
+        candidate
+            .databases
+            .retain(|d| !d.name.eq_ignore_ascii_case(&target.name));
         candidate.databases.push(target);
     }
 
@@ -3226,7 +3564,8 @@ async fn test_storage_connection_handler(
                 .clone()
                 .unwrap_or_else(|| "storage".to_string())
         };
-        let summary = match test_cfg.locale {
+        let (ui_locale, _) = resolve_ui_prefs(&test_cfg, &headers, None);
+        let summary = match ui_locale {
             Locale::En => format!(
                 "Connection verified: {target_label} / {} ({entry_count} item(s) visible, network gate OK).",
                 clean_base
@@ -3389,6 +3728,7 @@ async fn test_smtp_handler(
         reminder_hours: cfg.notify.reminder_hours,
         allow_insecure_local_urls: cfg.notify.allow_insecure_local_urls,
     };
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
     let send_res: Result<String, String> = async {
         let notifier = Notifier::new(notify_cfg).map_err(|e| e.to_string())?;
         let report = notifier
@@ -3404,7 +3744,7 @@ async fn test_smtp_handler(
             })
             .await;
         if report.all_succeeded() {
-            Ok(match cfg.locale {
+            Ok(match ui_locale {
                 Locale::De => format!(
                     "SMTP-Test-E-Mail erfolgreich über {host}:{port} an {} gesendet.",
                     to.join(", ")
@@ -3737,7 +4077,8 @@ async fn test_database_connection_handler(
                     info.data_size_bytes / (1024 * 1024)
                 ));
             }
-            let summary = match cfg.locale {
+            let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+            let summary = match ui_locale {
                 Locale::En => format!(
                     "MS SQL connection verified ({}, {} database(s) visible).",
                     conn.host,
@@ -3795,7 +4136,8 @@ async fn test_database_connection_handler(
                             found.size_bytes / (1024 * 1024)
                         ));
                     }
-                    let summary = match cfg.locale {
+                    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+                    let summary = match ui_locale {
                         Locale::En => format!(
                             "PostgreSQL connection verified ({}:{port}, {} database(s) visible).",
                             conn.host,
@@ -4098,25 +4440,61 @@ async fn backup_now_action_handler(
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
-    // Spawn on the daemon-owned JobCoordinator so closing the browser tab NEVER aborts the job (#61)!
-    let op_id = state.coordinator.spawn_action(Arc::clone(&state), action);
-    let has_dbs = cfg.databases.iter().any(|d| d.enabled);
-    let msg = if has_dbs {
-        format!("Backup started in background (op={op_id}). Track live progress at /jobs/{op_id}.")
+    let enabled_dbs = cfg.databases.iter().any(|d| d.enabled);
+    let enabled_jobs: Vec<String> = cfg
+        .jobs
+        .iter()
+        .filter(|j| j.enabled)
+        .map(|j| j.id.clone())
+        .collect();
+    // Dispatch enabled [[jobs]] AND/OR legacy [[databases]] via JobCoordinator so Section 6 works
+    // for modern multi-server jobs and closing the browser tab never aborts an active run (#61, #126).
+    let mut op_ids = Vec::new();
+    for job_id in &enabled_jobs {
+        op_ids.push(
+            state
+                .coordinator
+                .spawn_named_job(Arc::clone(&state), job_id.clone(), action)
+                .to_string(),
+        );
+    }
+    if enabled_dbs || enabled_jobs.is_empty() {
+        op_ids.push(
+            state
+                .coordinator
+                .spawn_action(Arc::clone(&state), action)
+                .to_string(),
+        );
+    }
+    let has_targets = enabled_dbs || !enabled_jobs.is_empty();
+    let first_op = op_ids.first().cloned().unwrap_or_default();
+    let msg = if has_targets {
+        if op_ids.len() == 1 {
+            format!(
+                "Backup started in background (op={first_op}). Track live progress at /jobs/{first_op}."
+            )
+        } else {
+            format!(
+                "{} backup job(s) started in background (ops={}). Track live progress at /jobs/{first_op}.",
+                op_ids.len(),
+                op_ids.join(", ")
+            )
+        }
     } else {
         format!(
-            "Backup dispatched in background (op={op_id}, status: /jobs/{op_id}) — Warning: No enabled databases configured."
+            "Backup dispatched in background (op={first_op}, status: /jobs/{first_op}) — Warning: No enabled databases or backup jobs configured."
         )
     };
-    render_settings_page(
-        &cfg,
-        &state.config_path,
-        &state.csrf_token,
+    render_settings_page_async(
+        cfg,
+        state.config_path.clone(),
+        state.csrf_token.clone(),
         ui_locale,
         ui_theme,
         msg,
-        !has_dbs,
+        !has_targets,
     )
+    .await
     .into_response()
 }
 
@@ -4131,28 +4509,63 @@ async fn restore_test_action_handler(
     }
     let cfg = state.config_snapshot();
     let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
-    let op_id = state
-        .coordinator
-        .spawn_action(Arc::clone(&state), ScheduledAction::RestoreTest);
-    let has_dbs = cfg.databases.iter().any(|d| d.enabled);
-    let msg = if has_dbs {
-        format!(
-            "Restore test started in background (op={op_id}). Track live progress at /jobs/{op_id}."
-        )
+    let enabled_dbs = cfg.databases.iter().any(|d| d.enabled);
+    let enabled_jobs: Vec<String> = cfg
+        .jobs
+        .iter()
+        .filter(|j| j.enabled)
+        .map(|j| j.id.clone())
+        .collect();
+    let mut op_ids = Vec::new();
+    for job_id in &enabled_jobs {
+        op_ids.push(
+            state
+                .coordinator
+                .spawn_named_job(
+                    Arc::clone(&state),
+                    job_id.clone(),
+                    ScheduledAction::RestoreTest,
+                )
+                .to_string(),
+        );
+    }
+    if enabled_dbs || enabled_jobs.is_empty() {
+        op_ids.push(
+            state
+                .coordinator
+                .spawn_action(Arc::clone(&state), ScheduledAction::RestoreTest)
+                .to_string(),
+        );
+    }
+    let has_targets = enabled_dbs || !enabled_jobs.is_empty();
+    let first_op = op_ids.first().cloned().unwrap_or_default();
+    let msg = if has_targets {
+        if op_ids.len() == 1 {
+            format!(
+                "Restore test started in background (op={first_op}). Track live progress at /jobs/{first_op}."
+            )
+        } else {
+            format!(
+                "{} restore test(s) started in background (ops={}). Track live progress at /jobs/{first_op}.",
+                op_ids.len(),
+                op_ids.join(", ")
+            )
+        }
     } else {
         format!(
-            "Restore test dispatched in background (op={op_id}, status: /jobs/{op_id}) — Warning: No enabled databases configured."
+            "Restore test dispatched in background (op={first_op}, status: /jobs/{first_op}) — Warning: No enabled databases or backup jobs configured."
         )
     };
-    render_settings_page(
-        &cfg,
-        &state.config_path,
-        &state.csrf_token,
+    render_settings_page_async(
+        cfg,
+        state.config_path.clone(),
+        state.csrf_token.clone(),
         ui_locale,
         ui_theme,
         msg,
-        !has_dbs,
+        !has_targets,
     )
+    .await
     .into_response()
 }
 
@@ -4434,196 +4847,222 @@ async fn cutover_action_handler(
         .into_response();
     }
 
-    // Serialize cutover backups against background scheduler/manual jobs (#99).
-    let exec_lock = state.coordinator.execution_lock();
-    let _exec_guard = exec_lock.lock().await;
+    // Dispatch Guided 3-Step Cutover (Option B) onto the daemon-owned JobCoordinator so:
+    // - Closing the browser tab never aborts a multi-GB FULL/LOG cutover,
+    // - `running_count` and `execution_lock` protect against shutdown & concurrent updates,
+    // - Named `[[jobs]]` run with `allow_cutover_override = true` in Test mode (#126).
+    let cutover_op_id = state.coordinator.spawn_serialized_task(
+        Arc::clone(&state),
+        ScheduledAction::FullRegular,
+        "cutover:option_b".to_string(),
+        move |bg_state, bg_op_id| async move {
+            let snap = bg_state.config_snapshot();
+            let bg_enabled_dbs: Vec<_> = snap.databases.iter().filter(|d| d.enabled).collect();
+            let bg_enabled_jobs: Vec<_> = snap.jobs.iter().filter(|j| j.enabled).collect();
+            let mut full_succeeded = Vec::new();
+            let mut full_failed = Vec::new();
+            let opts = JobExecutionOptions {
+                operation_id: Some(bg_op_id),
+                ..JobExecutionOptions::default()
+            };
 
-    // Step 2 (#7): Execute a real regular (non-COPY_ONLY) FULL backup for EVERY enabled legacy DB AND Backup Job!
-    let mut full_succeeded = Vec::new();
-    let mut full_failed = Vec::new();
-    if !enabled_dbs.is_empty() {
-        let s = execute_scheduled_action_with_options(
-            &current,
-            &state.catalog,
-            ScheduledAction::FullRegular,
-            true,
-        )
-        .await;
-        full_succeeded.extend(s.succeeded_dbs);
-        full_failed.extend(s.failed_dbs);
-    }
-    for job in &enabled_jobs {
-        let s = execute_named_backup_job(
-            &current,
-            &state.catalog,
-            &job.id,
-            ScheduledAction::FullRegular,
-        )
-        .await;
-        full_succeeded.extend(s.succeeded_dbs);
-        full_failed.extend(s.failed_dbs);
-    }
-    let full_ok = full_failed.is_empty() && !full_succeeded.is_empty();
-    if let Err(err) = sm.on_regular_full_result(full_ok) {
-        let detail = full_failed
-            .iter()
-            .map(|(db, e)| format!("{db}: {e}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        let msg = format!("{err} ({detail}, op={op_id})");
-        {
-            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = cat.record_audit_event(&AuditEvent::failure(
-                op_id,
-                "cutover.rollback",
-                "E_CUTOVER_FULL_FAILED",
-                msg.clone(),
-            ));
-        }
-        return render_settings_page(
-            &current,
-            &state.config_path,
-            &state.csrf_token,
-            ui_locale,
-            ui_theme,
-            msg,
-            true,
-        )
-        .into_response();
-    }
-
-    // Step 3 (#7): For MS SQL sources (legacy DBs OR multi-server Backup Jobs), verify the first connected LOG backup.
-    let has_legacy_mssql = enabled_dbs
-        .iter()
-        .any(|d| d.engine == DatabaseEngine::MsSql);
-    let mssql_jobs: Vec<_> = enabled_jobs
-        .iter()
-        .filter(|j| {
-            j.schedule.log_enabled
-                && current
-                    .connections
+            if !bg_enabled_dbs.is_empty() {
+                let s = execute_scheduled_action_with_job_options(
+                    &snap,
+                    &bg_state.catalog,
+                    ScheduledAction::FullRegular,
+                    true,
+                    &opts,
+                )
+                .await;
+                full_succeeded.extend(s.succeeded_dbs);
+                full_failed.extend(s.failed_dbs);
+            }
+            for job in &bg_enabled_jobs {
+                let s = execute_named_backup_job_with_options(
+                    &snap,
+                    &bg_state.catalog,
+                    &job.id,
+                    ScheduledAction::FullRegular,
+                    bg_op_id,
+                    true,
+                )
+                .await;
+                full_succeeded.extend(s.succeeded_dbs);
+                full_failed.extend(s.failed_dbs);
+            }
+            let full_ok = full_failed.is_empty() && !full_succeeded.is_empty();
+            if let Err(err) = sm.on_regular_full_result(full_ok) {
+                let detail = full_failed
                     .iter()
-                    .find(|c| c.id.eq_ignore_ascii_case(&j.connection_id))
-                    .is_some_and(|c| c.engine == DatabaseEngine::MsSql)
-        })
-        .collect();
-    let log_ok = if has_legacy_mssql || !mssql_jobs.is_empty() {
-        let mut log_succeeded = Vec::new();
-        let mut log_failed = Vec::new();
-        if has_legacy_mssql {
-            let s = execute_scheduled_action_with_options(
-                &current,
-                &state.catalog,
-                ScheduledAction::Log,
-                true,
-            )
-            .await;
-            log_succeeded.extend(s.succeeded_dbs);
-            log_failed.extend(s.failed_dbs);
-        }
-        for job in &mssql_jobs {
-            let s =
-                execute_named_backup_job(&current, &state.catalog, &job.id, ScheduledAction::Log)
-                    .await;
-            log_succeeded.extend(s.succeeded_dbs);
-            log_failed.extend(s.failed_dbs);
-        }
-        if !log_failed.is_empty() || log_succeeded.is_empty() {
-            let detail = log_failed
-                .iter()
-                .map(|(db, e)| format!("{db}: {e}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            let _ = sm.on_first_log_result(false);
-            let msg = format!(
-                "Cutover failed during first LOG backup — automatically rolled back to Test mode ({detail}, op={op_id})"
-            );
-            {
-                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = cat.record_audit_event(&AuditEvent::failure(
-                    op_id,
-                    "cutover.rollback",
-                    "E_CUTOVER_LOG_FAILED",
-                    msg.clone(),
-                ));
+                    .map(|(db, e)| format!("{db}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let msg = format!("{err} ({detail}, op={bg_op_id})");
+                if let Ok(cat) = bg_state.catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        bg_op_id,
+                        "cutover.rollback",
+                        "E_CUTOVER_FULL_FAILED",
+                        msg,
+                    ));
+                }
+                return ActionRunSummary {
+                    operation_id: bg_op_id,
+                    action: ScheduledAction::FullRegular,
+                    succeeded_dbs: full_succeeded,
+                    failed_dbs: if full_failed.is_empty() {
+                        vec![("cutover".to_string(), err.to_string())]
+                    } else {
+                        full_failed
+                    },
+                    preflight_warnings: Vec::new(),
+                    alert_decision: "cutover_full_rollback".to_string(),
+                    dead_man_pinged: false,
+                };
             }
-            return render_settings_page(
-                &current,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                msg,
-                true,
-            )
-            .into_response();
-        }
-        true
-    } else {
-        true
-    };
-    if let Err(err) = sm.on_first_log_result(log_ok) {
-        return render_settings_page(
-            &current,
-            &state.config_path,
-            &state.csrf_token,
-            ui_locale,
-            ui_theme,
-            format!("{err} (op={op_id})"),
-            true,
-        )
-        .into_response();
-    }
 
-    // Re-read fresh config under `config_write_lock` so concurrent settings edits are never overwritten (#99).
-    let _cfg_guard = state.config_write_lock.lock().await;
-    let mut fresh_candidate = state.config_snapshot();
-    fresh_candidate.mode = sm.operating_mode();
-    match save_config_async(fresh_candidate.clone(), state.config_path.clone()).await {
-        Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh_candidate.clone();
-            {
-                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = cat.record_audit_event(&AuditEvent::success(
-                    op_id,
-                    "cutover.activated",
-                    "Production mode activated after verified regular FULL and first LOG cutover",
-                ));
+            let has_legacy_mssql = bg_enabled_dbs
+                .iter()
+                .any(|d| d.engine == DatabaseEngine::MsSql);
+            let mssql_jobs: Vec<_> = bg_enabled_jobs
+                .iter()
+                .filter(|j| {
+                    j.schedule.log_enabled
+                        && snap
+                            .connections
+                            .iter()
+                            .find(|c| c.id.eq_ignore_ascii_case(&j.connection_id))
+                            .is_some_and(|c| c.engine == DatabaseEngine::MsSql)
+                })
+                .collect();
+            let mut log_failed = Vec::new();
+            let log_ok = if has_legacy_mssql || !mssql_jobs.is_empty() {
+                let mut log_succeeded = Vec::new();
+                if has_legacy_mssql {
+                    let s = execute_scheduled_action_with_job_options(
+                        &snap,
+                        &bg_state.catalog,
+                        ScheduledAction::Log,
+                        true,
+                        &opts,
+                    )
+                    .await;
+                    log_succeeded.extend(s.succeeded_dbs);
+                    log_failed.extend(s.failed_dbs);
+                }
+                for job in &mssql_jobs {
+                    let s = execute_named_backup_job_with_options(
+                        &snap,
+                        &bg_state.catalog,
+                        &job.id,
+                        ScheduledAction::Log,
+                        bg_op_id,
+                        true,
+                    )
+                    .await;
+                    log_succeeded.extend(s.succeeded_dbs);
+                    log_failed.extend(s.failed_dbs);
+                }
+                log_failed.is_empty() && !log_succeeded.is_empty()
+            } else {
+                true
+            };
+            if let Err(err) = sm.on_first_log_result(log_ok) {
+                let detail = log_failed
+                    .iter()
+                    .map(|(db, e)| format!("{db}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let msg = format!("{err} ({detail}, op={bg_op_id})");
+                if let Ok(cat) = bg_state.catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        bg_op_id,
+                        "cutover.rollback",
+                        "E_CUTOVER_LOG_FAILED",
+                        msg,
+                    ));
+                }
+                return ActionRunSummary {
+                    operation_id: bg_op_id,
+                    action: ScheduledAction::Log,
+                    succeeded_dbs: full_succeeded,
+                    failed_dbs: if log_failed.is_empty() {
+                        vec![("cutover".to_string(), err.to_string())]
+                    } else {
+                        log_failed
+                    },
+                    preflight_warnings: Vec::new(),
+                    alert_decision: "cutover_log_rollback".to_string(),
+                    dead_man_pinged: false,
+                };
             }
-            render_settings_page(
-                &fresh_candidate,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                format!("Production mode activated cleanly (op={op_id})."),
-                false,
-            )
-            .into_response()
-        }
-        Err(err) => {
-            {
-                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = cat.record_audit_event(&AuditEvent::failure(
-                    op_id,
-                    "cutover.blocked",
-                    "E_CUTOVER_CONFIG",
-                    err.to_string(),
-                ));
+
+            let _cfg_guard = bg_state.config_write_lock.lock().await;
+            let mut fresh_candidate = bg_state.config_snapshot();
+            fresh_candidate.mode = sm.operating_mode();
+            match save_config_async(fresh_candidate.clone(), bg_state.config_path.clone()).await {
+                Ok(()) => {
+                    *bg_state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh_candidate;
+                    if let Ok(cat) = bg_state.catalog.lock() {
+                        let _ = cat.record_audit_event(&AuditEvent::success(
+                            bg_op_id,
+                            "cutover.activated",
+                            "Production mode activated after verified regular FULL and first LOG cutover",
+                        ));
+                    }
+                    ActionRunSummary {
+                        operation_id: bg_op_id,
+                        action: ScheduledAction::FullRegular,
+                        succeeded_dbs: full_succeeded,
+                        failed_dbs: Vec::new(),
+                        preflight_warnings: Vec::new(),
+                        alert_decision: "cutover_activated".to_string(),
+                        dead_man_pinged: false,
+                    }
+                }
+                Err(err) => {
+                    if let Ok(cat) = bg_state.catalog.lock() {
+                        let _ = cat.record_audit_event(&AuditEvent::failure(
+                            bg_op_id,
+                            "cutover.blocked",
+                            "E_CUTOVER_CONFIG",
+                            err.to_string(),
+                        ));
+                    }
+                    ActionRunSummary {
+                        operation_id: bg_op_id,
+                        action: ScheduledAction::FullRegular,
+                        succeeded_dbs: full_succeeded,
+                        failed_dbs: vec![("config".to_string(), err.to_string())],
+                        preflight_warnings: Vec::new(),
+                        alert_decision: "cutover_config_failed".to_string(),
+                        dead_man_pinged: false,
+                    }
+                }
             }
-            let latest = state.config_snapshot();
-            render_settings_page(
-                &latest,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                format!("Cutover blocked: {err} (op={op_id})"),
-                true,
-            )
-            .into_response()
-        }
-    }
+        },
+    );
+
+    let msg = match ui_locale {
+        Locale::De => format!(
+            "Geführte 3-Schritt-Umstellung (reguläres FULL + erstes LOG) im Hintergrund gestartet (op={cutover_op_id}). Status unter /jobs/{cutover_op_id} oder Verlauf."
+        ),
+        Locale::En => format!(
+            "Guided 3-step cutover (regular FULL + first LOG) started in background (op={cutover_op_id}). Track live progress at /jobs/{cutover_op_id} or History."
+        ),
+    };
+    render_settings_page_async(
+        current,
+        state.config_path.clone(),
+        state.csrf_token.clone(),
+        ui_locale,
+        ui_theme,
+        msg,
+        false,
+    )
+    .await
+    .into_response()
 }
 
 async fn reconstruct_action_handler(
@@ -4635,89 +5074,125 @@ async fn reconstruct_action_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
         return err.into_response();
     }
-    let op_id = OperationId::new();
     let cfg = state.config_snapshot();
     let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
-    let smb_pw = resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
 
-    let result: Result<usize, String> = async {
-        check_network_gate(&cfg).await.map_err(|e| e.to_string())?;
-        let backend = open_configured_storage(&cfg, smb_pw.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
-        let timelines_res = reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir)
-            .await
-            .map_err(|e| e.to_string());
-        let _ = backend.close().await;
-        let timelines = timelines_res?;
-        let root = normalize_rel_path(&cfg.storage.subdir).map_err(|e| e.to_string())?;
-        let target_id = cfg.storage.target_id.clone();
-        let st_bg = Arc::clone(&state);
-        // Commit all reconstructed manifests in ONE SQLite transaction off Tokio worker threads (#104).
-        let imported = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-            let mut items = Vec::new();
-            for tl in &timelines {
-                let db_dir = join_rel(&root, &sanitize_identifier(&tl.database_name));
-                for m in &tl.manifests {
-                    let tier_dir = join_rel(&db_dir, m.backup_kind.as_str());
-                    let rel = join_rel(&tier_dir, &m.archive_file_name);
-                    items.push((rel, m));
+    // Run catalog reconstruction on the daemon-owned JobCoordinator so browser disconnects never
+    // abort NAS scans and errors are redacted before logging (#119, #126).
+    let recon_op_id = state.coordinator.spawn_serialized_task(
+        Arc::clone(&state),
+        ScheduledAction::RestoreTest,
+        "catalog:reconstruct".to_string(),
+        move |bg_state, bg_op_id| async move {
+            let bg_cfg = bg_state.config_snapshot();
+            let smb_pw = resolve_secret(&bg_cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+            let result: Result<usize, String> = async {
+                check_network_gate(&bg_cfg)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let backend = open_configured_storage(&bg_cfg, smb_pw.as_ref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let diag_res = reconstruct_all_timelines_with_diagnostics(
+                    backend.as_ref(),
+                    &bg_cfg.storage.subdir,
+                )
+                .await
+                .map_err(|e| e.to_string());
+                let _ = backend.close().await;
+                let diag = diag_res?;
+                let root = normalize_rel_path(&bg_cfg.storage.subdir).map_err(|e| e.to_string())?;
+                let target_id = bg_cfg.storage.target_id.clone();
+                let st_bg = Arc::clone(&bg_state);
+                let imported = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                    let mut items = Vec::new();
+                    for tl in &diag.timelines {
+                        let fallback_db_dir =
+                            join_rel(&root, &sanitize_identifier(&tl.database_name));
+                        for m in &tl.manifests {
+                            let rel = if let Some(dir) = tl.manifest_dirs.get(&m.backup_id) {
+                                join_rel(dir, &m.archive_file_name)
+                            } else {
+                                let tier_dir = join_rel(&fallback_db_dir, m.backup_kind.as_str());
+                                join_rel(&tier_dir, &m.archive_file_name)
+                            };
+                            items.push((rel, m));
+                        }
+                    }
+                    let batch: Vec<(&str, &str, &db2worm_core::BackupManifest)> = items
+                        .iter()
+                        .map(|(rel, m)| (target_id.as_str(), rel.as_str(), *m))
+                        .collect();
+                    let cat = st_bg.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                    let count = cat
+                        .record_backups_batch(&batch)
+                        .map_err(|e| e.to_string())?;
+                    let _ = cat.record_audit_event(&AuditEvent::success(
+                        bg_op_id,
+                        "catalog.reconstruct",
+                        format!("Reconstructed {count} backup manifest(s) from NAS"),
+                    ));
+                    Ok(count)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                Ok(imported)
+            }
+            .await;
+
+            match result {
+                Ok(count) => ActionRunSummary {
+                    operation_id: bg_op_id,
+                    action: ScheduledAction::RestoreTest,
+                    succeeded_dbs: vec![format!("reconstructed:{count}")],
+                    failed_dbs: Vec::new(),
+                    preflight_warnings: Vec::new(),
+                    alert_decision: "catalog_reconstructed".to_string(),
+                    dead_man_pinged: false,
+                },
+                Err(raw_err) => {
+                    let safe_err = redact_secret(&raw_err, smb_pw.as_ref());
+                    if let Ok(cat) = bg_state.catalog.lock() {
+                        let _ = cat.record_audit_event(&AuditEvent::failure(
+                            bg_op_id,
+                            "catalog.reconstruct",
+                            "E_CATALOG_RECONSTRUCT",
+                            safe_err.clone(),
+                        ));
+                    }
+                    ActionRunSummary {
+                        operation_id: bg_op_id,
+                        action: ScheduledAction::RestoreTest,
+                        succeeded_dbs: Vec::new(),
+                        failed_dbs: vec![("catalog".to_string(), safe_err)],
+                        preflight_warnings: Vec::new(),
+                        alert_decision: "catalog_reconstruct_failed".to_string(),
+                        dead_man_pinged: false,
+                    }
                 }
             }
-            let batch: Vec<(&str, &str, &db2worm_core::BackupManifest)> = items
-                .iter()
-                .map(|(rel, m)| (target_id.as_str(), rel.as_str(), *m))
-                .collect();
-            let cat = st_bg.catalog.lock().unwrap_or_else(|p| p.into_inner());
-            let count = cat
-                .record_backups_batch(&batch)
-                .map_err(|e| e.to_string())?;
-            let _ = cat.record_audit_event(&AuditEvent::success(
-                op_id,
-                "catalog.reconstruct",
-                format!("Reconstructed {count} backup manifest(s) from NAS"),
-            ));
-            Ok(count)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        Ok(imported)
-    }
-    .await;
+        },
+    );
 
-    match result {
-        Ok(count) => render_settings_page(
-            &cfg,
-            &state.config_path,
-            &state.csrf_token,
-            ui_locale,
-            ui_theme,
-            format!("Catalog reconstructed from NAS: {count} backup(s) imported (op={op_id})."),
-            false,
-        )
-        .into_response(),
-        Err(err) => {
-            {
-                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = cat.record_audit_event(&AuditEvent::failure(
-                    op_id,
-                    "catalog.reconstruct",
-                    "E_CATALOG_RECONSTRUCT",
-                    err.clone(),
-                ));
-            }
-            render_settings_page(
-                &cfg,
-                &state.config_path,
-                &state.csrf_token,
-                ui_locale,
-                ui_theme,
-                format!("Catalog reconstruction failed: {err} (op={op_id})"),
-                true,
-            )
-            .into_response()
-        }
-    }
+    let msg = match ui_locale {
+        Locale::De => format!(
+            "Katalog-Rekonstruktion vom NAS im Hintergrund gestartet (op={recon_op_id}). Status unter /jobs/{recon_op_id} oder Verlauf."
+        ),
+        Locale::En => format!(
+            "Catalog reconstruction from NAS started in background (op={recon_op_id}). Track progress at /jobs/{recon_op_id} or History."
+        ),
+    };
+    render_settings_page_async(
+        cfg,
+        state.config_path.clone(),
+        state.csrf_token.clone(),
+        ui_locale,
+        ui_theme,
+        msg,
+        false,
+    )
+    .await
+    .into_response()
 }
 
 async fn worm_probe_action_handler(
@@ -4764,43 +5239,66 @@ async fn worm_probe_action_handler(
             .assess(cfg.locale)
             .recommended_autolock_secs
             .unwrap_or(0);
+        let probe_key = format!(
+            "{}::{}",
+            cfg.storage.target_id.trim().to_ascii_lowercase(),
+            cfg.storage.subdir.trim().to_ascii_lowercase()
+        );
         let pending_grace = if grace_secs > 0
             && cfg.storage.local_path.is_none()
             && clamped == WormProtectionLevel::Standard
         {
-            let bg_cfg = cfg.clone();
-            let bg_state = Arc::clone(&state);
-            let bg_pw = smb_pw.clone();
-            tokio::spawn(async move {
-                if let Ok(bg_backend) = open_configured_storage(&bg_cfg, bg_pw.as_ref()).await {
-                    let delayed_res = run_worm_probe(
-                        bg_backend.as_ref(),
-                        &bg_cfg.storage.subdir,
-                        Duration::from_secs(grace_secs),
-                    )
-                    .await;
-                    let _ = bg_backend.close().await;
-                    if let Ok(delayed) = delayed_res {
-                        let delayed_level = bg_cfg
-                            .storage
-                            .vendor_profile
-                            .clamp_level(delayed.detected_level);
-                        save_observed_worm_level(
-                            &bg_cfg.data_dir,
-                            &bg_cfg.storage.target_id,
-                            delayed_level,
-                        );
-                        let cat = bg_state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-                        let _ = cat.record_audit_event(&AuditEvent::success(
-                            OperationId::new(),
-                            "storage.worm_probe_delayed",
-                            format!(
-                                "Delayed WORM probe ({grace_secs}s grace) observed: {delayed_level:?}"
-                            ),
-                        ));
+            let inserted = state
+                .active_worm_probes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(probe_key.clone());
+            if inserted {
+                let bg_cfg = cfg.clone();
+                let bg_state = Arc::clone(&state);
+                let bg_pw = smb_pw.clone();
+                let probes_arc = Arc::clone(&state.active_worm_probes);
+                tokio::spawn(async move {
+                    struct ProbeKeyGuard(Arc<Mutex<HashSet<String>>>, String);
+                    impl Drop for ProbeKeyGuard {
+                        fn drop(&mut self) {
+                            self.0
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&self.1);
+                        }
                     }
-                }
-            });
+                    let _probe_guard = ProbeKeyGuard(probes_arc, probe_key);
+                    if let Ok(bg_backend) = open_configured_storage(&bg_cfg, bg_pw.as_ref()).await {
+                        let delayed_res = run_worm_probe(
+                            bg_backend.as_ref(),
+                            &bg_cfg.storage.subdir,
+                            Duration::from_secs(grace_secs),
+                        )
+                        .await;
+                        let _ = bg_backend.close().await;
+                        if let Ok(delayed) = delayed_res {
+                            let delayed_level = bg_cfg
+                                .storage
+                                .vendor_profile
+                                .clamp_level(delayed.detected_level);
+                            save_observed_worm_level(
+                                &bg_cfg.data_dir,
+                                &bg_cfg.storage.target_id,
+                                delayed_level,
+                            );
+                            let cat = bg_state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = cat.record_audit_event(&AuditEvent::success(
+                                OperationId::new(),
+                                "storage.worm_probe_delayed",
+                                format!(
+                                    "Delayed WORM probe ({grace_secs}s grace) observed: {delayed_level:?}"
+                                ),
+                            ));
+                        }
+                    }
+                });
+            }
             Some(grace_secs)
         } else {
             None
@@ -4956,6 +5454,11 @@ async fn test_upload_action_handler(
 
 fn redact_config_for_preview(cfg: &DaemonConfig) -> String {
     let mut redacted = cfg.clone();
+    redacted.storage.s3_endpoint = redacted
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .map(redact_url_for_log);
     redacted.notify.webhook_urls = redacted
         .notify
         .webhook_urls
@@ -4967,6 +5470,9 @@ fn redact_config_for_preview(cfg: &DaemonConfig) -> String {
         .dead_man_switch_url
         .as_deref()
         .map(redact_url_for_log);
+    if let Some(ref mut smtp) = redacted.notify.smtp {
+        smtp.password = None;
+    }
     for job in &mut redacted.jobs {
         job.notifications.dead_man_switch_url = job
             .notifications
@@ -5047,6 +5553,9 @@ fn render_settings_page(
         ),
     };
 
+    // Single-load SecretVault snapshot per settings render (eliminates ~21x redundant AES-GCM disk decrypts, #126).
+    let vault_snap = SecretVault::load(&cfg.data_dir).unwrap_or_default();
+
     let configured_databases: Vec<ConfiguredDbView> = cfg
         .databases
         .iter()
@@ -5065,7 +5574,7 @@ fn render_settings_page(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("DB2WORM_DB_PASSWORD");
-                secret_source(&cfg.data_dir, env_name).is_configured()
+                vault_snap.source_for(env_name).is_configured()
             };
             let auth = if d.windows_auth {
                 "Windows Integrated (SSPI)".to_string()
@@ -5101,7 +5610,7 @@ fn render_settings_page(
     }
     .to_string();
 
-    let smb_src = secret_source(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+    let smb_src = vault_snap.source_for("DB2WORM_SMB_PASSWORD");
     let smb_password_env_set = smb_src.is_configured();
     let s3_ak_env = cfg
         .storage
@@ -5115,12 +5624,12 @@ fn render_settings_page(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("DB2WORM_S3_SECRET_KEY");
-    let s3_ak_src = secret_source(&cfg.data_dir, s3_ak_env);
-    let s3_sk_src = secret_source(&cfg.data_dir, s3_sk_env);
+    let s3_ak_src = vault_snap.source_for(s3_ak_env);
+    let s3_sk_src = vault_snap.source_for(s3_sk_env);
     let s3_keys_env_set = s3_ak_src.is_configured() && s3_sk_src.is_configured();
-    let seven_zip_src = secret_source(&cfg.data_dir, "DB2WORM_7Z_PASSWORD");
+    let seven_zip_src = vault_snap.source_for("DB2WORM_7Z_PASSWORD");
     let seven_zip_password_env_set = seven_zip_src.is_configured();
-    let vault_keys = list_vault_keys(&cfg.data_dir);
+    let vault_keys = vault_snap.keys();
     let vault_file_display = vault_file_path(&cfg.data_dir).display().to_string();
     let has_enabled_targets =
         cfg.databases.iter().any(|d| d.enabled) || cfg.jobs.iter().any(|j| j.enabled);
@@ -5179,7 +5688,7 @@ fn render_settings_page(
         OperatingMode::Production => "production",
     };
 
-    let smtp_src = secret_source(&cfg.data_dir, "DB2WORM_SMTP_PASSWORD");
+    let smtp_src = vault_snap.source_for("DB2WORM_SMTP_PASSWORD");
     let smtp_password_env_set = smtp_src.is_configured();
     let smtp = cfg.notify.smtp.as_ref();
     let cfg_smtp_tls_mode = match smtp.map(|s| s.tls_mode).unwrap_or_default() {
@@ -5225,7 +5734,7 @@ fn render_settings_page(
         btn_test_upload: btn_test_upload.to_string(),
         btn_cutover: btn_cutover.to_string(),
         configured_databases,
-        connections: build_connection_views(cfg),
+        connections: build_connection_views_with_vault(cfg, &vault_snap),
         status_message,
         status_is_error,
         active_storage_type,
@@ -5363,9 +5872,8 @@ async fn export_config_toml(State(state): State<Arc<AppState>>, headers: HeaderM
         return err.into_response();
     }
     let cfg = state.config_snapshot();
-    let body = cfg
-        .to_pretty_toml()
-        .unwrap_or_else(|e| format!("# error: {e}"));
+    // Always redact webhook URLs, Dead-Man's-Switch tokens, and URL userinfo on export (#119).
+    let body = redact_config_for_preview(&cfg);
     (
         [
             (header::CONTENT_TYPE, "application/toml; charset=utf-8"),
@@ -5386,11 +5894,16 @@ async fn export_restore_tests_json(
     if let Err(err) = verify_admin_token(&state, &headers) {
         return err.into_response();
     }
-    let tests = {
-        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-        cat.list_restore_tests(1_000).unwrap_or_default()
-    };
-    let body = serde_json::to_string_pretty(&tests).unwrap_or_else(|_| "[]".to_string());
+    let st = Arc::clone(&state);
+    let body = tokio::task::spawn_blocking(move || {
+        let tests = {
+            let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            cat.list_restore_tests(1_000).unwrap_or_default()
+        };
+        serde_json::to_string_pretty(&tests).unwrap_or_else(|_| "[]".to_string())
+    })
+    .await
+    .unwrap_or_else(|_| "[]".to_string());
     (
         [
             (header::CONTENT_TYPE, "application/json; charset=utf-8"),
@@ -5443,6 +5956,14 @@ fn parse_vendor_profile(raw: &str) -> NasVendorProfile {
 }
 
 fn build_connection_views(cfg: &DaemonConfig) -> Vec<DbmsConnectionView> {
+    let vault = SecretVault::load(&cfg.data_dir).unwrap_or_default();
+    build_connection_views_with_vault(cfg, &vault)
+}
+
+fn build_connection_views_with_vault(
+    cfg: &DaemonConfig,
+    vault: &SecretVault,
+) -> Vec<DbmsConnectionView> {
     cfg.connections
         .iter()
         .map(|c| {
@@ -5460,7 +5981,7 @@ fn build_connection_views(cfg: &DaemonConfig) -> Vec<DbmsConnectionView> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("DB2WORM_DB_PASSWORD");
-                secret_source(&cfg.data_dir, env_name).is_configured()
+                vault.source_for(env_name).is_configured()
             };
             let auth = if c.windows_auth {
                 "Windows SSPI".to_string()
@@ -5471,10 +5992,22 @@ fn build_connection_views(cfg: &DaemonConfig) -> Vec<DbmsConnectionView> {
                     c.password_env.as_deref().unwrap_or("DB2WORM_DB_PASSWORD")
                 )
             };
+            let engine_slug = match c.engine {
+                DatabaseEngine::MsSql => "mssql",
+                DatabaseEngine::PostgreSql => "postgresql",
+            }
+            .to_string();
             DbmsConnectionView {
                 id: c.id.clone(),
                 name: c.name.clone(),
                 engine: format!("{:?}", c.engine),
+                engine_slug,
+                host: c.host.clone(),
+                port_input: c.port.map(|p| p.to_string()).unwrap_or_default(),
+                instance_name: c.instance_name.clone().unwrap_or_default(),
+                username: c.username.clone().unwrap_or_default(),
+                password_env: c.password_env.clone().unwrap_or_default(),
+                windows_auth: c.windows_auth,
                 endpoint,
                 encrypt_connection: c.encrypt_connection,
                 trust_server_certificate: c.trust_server_certificate,
@@ -5749,9 +6282,14 @@ fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTa
                 fmt_opt_time(entries.iter().filter_map(|e| e.last_sync_utc).max());
             let covered_until_label =
                 fmt_opt_time(entries.iter().filter_map(|e| e.covered_until_utc).min());
+            let total_entries = entries.len();
+            let passed_count = entries
+                .iter()
+                .filter(|e| e.last_checkdb_passed == Some(true))
+                .count();
             let any_checkdb_failed = entries.iter().any(|e| e.last_checkdb_passed == Some(false));
-            let any_checkdb_passed = entries.iter().any(|e| e.last_checkdb_passed == Some(true));
-            let last_checkdb_time = entries.iter().filter_map(|e| e.last_checkdb_utc).max();
+            let all_checkdb_passed = total_entries > 0 && passed_count == total_entries;
+            let last_checkdb_time = entries.iter().filter_map(|e| e.last_checkdb_utc).min();
             let (last_checkdb_badge_class, last_checkdb_label) = if any_checkdb_failed {
                 (
                     "badge-err".to_string(),
@@ -5764,10 +6302,18 @@ fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTa
                         }
                     },
                 )
-            } else if any_checkdb_passed {
+            } else if all_checkdb_passed {
                 (
                     "badge-ok".to_string(),
                     format!("CHECKDB OK ({})", fmt_opt_time(last_checkdb_time)),
+                )
+            } else if passed_count > 0 {
+                (
+                    "badge-warn".to_string(),
+                    match locale {
+                        Locale::De => format!("CHECKDB TEILWEISE ({passed_count}/{total_entries})"),
+                        Locale::En => format!("CHECKDB PARTIAL ({passed_count}/{total_entries})"),
+                    },
                 )
             } else {
                 (
@@ -5780,10 +6326,14 @@ fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTa
             };
             let last_error = entries
                 .iter()
-                .filter_map(|e| e.last_error.as_deref())
-                .next()
-                .unwrap_or_default()
-                .to_string();
+                .filter_map(|e| {
+                    e.last_error
+                        .as_deref()
+                        .map(|err| format!("[{}] {err}", e.target_database))
+                })
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" | ");
 
             RestoreTaskView {
                 id: t.id.clone(),
@@ -5792,11 +6342,23 @@ fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTa
                 source_job_id: t.source_job_id.clone().unwrap_or_default(),
                 source_database: t.source_database.clone(),
                 source_worm_subdir: t.source_worm_subdir.clone(),
+                target_connection_id: t.target_connection_id.clone(),
                 target_connection_name: conn_name,
                 target_database_name: t.target_database_name.clone().unwrap_or_default(),
                 restore_mode: mode,
+                relocate_data_dir: t
+                    .relocate_data_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                overwrite_existing: t.overwrite_existing,
                 run_after_backup: t.run_after_backup,
                 poll_interval_minutes: t.poll_interval_minutes,
+                verify_checkdb: t.verify_checkdb,
+                checkdb_hour_input: t
+                    .checkdb_hour_utc
+                    .map(|h| h.to_string())
+                    .unwrap_or_default(),
                 checkdb_hour_label,
                 last_sync_label,
                 covered_until_label,
@@ -5864,8 +6426,10 @@ fn render_backup_jobs_page_with_draft(
     } else {
         (default_job, false)
     };
-    let archive_pw_set =
-        secret_source(&cfg.data_dir, &editing_job.compression.password_env).is_configured();
+    let vault_snap = SecretVault::load(&cfg.data_dir).unwrap_or_default();
+    let archive_pw_set = vault_snap
+        .source_for(&editing_job.compression.password_env)
+        .is_configured();
 
     render_template(BackupJobsTemplate {
         is_de: locale == Locale::De,
@@ -5890,7 +6454,7 @@ fn render_backup_jobs_page_with_draft(
         status_message,
         status_is_error,
         jobs: build_job_summary_views(cfg, locale),
-        connections: build_connection_views(cfg),
+        connections: build_connection_views_with_vault(cfg, &vault_snap),
         editing: build_job_editor_view(&editing_job),
         show_editor,
         smtp_configured: cfg.notify.smtp.is_some(),
@@ -5940,15 +6504,36 @@ async fn save_backup_job_handler(
             .as_deref()
             .is_some_and(|v| v == "true" || v == "on" || v == "1")
     };
-    let get_u32 = |k: &str, default: u32| -> u32 {
-        get_s(k)
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(default)
+    let mut numeric_err: Option<String> = None;
+    let parse_u32_field = |k: &str, default: u32, err_slot: &mut Option<String>| -> u32 {
+        match get_s(k) {
+            None => default,
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    if err_slot.is_none() {
+                        *err_slot =
+                            Some(format!("Invalid integer for '{k}': '{raw}' (op={op_id})"));
+                    }
+                    default
+                }
+            },
+        }
     };
-    let get_u64 = |k: &str, default: u64| -> u64 {
-        get_s(k)
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(default)
+    let parse_u64_field = |k: &str, default: u64, err_slot: &mut Option<String>| -> u64 {
+        match get_s(k) {
+            None => default,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    if err_slot.is_none() {
+                        *err_slot =
+                            Some(format!("Invalid integer for '{k}': '{raw}' (op={op_id})"));
+                    }
+                    default
+                }
+            },
+        }
     };
 
     let name = get_s("name").unwrap_or_else(|| "Backup Job".to_string());
@@ -5975,17 +6560,42 @@ async fn save_backup_job_handler(
         }
     }
 
-    let run_weekdays: Vec<u32> = extract_all_urlencoded_fields(&body, "run_weekdays")
-        .into_iter()
-        .filter_map(|s| s.trim().parse::<u32>().ok())
-        .collect();
-    let days_of_month: Vec<u32> = get_s("days_of_month_csv")
-        .map(|raw| {
-            raw.split([',', ' ', ';'])
-                .filter_map(|p| p.trim().parse::<u32>().ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut run_weekdays = Vec::new();
+    for raw in extract_all_urlencoded_fields(&body, "run_weekdays") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(w) => run_weekdays.push(w),
+            Err(_) => {
+                if numeric_err.is_none() {
+                    numeric_err = Some(format!(
+                        "Invalid weekday value '{trimmed}' (expected 1..=7, op={op_id})"
+                    ));
+                }
+            }
+        }
+    }
+    let mut days_of_month = Vec::new();
+    if let Some(raw) = get_s("days_of_month_csv") {
+        for part in raw.split([',', ' ', ';']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.parse::<u32>() {
+                Ok(d) => days_of_month.push(d),
+                Err(_) => {
+                    if numeric_err.is_none() {
+                        numeric_err = Some(format!(
+                            "Invalid day-of-month value '{trimmed}' (expected 1..=31, op={op_id})"
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     let (first_full_start_utc, first_full_err) = match get_s("first_full_start_iso") {
         Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
@@ -6008,6 +6618,21 @@ async fn save_backup_job_handler(
         None => (Vec::new(), None),
     };
 
+    let split_volume_mb = match get_s("split_volume_mb") {
+        None => None,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                if numeric_err.is_none() {
+                    numeric_err = Some(format!(
+                        "Invalid integer for 'split_volume_mb': '{raw}' (op={op_id})"
+                    ));
+                }
+                None
+            }
+        },
+    };
+
     let job = BackupJobConfig {
         id: id.clone(),
         name: name.clone(),
@@ -6021,25 +6646,29 @@ async fn save_backup_job_handler(
         show_system_databases: get_b("show_system_databases"),
         destination_label: get_s("destination_label").unwrap_or_else(|| "primary-nas".to_string()),
         schedule: JobScheduleConfig {
-            full_interval_hours: get_u32("full_interval_hours", 24),
-            full_hour_utc: get_u32("full_hour_utc", 1),
-            full_minute_utc: get_u32("full_minute_utc", 5),
+            full_interval_hours: parse_u32_field("full_interval_hours", 24, &mut numeric_err),
+            full_hour_utc: parse_u32_field("full_hour_utc", 1, &mut numeric_err),
+            full_minute_utc: parse_u32_field("full_minute_utc", 5, &mut numeric_err),
             diff_enabled: get_b("diff_enabled"),
-            diff_interval_hours: get_u32("diff_interval_hours", 4),
-            diff_start_hour_utc: get_u32("diff_start_hour_utc", 5),
-            diff_end_hour_utc: get_u32("diff_end_hour_utc", 21),
-            diff_minute_utc: get_u32("diff_minute_utc", 5),
+            diff_interval_hours: parse_u32_field("diff_interval_hours", 4, &mut numeric_err),
+            diff_start_hour_utc: parse_u32_field("diff_start_hour_utc", 5, &mut numeric_err),
+            diff_end_hour_utc: parse_u32_field("diff_end_hour_utc", 21, &mut numeric_err),
+            diff_minute_utc: parse_u32_field("diff_minute_utc", 5, &mut numeric_err),
             log_enabled: get_b("log_enabled"),
-            log_interval_minutes: get_u32("log_interval_minutes", 10),
-            log_offset_minute: get_u32("log_offset_minute", 5),
+            log_interval_minutes: parse_u32_field("log_interval_minutes", 10, &mut numeric_err),
+            log_offset_minute: parse_u32_field("log_offset_minute", 5, &mut numeric_err),
             run_weekdays,
             days_of_month,
             first_full_start_utc,
             run_missed_backups: get_b("run_missed_backups"),
             restore_test_enabled: get_b("restore_test_enabled"),
-            restore_test_weekday: get_u32("restore_test_weekday", 7),
-            restore_test_hour_utc: get_u32("restore_test_hour_utc", 6),
-            restore_test_minute_utc: get_u32("restore_test_minute_utc", 5),
+            restore_test_weekday: parse_u32_field("restore_test_weekday", 7, &mut numeric_err),
+            restore_test_hour_utc: parse_u32_field("restore_test_hour_utc", 6, &mut numeric_err),
+            restore_test_minute_utc: parse_u32_field(
+                "restore_test_minute_utc",
+                5,
+                &mut numeric_err,
+            ),
         },
         compression: CompressionOptions {
             format: match get_s("archive_format").as_deref() {
@@ -6047,14 +6676,14 @@ async fn save_backup_job_handler(
                 Some("none") => ArchiveFormat::None,
                 _ => ArchiveFormat::SevenZip,
             },
-            level: get_u32("compression_level", 3).min(255) as u8,
+            level: parse_u32_field("compression_level", 3, &mut numeric_err).min(255) as u8,
             priority: match get_s("compression_priority").as_deref() {
                 Some("low") => CompressionPriority::Low,
                 Some("normal") => CompressionPriority::Normal,
                 Some("high") => CompressionPriority::High,
                 _ => CompressionPriority::BelowNormal,
             },
-            split_volume_mb: get_s("split_volume_mb").and_then(|s| s.parse::<u64>().ok()),
+            split_volume_mb,
             filename_template: get_s("filename_template")
                 .unwrap_or_else(|| "{db}_{kind}_{timestamp}".to_string()),
             custom_7z_switches,
@@ -6068,7 +6697,7 @@ async fn save_backup_job_handler(
             after_backup_sql: get_s("after_backup_sql"),
             before_backup_script: get_s("before_backup_script"),
             after_backup_script: get_s("after_backup_script"),
-            timeout_secs: get_u64("script_timeout_secs", 300),
+            timeout_secs: parse_u64_field("script_timeout_secs", 300, &mut numeric_err),
         },
         options: JobOptionsConfig {
             temp_staging_dir: get_s("temp_staging_dir").map(PathBuf::from),
@@ -6127,7 +6756,7 @@ async fn save_backup_job_handler(
         .into_response();
     }
 
-    if let Some(err) = first_full_err.or(switches_err) {
+    if let Some(err) = numeric_err.or(first_full_err).or(switches_err) {
         return render_backup_jobs_page_with_draft(
             &current,
             &state.csrf_token,
@@ -6374,16 +7003,51 @@ async fn save_server_and_smtp_handler(
         candidate.server.timezone = tz;
     }
     candidate.server.health_check_enabled = get_b("health_check_enabled");
-    if let Some(min_gb) = get_s("min_free_disk_gb").and_then(|s| s.parse::<u64>().ok()) {
-        candidate.server.min_free_disk_gb = min_gb;
+    if let Some(raw_min) = get_s("min_free_disk_gb") {
+        match raw_min.parse::<u64>() {
+            Ok(min_gb) => candidate.server.min_free_disk_gb = min_gb,
+            Err(_) => {
+                return render_settings_page_async(
+                    current,
+                    state.config_path.clone(),
+                    state.csrf_token.clone(),
+                    ui_locale,
+                    ui_theme,
+                    format!(
+                        "Rejected server/SMTP settings: invalid min_free_disk_gb '{raw_min}' (op={op_id})"
+                    ),
+                    true,
+                )
+                .await
+                .into_response();
+            }
+        }
     }
     candidate.server.alert_on_server_down = get_b("alert_on_server_down");
     candidate.server.alert_on_db_health_error = get_b("alert_on_db_health_error");
 
     if let Some(smtp_host) = get_s("smtp_host") {
-        let port = get_s("smtp_port")
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(587);
+        let port = match get_s("smtp_port") {
+            None => 587,
+            Some(raw) => match raw.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    return render_settings_page_async(
+                        current,
+                        state.config_path.clone(),
+                        state.csrf_token.clone(),
+                        ui_locale,
+                        ui_theme,
+                        format!(
+                            "Rejected server/SMTP settings: invalid smtp_port '{raw}' (1..=65535, op={op_id})"
+                        ),
+                        true,
+                    )
+                    .await
+                    .into_response();
+                }
+            },
+        };
         let to: Vec<String> = get_s("smtp_to")
             .map(|raw| {
                 raw.split([',', ';', '\n'])
@@ -6515,12 +7179,33 @@ async fn save_connection_handler(
     if !windows_auth && vault_pw_raw.is_some() && password_env.is_none() {
         password_env = Some(derive_db_secret_key(&id));
     }
+    let port = match get_s("port") {
+        None => None,
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                return render_settings_page_async(
+                    current,
+                    state.config_path.clone(),
+                    state.csrf_token.clone(),
+                    ui_locale,
+                    ui_theme,
+                    format!(
+                        "Rejected DBMS connection: invalid port '{raw}' (1..=65535, op={op_id})"
+                    ),
+                    true,
+                )
+                .await
+                .into_response();
+            }
+        },
+    };
     let conn = DbmsConnectionConfig {
         id: id.clone(),
         name: name.clone(),
         engine,
         host: get_s("host").unwrap_or_else(|| "127.0.0.1".to_string()),
-        port: get_s("port").and_then(|s| s.parse::<u16>().ok()),
+        port,
         instance_name: get_s("instance_name"),
         windows_auth,
         username: get_s("username"),
@@ -6544,11 +7229,16 @@ async fn save_connection_handler(
 
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
+            let mut vault_err: Option<String> = None;
             if !windows_auth
-                && let (Some(key), Some(raw_pw)) =
-                    (password_env.as_deref(), vault_pw_raw.as_deref())
+                && let (Some(key), Some(raw_pw)) = (password_env.clone(), vault_pw_raw.clone())
             {
-                let _ = save_secret(&candidate.data_dir, key, raw_pw);
+                let dd = candidate.data_dir.clone();
+                match tokio::task::spawn_blocking(move || save_secret(&dd, &key, &raw_pw)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => vault_err = Some(e.to_string()),
+                    Err(e) => vault_err = Some(e.to_string()),
+                }
             }
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -6559,19 +7249,37 @@ async fn save_connection_handler(
                     format!("Saved DBMS connection '{name}' (id={id})"),
                 ));
             }
-            let msg = match ui_locale {
-                Locale::De => format!("DBMS-Verbindung '{name}' gespeichert (op={op_id})."),
-                Locale::En => format!("Saved DBMS connection '{name}' (op={op_id})."),
+            let (msg, is_err) = if let Some(ve) = vault_err {
+                (
+                    match ui_locale {
+                        Locale::De => format!(
+                            "DBMS-Verbindung '{name}' gespeichert, aber Tresor-Speicherung des Passworts fehlgeschlagen: {ve} (op={op_id})"
+                        ),
+                        Locale::En => format!(
+                            "Saved DBMS connection '{name}', but storing password in Secret Vault failed: {ve} (op={op_id})"
+                        ),
+                    },
+                    true,
+                )
+            } else {
+                (
+                    match ui_locale {
+                        Locale::De => format!("DBMS-Verbindung '{name}' gespeichert (op={op_id})."),
+                        Locale::En => format!("Saved DBMS connection '{name}' (op={op_id})."),
+                    },
+                    false,
+                )
             };
-            render_settings_page(
-                &candidate,
-                &state.config_path,
-                &state.csrf_token,
+            render_settings_page_async(
+                candidate,
+                state.config_path.clone(),
+                state.csrf_token.clone(),
                 ui_locale,
                 ui_theme,
                 msg,
-                false,
+                is_err,
             )
+            .await
             .into_response()
         }
         Err(err) => render_settings_page(
@@ -6642,6 +7350,7 @@ async fn remove_connection_handler(
 
 async fn save_restore_task_handler(
     State(state): State<Arc<AppState>>,
+    Query(params): Query<UiParams>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -6652,7 +7361,7 @@ async fn save_restore_task_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let get_s = |k: &str| {
         extract_urlencoded_field(&body, k)
             .map(|s| s.trim().to_string())
@@ -6673,17 +7382,18 @@ async fn save_restore_task_handler(
             .iter()
             .any(|t| t.id.eq_ignore_ascii_case(&id))
     {
-        return render_restore_page(
-            &state,
-            &current,
-            &UiParams::default(),
+        return render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
             ui_locale,
             ui_theme,
             format!(
-                "Rejected restore task: a task with id '{id}' already exists. Delete it first or choose a distinct name (op={op_id})."
+                "Rejected restore task: a task with id '{id}' already exists. Edit it or choose a distinct name (op={op_id})."
             ),
             true,
         )
+        .await
         .into_response();
     }
     let checkdb_hour_utc = match get_s("checkdb_hour_utc") {
@@ -6691,10 +7401,10 @@ async fn save_restore_task_handler(
         Some(raw) => match raw.parse::<u32>() {
             Ok(h) => Some(h),
             Err(_) => {
-                return render_restore_page(
-                    &state,
-                    &current,
-                    &UiParams::default(),
+                return render_restore_page_async(
+                    Arc::clone(&state),
+                    current,
+                    UiParams::default(),
                     ui_locale,
                     ui_theme,
                     format!(
@@ -6702,6 +7412,28 @@ async fn save_restore_task_handler(
                     ),
                     true,
                 )
+                .await
+                .into_response();
+            }
+        },
+    };
+    let poll_interval_minutes = match get_s("poll_interval_minutes") {
+        None => 0,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(m) => m,
+            Err(_) => {
+                return render_restore_page_async(
+                    Arc::clone(&state),
+                    current,
+                    UiParams::default(),
+                    ui_locale,
+                    ui_theme,
+                    format!(
+                        "Rejected restore task: poll_interval_minutes must be a non-negative integer (op={op_id})."
+                    ),
+                    true,
+                )
+                .await
                 .into_response();
             }
         },
@@ -6724,9 +7456,7 @@ async fn save_restore_task_handler(
         relocate_data_dir: get_s("relocate_data_dir").map(PathBuf::from),
         overwrite_existing: get_b("overwrite_existing"),
         run_after_backup: get_b("run_after_backup"),
-        poll_interval_minutes: get_s("poll_interval_minutes")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0),
+        poll_interval_minutes,
         verify_checkdb: get_b("verify_checkdb"),
         checkdb_hour_utc,
     };
@@ -6736,6 +7466,11 @@ async fn save_restore_task_handler(
         .retain(|t| !t.id.eq_ignore_ascii_case(&id));
     candidate.restore_tasks.push(task);
 
+    let redirect_loc = format!(
+        "/restore?lang={}&theme={}#section-standby",
+        ui_locale.code(),
+        ui_theme.as_str()
+    );
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
@@ -6747,27 +7482,25 @@ async fn save_restore_task_handler(
                     format!("Saved standby restore task '{name}' (id={id})"),
                 ));
             }
-            (
-                StatusCode::SEE_OTHER,
-                [(header::LOCATION, "/restore#section-standby")],
-            )
-                .into_response()
+            (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
         }
-        Err(err) => render_restore_page(
-            &state,
-            &current,
-            &UiParams::default(),
+        Err(err) => render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Rejected restore task: {err} (op={op_id})"),
             true,
         )
+        .await
         .into_response(),
     }
 }
 
-async fn delete_restore_task_handler(
+async fn toggle_restore_task_handler(
     State(state): State<Arc<AppState>>,
+    Query(params): Query<UiParams>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -6779,11 +7512,82 @@ async fn delete_restore_task_handler(
     let op_id = OperationId::new();
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
+    let mut candidate = current.clone();
+    let Some(task) = candidate
+        .restore_tasks
+        .iter_mut()
+        .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
+    else {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Standby restore task '{id}' not found (op={op_id})."),
+            true,
+        )
+        .await
+        .into_response();
+    };
+    task.enabled = !task.enabled;
+    let new_enabled = task.enabled;
+    let redirect_loc = format!(
+        "/restore?lang={}&theme={}#section-standby",
+        ui_locale.code(),
+        ui_theme.as_str()
+    );
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate;
+            if let Ok(cat) = state.catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "restore_tasks.toggle",
+                    format!("Toggled standby restore task '{id}' enabled={new_enabled}"),
+                ));
+            }
+            (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
+        }
+        Err(err) => render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Failed to update restore task '{id}': {err} (op={op_id})"),
+            true,
+        )
+        .await
+        .into_response(),
+    }
+}
+
+async fn delete_restore_task_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<UiParams>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let current = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let mut candidate = current.clone();
     candidate
         .restore_tasks
         .retain(|t| !t.id.eq_ignore_ascii_case(id.trim()));
+    let redirect_loc = format!(
+        "/restore?lang={}&theme={}#section-standby",
+        ui_locale.code(),
+        ui_theme.as_str()
+    );
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate;
@@ -6793,21 +7597,18 @@ async fn delete_restore_task_handler(
                 "restore_tasks.delete",
                 format!("Deleted standby restore task '{id}'"),
             ));
-            (
-                StatusCode::SEE_OTHER,
-                [(header::LOCATION, "/restore#section-standby")],
-            )
-                .into_response()
+            (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
         }
-        Err(err) => render_restore_page(
-            &state,
-            &current,
-            &UiParams::default(),
+        Err(err) => render_restore_page_async(
+            Arc::clone(&state),
+            current,
+            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Failed to delete restore task '{id}': {err} (op={op_id})"),
             true,
         )
+        .await
         .into_response(),
     }
 }
@@ -6847,15 +7648,16 @@ async fn dispatch_restore_task_action(
         .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
         .cloned()
     else {
-        return render_restore_page(
-            &state,
-            &cfg,
-            &UiParams::default(),
+        return render_restore_page_async(
+            Arc::clone(&state),
+            cfg,
+            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Standby restore task '{id}' not found."),
             true,
         )
+        .await
         .into_response();
     };
     let op_id =
@@ -6880,15 +7682,16 @@ async fn dispatch_restore_task_action(
             task.name
         ),
     };
-    render_restore_page(
-        &state,
-        &cfg,
-        &UiParams::default(),
+    render_restore_page_async(
+        Arc::clone(&state),
+        cfg,
+        UiParams::default(),
         ui_locale,
         ui_theme,
         msg,
         false,
     )
+    .await
     .into_response()
 }
 
@@ -6921,50 +7724,132 @@ async fn promote_restore_task_handler(
                 "Emergency Failover cancelled: check the confirmation box before promoting the warm-standby database ONLINE (op={op_id})."
             ),
         };
-        return render_restore_page(
-            &state,
-            &cfg,
-            &UiParams::default(),
+        return render_restore_page_async(
+            Arc::clone(&state),
+            cfg,
+            UiParams::default(),
             ui_locale,
             ui_theme,
             msg,
             true,
         )
+        .await
         .into_response();
     }
 
-    let summary =
-        promote_standby_mirror_task(&cfg, &state.catalog, &id, target_db.as_deref(), op_id).await;
-    let is_err = !summary.failed_dbs.is_empty();
-    let msg = if is_err {
-        let errs = summary
-            .failed_dbs
-            .iter()
-            .map(|(db, e)| format!("[{db}] {e}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        format!("Failover promote failed (op={op_id}): {errs}")
-    } else {
-        match ui_locale {
-            Locale::De => format!(
-                "Notfall-Failover abgeschlossen — folgende Datenbank(en) sind jetzt ONLINE (WITH RECOVERY): {} (op={op_id}).",
-                summary.promoted_dbs.join(", ")
-            ),
-            Locale::En => format!(
-                "Emergency Failover completed — database(s) promoted ONLINE (WITH RECOVERY): {} (op={op_id}).",
-                summary.promoted_dbs.join(", ")
-            ),
-        }
+    if !cfg
+        .restore_tasks
+        .iter()
+        .any(|t| t.id.eq_ignore_ascii_case(id.trim()))
+    {
+        return render_restore_page_async(
+            Arc::clone(&state),
+            cfg,
+            UiParams::default(),
+            ui_locale,
+            ui_theme,
+            format!("Standby restore task '{id}' not found (op={op_id})."),
+            true,
+        )
+        .await
+        .into_response();
+    }
+
+    // Dispatch Emergency Failover promote onto JobCoordinator so tab close never interrupts
+    // WITH RECOVERY, execution_lock prevents races with sync polls, and task.enabled is
+    // automatically disabled upon successful promotion (#113, #126).
+    let task_id_bg = id.clone();
+    let target_db_bg = target_db.clone();
+    let promo_op_id = state.coordinator.spawn_serialized_task(
+        Arc::clone(&state),
+        ScheduledAction::RestoreTest,
+        format!("promote:{}", id.trim().to_ascii_lowercase()),
+        move |bg_state, bg_op_id| async move {
+            let snap = bg_state.config_snapshot();
+            let summary = promote_standby_mirror_task(
+                &snap,
+                &bg_state.catalog,
+                &task_id_bg,
+                target_db_bg.as_deref(),
+                bg_op_id,
+            )
+            .await;
+
+            // Auto-disable task.enabled = false under config_write_lock when all databases in the
+            // task have been promoted so scheduled standby syncs cannot resume against production (#113).
+            if summary.failed_dbs.is_empty() && !summary.promoted_dbs.is_empty() {
+                let sb_state = StandbyStateStore::load(&snap.data_dir);
+                let task_entries = sb_state.entries_for_task(&task_id_bg);
+                let should_disable = target_db_bg.is_none()
+                    || (!task_entries.is_empty()
+                        && task_entries.iter().all(|e| e.promoted_at_utc.is_some()));
+                if should_disable {
+                    let _cfg_guard = bg_state.config_write_lock.lock().await;
+                    let mut fresh = bg_state.config_snapshot();
+                    if let Some(t) = fresh
+                        .restore_tasks
+                        .iter_mut()
+                        .find(|t| t.id.eq_ignore_ascii_case(task_id_bg.trim()))
+                        && t.enabled
+                    {
+                        t.enabled = false;
+                        if save_config_async(fresh.clone(), bg_state.config_path.clone())
+                            .await
+                            .is_ok()
+                        {
+                            *bg_state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh;
+                            if let Ok(cat) = bg_state.catalog.lock() {
+                                let _ = cat.record_audit_event(&AuditEvent::success(
+                                    bg_op_id,
+                                    "restore_tasks.promoted_disabled",
+                                    format!(
+                                        "Automatically disabled standby task '{}' after failover promotion",
+                                        task_id_bg
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let failed_empty = summary.failed_dbs.is_empty();
+            ActionRunSummary {
+                operation_id: bg_op_id,
+                action: ScheduledAction::RestoreTest,
+                succeeded_dbs: summary.promoted_dbs,
+                failed_dbs: summary.failed_dbs,
+                preflight_warnings: Vec::new(),
+                alert_decision: if failed_empty {
+                    "standby_promoted".to_string()
+                } else {
+                    "standby_promote_failed".to_string()
+                },
+                dead_man_pinged: false,
+            }
+        },
+    );
+
+    let msg = match ui_locale {
+        Locale::De => format!(
+            "Notfall-Failover (WITH RECOVERY) für '{}' im Hintergrund gestartet (op={promo_op_id}). Status unter /jobs/{promo_op_id} oder Verlauf.",
+            id
+        ),
+        Locale::En => format!(
+            "Emergency Failover (WITH RECOVERY) for '{}' started in background (op={promo_op_id}). Track progress at /jobs/{promo_op_id} or History.",
+            id
+        ),
     };
-    render_restore_page(
-        &state,
-        &cfg,
-        &UiParams::default(),
+    render_restore_page_async(
+        Arc::clone(&state),
+        cfg,
+        UiParams::default(),
         ui_locale,
         ui_theme,
         msg,
-        is_err,
+        false,
     )
+    .await
     .into_response()
 }
 
@@ -6982,6 +7867,7 @@ async fn preview_restore_task_handler(
         .restore_tasks
         .iter()
         .find(|t| t.id.eq_ignore_ascii_case(req.task_id.trim()))
+        .cloned()
     else {
         return Json(PreviewRestoreTaskResponse {
             ok: false,
@@ -6995,6 +7881,7 @@ async fn preview_restore_task_handler(
         .connections
         .iter()
         .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+        .cloned()
     else {
         return Json(PreviewRestoreTaskResponse {
             ok: false,
@@ -7007,19 +7894,71 @@ async fn preview_restore_task_handler(
         })
         .into_response();
     };
-    let manifests: Vec<_> = state
-        .catalog
-        .lock()
-        .map(|c| {
-            c.list_backups(None, usize::MAX)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| r.manifest)
-                .collect()
-        })
-        .unwrap_or_default();
 
-    match build_standby_restore_plan(task, target_conn, &manifests) {
+    // Prefer live WORM manifest scan so dedicated Warm-Standby Server B (empty SQLite) works
+    // identically to Server A; fall back to local catalog (offloaded via spawn_blocking) if needed (#126).
+    let subdir = if task.source_worm_subdir.trim().is_empty() {
+        cfg.storage.subdir.clone()
+    } else {
+        task.source_worm_subdir.clone()
+    };
+    let smb_pw = resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+    let mut manifests: Vec<db2worm_core::BackupManifest> = Vec::new();
+    let mut worm_err: Option<String> = None;
+    match check_network_gate(&cfg).await {
+        Ok(_) => match open_configured_storage(&cfg, smb_pw.as_ref()).await {
+            Ok(backend) => {
+                match reconstruct_all_timelines(backend.as_ref(), &subdir).await {
+                    Ok(timelines) => {
+                        for tl in timelines {
+                            manifests.extend(tl.manifests);
+                        }
+                    }
+                    Err(err) => {
+                        worm_err = Some(redact_secret(&err.to_string(), smb_pw.as_ref()));
+                    }
+                }
+                let _ = backend.close().await;
+            }
+            Err(err) => {
+                worm_err = Some(redact_secret(&err.to_string(), smb_pw.as_ref()));
+            }
+        },
+        Err(err) => {
+            worm_err = Some(err.to_string());
+        }
+    }
+    if manifests.is_empty() {
+        let st_bg = Arc::clone(&state);
+        manifests = tokio::task::spawn_blocking(move || {
+            st_bg
+                .catalog
+                .lock()
+                .map(|c| {
+                    c.list_backups(None, usize::MAX)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| r.manifest)
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+    }
+    if manifests.is_empty()
+        && let Some(err_msg) = worm_err
+    {
+        return Json(PreviewRestoreTaskResponse {
+            ok: false,
+            plan: None,
+            error: Some(format!("WORM scan failed: {err_msg}")),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+
+    match build_standby_restore_plan(&task, &target_conn, &manifests) {
         Ok(plan) => {
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());

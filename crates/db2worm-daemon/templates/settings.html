@@ -174,6 +174,19 @@
           </td>
           <td class="cell-nowrap">
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm"
+                data-conn-id="{{ c.id }}"
+                data-conn-name="{{ c.name }}"
+                data-conn-engine="{{ c.engine_slug }}"
+                data-conn-host="{{ c.host }}"
+                data-conn-port="{{ c.port_input }}"
+                data-conn-instance="{{ c.instance_name }}"
+                data-conn-user="{{ c.username }}"
+                data-conn-pw-env="{{ c.password_env }}"
+                data-conn-win-auth="{% if c.windows_auth %}1{% else %}0{% endif %}"
+                data-conn-encrypt="{% if c.encrypt_connection %}1{% else %}0{% endif %}"
+                data-conn-trust="{% if c.trust_server_certificate %}1{% else %}0{% endif %}"
+                onclick="editSavedConnection(this)">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</button>
               <button type="button" class="btn btn-secondary btn-sm" data-conn-id="{{ c.id }}" data-conn-name="{{ c.name }}" onclick="testSavedConnection(this)">{% if is_de %}Testen{% else %}Test{% endif %}</button>
               <form method="post" action="/settings/connections/remove" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
@@ -191,9 +204,13 @@
   {% endif %}
 
   <div class="sub-panel">
-    <div class="sub-panel-title"><span>{% if is_de %}Neue DBMS-Verbindung hinzufügen / bearbeiten{% else %}Add / Update DBMS Connection{% endif %}</span></div>
-    <form id="conn-editor-form" method="post" action="/settings/connections/save" onreset="setTimeout(toggleConnEngineFields, 0)">
+    <div class="sub-panel-title">
+      <span>{% if is_de %}Neue DBMS-Verbindung hinzufügen / bearbeiten{% else %}Add / Update DBMS Connection{% endif %}</span>
+      <span id="conn-editing-badge" class="badge badge-warn hidden"></span>
+    </div>
+    <form id="conn-editor-form" method="post" action="/settings/connections/save" onreset="clearConnEditor(); setTimeout(toggleConnEngineFields, 0)">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" id="conn_editing_id" name="editing_id" value="" />
       <div class="field-grid-3">
         <div class="field">
           <label class="field-label" for="conn_name">{% if is_de %}Verbindungsname{% else %}Connection Name{% endif %}</label>
@@ -379,9 +396,7 @@
           <input id="storage_smb_password_once" type="password" autocomplete="new-password" placeholder="{% if smb_password_env_set %}{% if is_de %}Bereits hinterlegt — neues Passwort zum Überschreiben eingeben{% else %}Already configured — enter a new password to rotate{% endif %}{% else %}{% if is_de %}NAS / SMB-Passwort eingeben…{% else %}Enter NAS / SMB password…{% endif %}{% endif %}" oninput="syncSmbTestPw(this.value)" />
           <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="storage_smb_password_once" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
           <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="DB2WORM_SMB_PASSWORD" data-input-id="storage_smb_password_once" data-result-id="smb-vault-result" data-badge-id="badge-secret-smb">{% if is_de %}Passwort sicher speichern{% else %}Save to Vault{% endif %}</button>
-          {% if smb_secret_source == "vault" %}
-          <button type="button" class="btn-danger btn-sm js-delete-vault-secret" data-secret-key="DB2WORM_SMB_PASSWORD" data-result-id="smb-vault-result" data-badge-id="badge-secret-smb">{% if is_de %}Löschen{% else %}Remove{% endif %}</button>
-          {% endif %}
+          <button type="button" id="btn-remove-smb-vault" class="btn-danger btn-sm js-delete-vault-secret{% if smb_secret_source != "vault" %} hidden{% endif %}" data-secret-key="DB2WORM_SMB_PASSWORD" data-result-id="smb-vault-result" data-badge-id="badge-secret-smb">{% if is_de %}Löschen{% else %}Remove{% endif %}</button>
         </div>
         <div id="smb-vault-result" class="inline-result" role="status" aria-live="polite"></div>
       </div>
@@ -425,14 +440,14 @@
       <div class="vault-inline-box">
         <div class="field-grid-2">
           <div class="field">
-            <label class="field-label" for="vault_s3_ak">{{ s3_ak_env }} ({{ s3_ak_source }})</label>
+            <label class="field-label" for="vault_s3_ak">{{ s3_ak_env }} (<span id="label-s3-ak-src">{{ s3_ak_source }}</span>)</label>
             <div class="pw-input-row">
               <input id="vault_s3_ak" type="password" autocomplete="new-password" placeholder="Access Key ID…" />
               <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="{{ s3_ak_env }}" data-input-id="vault_s3_ak" data-result-id="s3-vault-result" data-badge-id="badge-secret-s3">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
             </div>
           </div>
           <div class="field">
-            <label class="field-label" for="vault_s3_sk">{{ s3_sk_env }} ({{ s3_sk_source }})</label>
+            <label class="field-label" for="vault_s3_sk">{{ s3_sk_env }} (<span id="label-s3-sk-src">{{ s3_sk_source }}</span>)</label>
             <div class="pw-input-row">
               <input id="vault_s3_sk" type="password" autocomplete="new-password" placeholder="Secret Access Key…" />
               <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="{{ s3_sk_env }}" data-input-id="vault_s3_sk" data-result-id="s3-vault-result" data-badge-id="badge-secret-s3">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
@@ -1248,6 +1263,11 @@
 <script>
   const CSRF_TOKEN = "{{ csrf_token }}";
   const IS_DE = {% if is_de %}true{% else %}false{% endif %};
+  const S3_AK_ENV = "{{ s3_ak_env }}";
+  const S3_SK_ENV = "{{ s3_sk_env }}";
+  let S3_AK_SRC = "{{ s3_ak_source }}";
+  let S3_SK_SRC = "{{ s3_sk_source }}";
+  let SMB_SRC = "{{ smb_secret_source }}";
 
   async function parseJsonResponse(resp) {
     const text = await resp.text();
@@ -1274,6 +1294,7 @@
           host: document.getElementById('smtp_host').value,
           port: document.getElementById('smtp_port').value,
           username: document.getElementById('smtp_username').value,
+          password_once: document.getElementById('vault_smtp_pw')?.value || null,
           from: document.getElementById('smtp_from').value,
           to: document.getElementById('smtp_to').value,
           tls_mode: document.getElementById('smtp_tls_mode').value
@@ -1285,6 +1306,39 @@
       showInlineResult('smtp-test-result', false, (IS_DE ? 'SMTP-Test fehlgeschlagen: ' : 'SMTP test failed: ') + e, []);
     } finally {
       btn.disabled = false;
+    }
+  }
+
+  function editSavedConnection(btn) {
+    document.getElementById('conn_editing_id').value = btn.dataset.connId || '';
+    document.getElementById('conn_name').value = btn.dataset.connName || '';
+    document.getElementById('conn_engine').value = btn.dataset.connEngine || 'mssql';
+    document.getElementById('conn_host').value = btn.dataset.connHost || '127.0.0.1';
+    document.getElementById('conn_port').value = btn.dataset.connPort || '';
+    document.getElementById('conn_instance').value = btn.dataset.connInstance || '';
+    document.getElementById('conn_user').value = btn.dataset.connUser || '';
+    document.getElementById('conn_pw_env').value = btn.dataset.connPwEnv || '';
+    document.getElementById('conn_vault_pw').value = '';
+    document.getElementById('conn_pw_once').value = '';
+    document.getElementById('conn_win_auth').checked = btn.dataset.connWinAuth === '1';
+    document.getElementById('conn_encrypt').checked = btn.dataset.connEncrypt === '1';
+    document.getElementById('conn_trust').checked = btn.dataset.connTrust === '1';
+    toggleConnEngineFields();
+    const badge = document.getElementById('conn-editing-badge');
+    if (badge) {
+      badge.textContent = (IS_DE ? 'Bearbeite: ' : 'Editing: ') + (btn.dataset.connId || '');
+      badge.classList.remove('hidden');
+    }
+    document.getElementById('conn-editor-form')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  function clearConnEditor() {
+    const idEl = document.getElementById('conn_editing_id');
+    if (idEl) idEl.value = '';
+    const badge = document.getElementById('conn-editing-badge');
+    if (badge) {
+      badge.textContent = '';
+      badge.classList.add('hidden');
     }
   }
 
@@ -1698,6 +1752,59 @@
     }
   }
 
+  function updateS3CompositeBadge() {
+    const akReady = S3_AK_SRC === 'vault' || S3_AK_SRC === 'env';
+    const skReady = S3_SK_SRC === 'vault' || S3_SK_SRC === 'env';
+    const akLbl = document.getElementById('label-s3-ak-src');
+    if (akLbl) akLbl.textContent = S3_AK_SRC;
+    const skLbl = document.getElementById('label-s3-sk-src');
+    if (skLbl) skLbl.textContent = S3_SK_SRC;
+    const el = document.getElementById('badge-secret-s3');
+    if (el) {
+      if (akReady && skReady) {
+        el.className = 'badge badge-ok';
+        el.textContent = IS_DE ? '✓ S3 Access & Secret Key konfiguriert' : '✓ S3 Access & Secret Key configured';
+      } else {
+        el.className = 'badge badge-warn';
+        el.textContent = IS_DE ? 'S3 Access/Secret Key noch unvollständig' : 'S3 Access/Secret Key incomplete';
+      }
+    }
+    const activeStorage = document.getElementById('storage_type_input')?.value || '';
+    if (activeStorage === 's3') {
+      const top = document.getElementById('badge-secret-storage-top');
+      if (top) {
+        top.className = 'badge ' + (akReady && skReady ? 'badge-ok' : 'badge-warn');
+        top.textContent = (akReady && skReady)
+          ? '✓ S3 Keys OK'
+          : (IS_DE ? 'S3 Keys fehlen' : 'S3 Keys Missing');
+      }
+    }
+  }
+
+  function syncSecretBadgesForKey(rawKey, source) {
+    const key = (rawKey || '').trim().toUpperCase();
+    if (key === 'DB2WORM_SMB_PASSWORD') {
+      SMB_SRC = source;
+      updateSecretBadge('badge-secret-smb', source);
+      const rmBtn = document.getElementById('btn-remove-smb-vault');
+      if (rmBtn) rmBtn.classList.toggle('hidden', source !== 'vault');
+      const activeStorage = document.getElementById('storage_type_input')?.value || '';
+      if (activeStorage === 'smb') {
+        updateSecretBadge('badge-secret-storage-top', source);
+      }
+    } else if (key === 'DB2WORM_7Z_PASSWORD') {
+      updateSecretBadge('badge-secret-7z', source);
+    } else if (key === 'DB2WORM_SMTP_PASSWORD') {
+      updateSecretBadge('badge-secret-smtp', source);
+    } else if (key === S3_AK_ENV.toUpperCase()) {
+      S3_AK_SRC = source;
+      updateS3CompositeBadge();
+    } else if (key === S3_SK_ENV.toUpperCase()) {
+      S3_SK_SRC = source;
+      updateS3CompositeBadge();
+    }
+  }
+
   async function saveVaultSecret(btn, key, inputId, resultId, badgeId) {
     const input = document.getElementById(inputId);
     const val = input ? input.value : '';
@@ -1721,11 +1828,14 @@
       showInlineResult(resultId, !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
       if (data.ok) {
         if (input) input.value = '';
-        if (key === 'DB2WORM_SMB_PASSWORD') {
+        const canonical = data.key || key;
+        if (canonical.toUpperCase() === 'DB2WORM_SMB_PASSWORD') {
           syncSmbTestPw('');
-          updateSecretBadge('badge-secret-storage-top', data.source);
         }
-        updateSecretBadge(badgeId, data.source);
+        if (badgeId && badgeId !== 'badge-secret-s3') {
+          updateSecretBadge(badgeId, data.source);
+        }
+        syncSecretBadgesForKey(canonical, data.source);
         if (Array.isArray(data.vault_keys)) refreshVaultKeysTable(data.vault_keys);
       }
     } catch (e) {
@@ -1747,11 +1857,11 @@
       const data = await parseJsonResponse(resp);
       showInlineResult(resultId, !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
       if (data.ok) {
-        updateSecretBadge(badgeId, data.source);
-        if (key === 'DB2WORM_SMB_PASSWORD') {
-          updateSecretBadge('badge-secret-smb', data.source);
-          updateSecretBadge('badge-secret-storage-top', data.source);
+        const canonical = data.key || key;
+        if (badgeId && badgeId !== 'badge-secret-s3') {
+          updateSecretBadge(badgeId, data.source);
         }
+        syncSecretBadgesForKey(canonical, data.source);
         if (Array.isArray(data.vault_keys)) refreshVaultKeysTable(data.vault_keys);
       }
     } catch (e) {
