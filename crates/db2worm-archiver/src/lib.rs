@@ -1415,5 +1415,43 @@ Attributes = D
             SevenZipArchiver::new(missing_bin),
             Err(ArchiverError::BinaryNotFound)
         ));
+
+        // Password validation & binary SHA-256 verification error paths
+        let empty_pw = SecretString::new("   ");
+        assert!(matches!(
+            archiver
+                .compress_file(&input, &archive, Some(&empty_pw))
+                .await,
+            Err(ArchiverError::EmptyPassword)
+        ));
+        let ctrl_pw = SecretString::new("bad\npass");
+        assert!(matches!(
+            archiver
+                .compress_file(&input, &archive, Some(&ctrl_pw))
+                .await,
+            Err(ArchiverError::InvalidPassword)
+        ));
+        let mut bad_sw_cfg = archiver.config().clone();
+        bad_sw_cfg.extra_switches = vec!["-mx=5".to_string()];
+        assert!(matches!(
+            SevenZipArchiver::new(bad_sw_cfg),
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
+        let mut bad_sha_cfg = archiver
+            .config()
+            .clone()
+            .with_expected_sha256("0".repeat(64))
+            .with_expected_dll_sha256("0".repeat(64));
+        bad_sha_cfg.extra_switches = vec!["-m0=lzma2".to_string()];
+        let bad_sha_archiver = SevenZipArchiver::new(bad_sha_cfg).unwrap();
+        assert!(matches!(
+            bad_sha_archiver.compress_file(&input, &archive, None).await,
+            Err(ArchiverError::BinaryHashMismatch { .. })
+        ));
+        // Valid matching binary hash succeeds
+        let (real_bin_sha, _) = sha256_file(&archiver.config().binary_path).unwrap();
+        let ok_sha_cfg = archiver.config().clone().with_expected_sha256(real_bin_sha);
+        let ok_sha_archiver = SevenZipArchiver::new(ok_sha_cfg).unwrap();
+        assert!(ok_sha_archiver.detect_version().await.is_ok());
     }
 }

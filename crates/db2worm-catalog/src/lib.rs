@@ -1172,34 +1172,35 @@ mod tests {
         assert_eq!(pruned_audit, 1);
         assert_eq!(pruned_deleted, 1);
 
-        // Cover retention fresh-FULL clamp boundary (`MAX_POLICY_DAYS * 24` kills `* -> +` and `* -> /` mutants)
+        // Cover retention fresh-FULL clamp boundary (`MAX_POLICY_DAYS * 24` kills `* -> +` and `* -> /` mutants;
+        // MAX_POLICY_DAYS = 365_000, so 365_000 + 24 = 365_024 < 500_000 < 365_000 * 24 = 8_760_000)
         let ancient_full = mk_manifest_at(
             "long_ret",
             BackupKind::Full,
-            now - Duration::hours(50_000),
+            now - Duration::hours(500_000),
             1024,
             false,
         );
         let very_old_full = mk_manifest_at(
             "long_ret",
             BackupKind::Full,
-            now - Duration::hours(60_000),
+            now - Duration::hours(600_000),
             1024,
             false,
         );
         let long_policy = RetentionPolicy {
-            retention_days: 2200,
+            retention_days: 22_000,
             worm_lock_days: 30,
-            require_fresh_full_hours: 100_000,
+            require_fresh_full_hours: 1_000_000,
         };
         let long_plan = plan_retention(&[very_old_full, ancient_full], &long_policy, now);
         assert!(
             !long_plan.aborted_no_fresh_full,
-            "50,000h-old FULL must satisfy require_fresh_full_hours=100,000 (clamped at MAX_POLICY_DAYS*24)"
+            "500,000h-old FULL must satisfy require_fresh_full_hours=1,000,000 (clamped at MAX_POLICY_DAYS*24)"
         );
         assert_eq!(long_plan.deletable.len(), 1);
 
-        // Exercise remaining CatalogStore query & update paths
+        // Exercise remaining CatalogStore query & update paths (including case-insensitive fallback)
         assert_eq!(
             store
                 .update_worm_level(old_m.backup_id, "nas", WormProtectionLevel::Verified)
@@ -1212,6 +1213,19 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            store
+                .latest_full_original_size("EAZYBUSINESS", Some("mssql:srv-a:1433:-:eazybusiness"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .latest_full_original_size("EAZYBUSINESS", None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!store.list_backups(None, 10).unwrap().is_empty());
         assert!(
             store
                 .list_backups(Some("nonexistent_db"), 10)
