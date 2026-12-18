@@ -155,10 +155,11 @@ pub enum TargetDbState {
 impl TargetDbState {
     #[must_use]
     pub fn from_sys_databases(state_desc: &str, is_in_standby: bool) -> Self {
-        if is_in_standby {
+        let upper = state_desc.trim().to_ascii_uppercase();
+        if upper == "ONLINE" && is_in_standby {
             return Self::Standby;
         }
-        match state_desc.trim().to_ascii_uppercase().as_str() {
+        match upper.as_str() {
             "ONLINE" => Self::Online,
             "RESTORING" => Self::Restoring,
             other => Self::Other(other.to_string()),
@@ -200,13 +201,18 @@ pub struct CheckDbReport {
 }
 
 /// Evaluates structured `DBCC CHECKDB ... WITH TABLERESULTS` rows.
-/// Any row with `level >= 11` or `error > 0` (excluding informational level 0/10 messages when `error == 0`)
-/// is treated as database corruption and marks `passed = false`.
+/// Only rows with `level >= 11` or a non-empty `repair_level` indicate corruption; informational
+/// Level <= 10 messages (even with a non-zero SQL message number like 8989) do not cause false alarms (#122).
 #[must_use]
 pub fn evaluate_checkdb_rows(database_name: &str, rows: Vec<CheckDbIssue>) -> CheckDbReport {
     let errors: Vec<CheckDbIssue> = rows
         .into_iter()
-        .filter(|r| r.level >= 11 || (r.error > 0 && r.level > 0))
+        .filter(|r| {
+            r.level >= 11
+                || r.repair_level
+                    .as_deref()
+                    .is_some_and(|rep| !rep.trim().is_empty())
+        })
         .collect();
     if errors.is_empty() {
         CheckDbReport {
@@ -241,9 +247,58 @@ pub fn evaluate_checkdb_rows(database_name: &str, rows: Vec<CheckDbIssue>) -> Ch
     }
 }
 
+/// Computes a collision-free filesystem stem for `target_db` when generating `WITH MOVE` paths (#122).
+/// Preserves clean readable names when `target_db` is already safe ASCII, and appends an 8-hex FNV-1a
+/// suffix whenever sanitization altered characters (e.g. `Sales.EU` vs `Sales EU`).
+#[must_use]
+pub fn build_relocate_file_stem(target_db: &str) -> String {
+    let safe_db = sanitize_identifier(target_db);
+    if safe_db == target_db {
+        safe_db
+    } else {
+        let mut h: u32 = 0x811c_9dc5;
+        for b in target_db.as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        format!("{safe_db}_{h:08x}")
+    }
+}
+
+/// Builds a `WITH MOVE` destination path for a single logical file entry, handling Data (`D`),
+/// Log (`L`), FILESTREAM / In-Memory OLTP (`S`), and Full-Text (`F`) containers cleanly (#122).
+#[must_use]
+pub fn build_relocate_dest_path(
+    target_db: &str,
+    idx: usize,
+    lf: &MsSqlLogicalFile,
+    data_dir: &str,
+    log_dir: &str,
+    saw_primary_data: &mut bool,
+) -> String {
+    let is_log = lf.file_type.eq_ignore_ascii_case("L");
+    let is_container_dir =
+        lf.file_type.eq_ignore_ascii_case("S") || lf.file_type.eq_ignore_ascii_case("F");
+    let dir = if is_log { log_dir } else { data_dir };
+    let sep = if dir.starts_with('/') { '/' } else { '\\' };
+    let clean_dir = dir.trim_end_matches(['\\', '/']);
+    let stem = build_relocate_file_stem(target_db);
+    if is_container_dir {
+        format!("{clean_dir}{sep}{stem}_{idx}_fs")
+    } else if is_log {
+        format!("{clean_dir}{sep}{stem}_{idx}.ldf")
+    } else if !*saw_primary_data {
+        *saw_primary_data = true;
+        format!("{clean_dir}{sep}{stem}_{idx}.mdf")
+    } else {
+        format!("{clean_dir}{sep}{stem}_{idx}.ndf")
+    }
+}
+
 /// Builds a single safe T-SQL `RESTORE DATABASE` / `RESTORE LOG` statement for live execution
-/// against SQL Server 2019 / 2022 / 2025 with `CHECKSUM`, optional `WITH MOVE` relocation, and
-/// exact `NORECOVERY` / `STANDBY` / `RECOVERY` clause.
+/// against SQL Server 2019 / 2022 / 2025 with `USE [master];`, optional `CHECKSUM`, optional
+/// `WITH MOVE` relocation (including FILESTREAM/In-Memory OLTP containers and DIFF/LOG new files),
+/// and exact `NORECOVERY` / `STANDBY` / `RECOVERY` clause (#113, #122).
 #[allow(clippy::too_many_arguments)]
 pub fn build_mssql_restore_step_sql(
     target_db: &str,
@@ -251,6 +306,33 @@ pub fn build_mssql_restore_step_sql(
     disk_path: &str,
     recovery: &MsSqlStepRecovery,
     allow_replace: bool,
+    logical_files: &[MsSqlLogicalFile],
+    relocate_data_dir: Option<&str>,
+    relocate_log_dir: Option<&str>,
+) -> Result<String, MsSqlError> {
+    build_mssql_restore_step_sql_with_checksum(
+        target_db,
+        backup_kind,
+        disk_path,
+        recovery,
+        allow_replace,
+        true,
+        logical_files,
+        relocate_data_dir,
+        relocate_log_dir,
+    )
+}
+
+/// Same as `build_mssql_restore_step_sql`, allowing callers to omit `CHECKSUM` when restoring
+/// a backup taken with `checksum = false` (`HasBackupChecksums = 0`, preventing SQL Server Msg 3187, #122).
+#[allow(clippy::too_many_arguments)]
+pub fn build_mssql_restore_step_sql_with_checksum(
+    target_db: &str,
+    backup_kind: BackupKind,
+    disk_path: &str,
+    recovery: &MsSqlStepRecovery,
+    allow_replace: bool,
+    with_checksum: bool,
     logical_files: &[MsSqlLogicalFile],
     relocate_data_dir: Option<&str>,
     relocate_log_dir: Option<&str>,
@@ -265,36 +347,35 @@ pub fn build_mssql_restore_step_sql(
         }
     };
 
-    let mut clauses = vec![rec_clause, "CHECKSUM".to_string()];
-    if backup_kind == BackupKind::Full {
-        if allow_replace {
-            clauses.push("REPLACE".to_string());
-        }
-        if let Some(data_dir) = relocate_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            let log_dir = relocate_log_dir
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(data_dir);
-            let safe_db = sanitize_identifier(target_db);
-            for (idx, lf) in logical_files.iter().enumerate() {
-                let is_log = lf.file_type.eq_ignore_ascii_case("L");
-                let dir = if is_log { log_dir } else { data_dir };
-                let sep = if dir.starts_with('/') { '/' } else { '\\' };
-                let clean_dir = dir.trim_end_matches(['\\', '/']);
-                let ext = if is_log {
-                    "ldf"
-                } else if idx == 0 {
-                    "mdf"
-                } else {
-                    "ndf"
-                };
-                let dest = format!("{clean_dir}{sep}{safe_db}_{idx}.{ext}");
-                clauses.push(format!(
-                    "MOVE {} TO {}",
-                    quote_literal(&lf.logical_name)?,
-                    quote_literal(&dest)?
-                ));
-            }
+    let mut clauses = vec![rec_clause];
+    if with_checksum {
+        clauses.push("CHECKSUM".to_string());
+    }
+    if backup_kind == BackupKind::Full && allow_replace {
+        clauses.push("REPLACE".to_string());
+    }
+    if !logical_files.is_empty()
+        && let Some(data_dir) = relocate_data_dir.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let log_dir = relocate_log_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(data_dir);
+        let mut saw_primary_data = false;
+        for (idx, lf) in logical_files.iter().enumerate() {
+            let dest = build_relocate_dest_path(
+                target_db,
+                idx,
+                lf,
+                data_dir,
+                log_dir,
+                &mut saw_primary_data,
+            );
+            clauses.push(format!(
+                "MOVE {} TO {}",
+                quote_literal(&lf.logical_name)?,
+                quote_literal(&dest)?
+            ));
         }
     }
 
@@ -303,7 +384,7 @@ pub fn build_mssql_restore_step_sql(
         BackupKind::Log => "RESTORE LOG",
     };
     Ok(format!(
-        "{verb} {q_db} FROM DISK = {q_disk} WITH {};",
+        "USE [master]; {verb} {q_db} FROM DISK = {q_disk} WITH {};",
         clauses.join(", ")
     ))
 }
@@ -317,32 +398,42 @@ pub fn build_mssql_checkdb_sql(database_name: &str) -> Result<String, MsSqlError
 }
 
 /// Builds a safe idempotent drop statement for isolated verification databases (`*_DB2WORM_Check`).
-/// Guards `SET SINGLE_USER` behind `Status = 'ONLINE'` so databases stuck in `RESTORING` after an
-/// aborted mid-chain restore are still dropped cleanly without raising SQL Server Msg 927.
+/// Executes from `[master]` and guards `SET SINGLE_USER` behind `Status = 'ONLINE'` so databases
+/// stuck in `RESTORING` after an aborted mid-chain restore are still dropped cleanly (#113).
 pub fn build_mssql_drop_db_sql(database_name: &str) -> Result<String, MsSqlError> {
     let q_db = quote_ident(database_name)?;
     let q_lit = quote_literal(database_name)?;
     Ok(format!(
-        "IF DB_ID({q_lit}) IS NOT NULL BEGIN \
+        "USE [master]; IF DB_ID({q_lit}) IS NOT NULL BEGIN \
          IF DATABASEPROPERTYEX({q_lit}, 'Status') = 'ONLINE' \
          ALTER DATABASE {q_db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
          DROP DATABASE {q_db}; END;"
     ))
 }
 
-/// Disconnects active read-only sessions on a `STANDBY` / `ONLINE` target DB before a restore.
+/// Disconnects active user sessions on a `STANDBY` / `ONLINE` target DB using `KILL` via
+/// `sys.dm_exec_sessions` from `[master]` — NEVER flipping `SET SINGLE_USER` so `STANDBY` and
+/// promoted production DBs are never left locked out in single-user mode (#113).
 pub fn build_mssql_kick_sessions_sql(database_name: &str) -> Result<String, MsSqlError> {
-    let q_db = quote_ident(database_name)?;
     let q_lit = quote_literal(database_name)?;
     Ok(format!(
-        "IF DB_ID({q_lit}) IS NOT NULL \
-         AND DATABASEPROPERTYEX({q_lit}, 'Status') = 'ONLINE' \
-         BEGIN ALTER DATABASE {q_db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; END;"
+        "USE [master]; IF DB_ID({q_lit}) IS NOT NULL BEGIN \
+         DECLARE @kill nvarchar(max) = N''; \
+         SELECT @kill = @kill + N'KILL ' + CAST(session_id AS nvarchar(10)) + N';' \
+         FROM sys.dm_exec_sessions \
+         WHERE database_id = DB_ID({q_lit}) AND session_id <> @@SPID AND is_user_process = 1; \
+         IF LEN(@kill) > 0 EXEC sp_executesql @kill; END;"
     ))
 }
 
-/// Promotes a warm-standby (`RESTORING` or `STANDBY`) database to `ONLINE` (`WITH RECOVERY`).
+/// Promotes a warm-standby (`RESTORING` or `STANDBY`) database to `ONLINE` (`WITH RECOVERY`) from
+/// `[master]` and guarantees `MULTI_USER` access so applications can connect immediately (#113).
 pub fn build_mssql_promote_sql(database_name: &str) -> Result<String, MsSqlError> {
     let q_db = quote_ident(database_name)?;
-    Ok(format!("RESTORE DATABASE {q_db} WITH RECOVERY;"))
+    let q_lit = quote_literal(database_name)?;
+    Ok(format!(
+        "USE [master]; RESTORE DATABASE {q_db} WITH RECOVERY; \
+         IF DATABASEPROPERTYEX({q_lit}, 'UserAccess') <> 'MULTI_USER' \
+         ALTER DATABASE {q_db} SET MULTI_USER WITH ROLLBACK IMMEDIATE;"
+    ))
 }

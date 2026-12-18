@@ -261,11 +261,16 @@ mod tests {
             build_pg_dumpall_globals_no_passwords_args(&cfg, Path::new("/tmp/globals.sql"));
         assert!(globals_no_pw.contains(&"--no-role-passwords".to_string()));
 
-        // Data-block verification (`pg_restore --file <null> -- <dump>`, #54)
+        // Data-block verification (`pg_restore --file <null> -- <dump>`, #54) & live restore `--no-privileges` (#122)
         let verify = build_pg_restore_verify_args(Path::new("/tmp/shopdb.dump"));
         assert_eq!(verify[0], "--file");
         assert_eq!(verify[2], "--");
         assert_eq!(verify[3], "/tmp/shopdb.dump");
+        let live_restore =
+            build_pg_restore_live_args(&cfg, "shopdb_check", Path::new("/tmp/shopdb.dump"));
+        assert!(live_restore.contains(&"--no-owner".to_string()));
+        assert!(live_restore.contains(&"--no-privileges".to_string()));
+        assert!(live_restore.contains(&"--exit-on-error".to_string()));
 
         // Tar format prevents same-host custom tablespace collisions (#54)
         let base = build_pg_basebackup_args(&cfg, Path::new("/tmp/base"));

@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -9,7 +11,9 @@ use db2worm_notify::{
     AlertDecision, AlertState, NotificationMessage, Notifier, NotifyConfig, SmtpConfig,
     SmtpTlsMode, plan_alert_transition,
 };
-use db2worm_watch::{WatchAuditReport, WatchConfig, run_nas_audit_planned, write_file_atomic};
+use db2worm_watch::{
+    WatchAuditReport, WatchConfig, WatchError, run_nas_audit_planned_with_cancel, write_file_atomic,
+};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
@@ -132,17 +136,34 @@ fn write_status_snapshot(state_dir: &std::path::Path, report: &WatchAuditReport)
     }
 }
 
+#[cfg(test)]
 async fn execute_audit_cycle(
     cfg: &WatchConfig,
     notify_cfg: &NotifyConfig,
     locale: Locale,
 ) -> ExitCode {
+    execute_audit_cycle_with_cancel(cfg, notify_cfg, locale, None).await
+}
+
+async fn execute_audit_cycle_with_cancel(
+    cfg: &WatchConfig,
+    notify_cfg: &NotifyConfig,
+    locale: Locale,
+    cancel: Option<Arc<AtomicBool>>,
+) -> ExitCode {
     let cfg_owned = cfg.clone();
-    // Run blocking multi-GB SHA-256 verification on Tokio's blocking pool so signals stay responsive (#51).
-    let audit_res =
-        tokio::task::spawn_blocking(move || run_nas_audit_planned(&cfg_owned, Utc::now())).await;
+    // Run blocking multi-GB SHA-256 verification on Tokio's blocking pool with cooperative
+    // cancellation so SIGTERM/SIGINT exits promptly even during multi-TB scrubs (#51, #123).
+    let audit_res = tokio::task::spawn_blocking(move || {
+        run_nas_audit_planned_with_cancel(&cfg_owned, Utc::now(), cancel.as_deref())
+    })
+    .await;
 
     match audit_res {
+        Ok(Err(WatchError::Cancelled)) => {
+            info!("Watcher audit interrupted cleanly by shutdown signal");
+            ExitCode::SUCCESS
+        }
         Ok(Ok(planned)) => {
             let report = &planned.report;
             write_status_snapshot(&cfg.state_dir, report);
@@ -350,15 +371,42 @@ async fn main() -> ExitCode {
         allow_insecure_local_urls: cli.allow_insecure_local_urls,
     };
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     if interval_secs == 0 {
-        return execute_audit_cycle(&cfg, &notify_cfg, locale).await;
+        let sig_flag = Arc::clone(&cancel_flag);
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            sig_flag.store(true, Ordering::SeqCst);
+        });
+        return execute_audit_cycle_with_cancel(&cfg, &notify_cfg, locale, Some(cancel_flag)).await;
     }
 
     info!(interval_secs, "Starting DB2WORM independent watcher loop");
+    let sig_flag = Arc::clone(&cancel_flag);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        sig_flag.store(true, Ordering::SeqCst);
+        let _ = stop_tx.send(true);
+    });
     loop {
-        let _ = execute_audit_cycle(&cfg, &notify_cfg, locale).await;
+        if cancel_flag.load(Ordering::SeqCst) {
+            info!("Shutdown signal received, stopping db2worm-watch cleanly");
+            return ExitCode::SUCCESS;
+        }
+        let _ = execute_audit_cycle_with_cancel(
+            &cfg,
+            &notify_cfg,
+            locale,
+            Some(Arc::clone(&cancel_flag)),
+        )
+        .await;
+        if cancel_flag.load(Ordering::SeqCst) {
+            info!("Shutdown signal received, stopping db2worm-watch cleanly");
+            return ExitCode::SUCCESS;
+        }
         tokio::select! {
-            () = wait_for_shutdown_signal() => {
+            _ = stop_rx.changed() => {
                 info!("Shutdown signal received, stopping db2worm-watch cleanly");
                 return ExitCode::SUCCESS;
             }
@@ -930,16 +978,92 @@ mod tests {
             .unwrap();
         }
         let multi_cfg = WatchConfig {
-            backup_root: multi_nas,
+            backup_root: multi_nas.clone(),
             state_dir: tmp.path().join("state_multi"),
-            required_databases: vec!["EazyBusiness".to_string()],
+            // Verify colon-delimited source_id specs work cleanly in `required_databases` (#123)!
+            required_databases: vec![
+                "mssql:srv-a:1433:-:eazybusiness".to_string(),
+                "mssql:srv-b:1433:-:eazybusiness:mssql:full".to_string(),
+            ],
             ..Default::default()
         };
         let multi_report = run_nas_audit(&multi_cfg, Utc::now()).unwrap();
         assert!(
             multi_report.healthy,
-            "multi-server isolated chains must stay healthy: {:?}",
+            "multi-server source_id required_databases must stay healthy: {:?}",
             multi_report.problems
+        );
+
+        // Regression test for #123 & #115:
+        // 1) `verify_scrub_ttl_hours = 0` MUST scrub every run (never disable scrubbing forever).
+        let scrub_zero_cfg = WatchConfig {
+            backup_root: multi_nas.clone(),
+            state_dir: multi_cfg.state_dir.clone(),
+            verify_scrub_ttl_hours: 0,
+            ..Default::default()
+        };
+        let r_scrub = run_nas_audit(&scrub_zero_cfg, Utc::now()).unwrap();
+        assert_eq!(r_scrub.manifests_verified_now, 2);
+
+        // 2) Cooperative SIGTERM cancellation aborts active audit cleanly.
+        let cancel_flag = AtomicBool::new(true);
+        assert!(matches!(
+            run_nas_audit_planned_with_cancel(&multi_cfg, Utc::now(), Some(&cancel_flag)),
+            Err(WatchError::Cancelled)
+        ));
+
+        // 3) Raw `.BAK` / `.trn` / `.dump` orphans (case-insensitive) are detected (#115)
+        // AND per-server low free space is NOT masked by a newer healthy server (#123)!
+        let srv_low_dir = multi_nas.join("low_srv").join("FULL");
+        std::fs::create_dir_all(&srv_low_dir).unwrap();
+        std::fs::write(srv_low_dir.join("ORPHAN_RAW.BAK"), b"raw-orphan").unwrap();
+        let low_arch = srv_low_dir.join("low.7z");
+        std::fs::write(&low_arch, b"low-bytes").unwrap();
+        let (low_sha, low_len) = sha256_file(&low_arch).unwrap();
+        let older_ts = Utc::now() - chrono::Duration::minutes(10);
+        let low_m = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "eazybusiness".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: older_ts,
+            created_at_epoch: older_ts.timestamp(),
+            archive_file_name: "low.7z".to_string(),
+            archive_size_bytes: low_len,
+            archive_sha256: low_sha,
+            original_file_name: "low.dump".to_string(),
+            original_size_bytes: low_len,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 3,
+            server_free_bytes: 5 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0-rc.7".to_string(),
+            source_id: Some("postgres:srv-low:5432:-:eazybusiness".to_string()),
+            pg_globals_status: None,
+        };
+        std::fs::write(
+            srv_low_dir.join(low_m.manifest_file_name()),
+            low_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        let per_srv_cfg = WatchConfig {
+            backup_root: multi_nas,
+            state_dir: tmp.path().join("state_per_srv"),
+            orphan_archive_grace_minutes: -1,
+            min_server_free_bytes: 50 * GIB,
+            ..Default::default()
+        };
+        let r_per_srv = run_nas_audit(&per_srv_cfg, Utc::now()).unwrap();
+        assert_eq!(r_per_srv.orphaned_archives, 1);
+        assert!(
+            r_per_srv
+                .problems
+                .iter()
+                .any(|p| p.contains("postgres:srv-low:5432:-") && p.contains("free space"))
         );
     }
 }

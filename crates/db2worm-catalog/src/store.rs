@@ -990,6 +990,7 @@ fn compute_honest_recoverable_until(
                             backup_finish_utc: lsn.backup_finish_utc.unwrap_or(m.created_at_utc),
                             server_utc_offset_minutes: lsn.server_utc_offset_minutes,
                             logical_files: lsn.logical_files.clone(),
+                            has_backup_checksums: lsn.has_backup_checksums,
                         });
                     }
                 }

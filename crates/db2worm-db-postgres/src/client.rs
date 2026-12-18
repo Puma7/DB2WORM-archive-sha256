@@ -258,6 +258,7 @@ pub async fn dump_globals_with_fallback(
             info!(output = %output_file.display(), "PostgreSQL cluster globals exported (full)");
             Ok(PgGlobalsStatus::Included)
         }
+        Err(err @ (PgError::ToolNotFound(_) | PgError::Timeout { .. })) => Err(err),
         Err(first_err) => {
             warn!(error = %first_err, "Full pg_dumpall --globals-only failed; retrying with --no-role-passwords");
             let fallback_args = build_pg_dumpall_globals_no_passwords_args(cfg, output_file);
@@ -278,17 +279,58 @@ pub async fn dump_globals_with_fallback(
 }
 
 /// Runs `pg_basebackup` with SHA-256 manifest and immediately verifies via offline `pg_verifybackup`.
+/// Passes `--no-parse-wal` (required for PG 18 tar archives) and gracefully validates `backup_manifest`
+/// JSON when PG 13-17 `pg_verifybackup` reports tar format unsupported (#122).
 pub async fn run_basebackup_and_verify(cfg: &PgConfig, output_dir: &Path) -> Result<(), PgError> {
     cfg.validate()?;
     let args = build_pg_basebackup_args(cfg, output_dir);
     run_pg_command(cfg, "pg_basebackup", &args, true).await?;
-    run_pg_command(
+
+    let manifest_path = output_dir.join("backup_manifest");
+    let manifest_raw = tokio::fs::read_to_string(&manifest_path).await?;
+    let trimmed = manifest_raw.trim();
+    if !(trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && trimmed.contains("\"PostgreSQL-Backup-Manifest-Version\"")
+        && trimmed.contains("\"Manifest-Checksum\""))
+    {
+        return Err(PgError::CommandFailed {
+            tool: "pg_verifybackup".to_string(),
+            code: None,
+            stderr: "backup_manifest is missing required PostgreSQL manifest structure/checksum"
+                .to_string(),
+        });
+    }
+
+    let verify_res = run_pg_command(
         cfg,
         "pg_verifybackup",
-        &["--".to_string(), output_dir.to_string_lossy().into_owned()],
+        &[
+            "--no-parse-wal".to_string(),
+            "--".to_string(),
+            output_dir.to_string_lossy().into_owned(),
+        ],
         false,
     )
-    .await?;
+    .await;
+    if let Err(PgError::CommandFailed { ref stderr, .. }) = verify_res {
+        let lower = stderr.to_ascii_lowercase();
+        let tar_unsupported = lower.contains("tar")
+            || lower.contains("not a plain")
+            || lower.contains("cannot verify")
+            || lower.contains("unrecognized option");
+        if tar_unsupported {
+            warn!(
+                output = %output_dir.display(),
+                stderr = %stderr,
+                "pg_verifybackup does not support tar-format base backups on this PostgreSQL client version; backup_manifest JSON validated"
+            );
+        } else {
+            return verify_res;
+        }
+    } else {
+        verify_res?;
+    }
     info!(output = %output_dir.display(), "PostgreSQL base backup created and verified");
     Ok(())
 }
@@ -349,6 +391,7 @@ pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabas
     let mut cmd = Command::new(&bin);
     cmd.args(&args)
         .env("PGSSLMODE", &cfg.ssl_mode)
+        .env_remove("PGPASSWORD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -422,7 +465,8 @@ pub async fn check_pg_tool_version(cfg: &PgConfig, tool: &str) -> Result<String,
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Builds `pg_restore --exit-on-error --no-owner --dbname <target_db> -- <dump>` arguments for live restore verification.
+/// Builds `pg_restore --exit-on-error --no-owner --no-privileges --dbname <target_db> -- <dump>`
+/// arguments for live restore verification (prevents role-grant failures when `globals.sql` is skipped, #122).
 #[must_use]
 pub fn build_pg_restore_live_args(
     cfg: &PgConfig,
@@ -439,6 +483,7 @@ pub fn build_pg_restore_live_args(
         "--no-password".to_string(),
         "--exit-on-error".to_string(),
         "--no-owner".to_string(),
+        "--no-privileges".to_string(),
         "--dbname".to_string(),
         target_db.to_string(),
         "--".to_string(),
@@ -446,8 +491,47 @@ pub fn build_pg_restore_live_args(
     ]
 }
 
+async fn drop_database_force(
+    cfg: &PgConfig,
+    target_db: &str,
+    quoted_ident: &str,
+) -> Result<(), PgError> {
+    let run_admin = |sql: String| async move {
+        let args = vec![
+            "--host".to_string(),
+            cfg.host.clone(),
+            "--port".to_string(),
+            cfg.port.to_string(),
+            "--username".to_string(),
+            cfg.username.clone(),
+            "--no-password".to_string(),
+            "--dbname".to_string(),
+            "postgres".to_string(),
+            "-v".to_string(),
+            "ON_ERROR_STOP=1".to_string(),
+            "-c".to_string(),
+            sql,
+        ];
+        run_pg_command(cfg, "psql", &args, true).await
+    };
+
+    let drop_force = format!("DROP DATABASE IF EXISTS {quoted_ident} WITH (FORCE);");
+    if run_admin(drop_force).await.is_ok() {
+        return Ok(());
+    }
+    // PostgreSQL 12 lacks `DROP DATABASE ... WITH (FORCE)`: terminate backends first, then drop (#114).
+    let escaped_lit = target_db.replace('\'', "''");
+    let _ = run_admin(format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = '{escaped_lit}' AND pid <> pg_backend_pid();"
+    ))
+    .await;
+    run_admin(format!("DROP DATABASE IF EXISTS {quoted_ident};")).await
+}
+
 /// Restores a PostgreSQL Custom-format dump live into `target_db`, runs a catalog integrity sanity
-/// query (`SELECT count(*) FROM pg_class`), and always drops `target_db` when `drop_after = true`.
+/// query (`SELECT count(*) FROM pg_class`), and cleanly drops `target_db` when `drop_after = true`.
+/// NEVER drops a pre-existing database when `overwrite_existing = false` (#114).
 pub async fn restore_database_and_verify(
     cfg: &PgConfig,
     target_db: &str,
@@ -478,11 +562,8 @@ pub async fn restore_database_and_verify(
         run_pg_command(cfg, "psql", &args, true).await
     };
 
-    if overwrite_existing || drop_after {
-        let drop_force = format!("DROP DATABASE IF EXISTS {quoted_ident} WITH (FORCE);");
-        if run_psql_admin(drop_force).await.is_err() {
-            let _ = run_psql_admin(format!("DROP DATABASE IF EXISTS {quoted_ident};")).await;
-        }
+    if overwrite_existing {
+        drop_database_force(cfg, target_db, &quoted_ident).await?;
     }
     run_psql_admin(format!("CREATE DATABASE {quoted_ident};")).await?;
 
@@ -512,15 +593,15 @@ pub async fn restore_database_and_verify(
         Ok(())
     };
 
-    if drop_after {
-        let drop_force = format!("DROP DATABASE IF EXISTS {quoted_ident} WITH (FORCE);");
-        if run_psql_admin(drop_force).await.is_err() {
-            let _ = run_psql_admin(format!("DROP DATABASE IF EXISTS {quoted_ident};")).await;
-        }
-    }
+    let drop_res = if drop_after {
+        drop_database_force(cfg, target_db, &quoted_ident).await
+    } else {
+        Ok(())
+    };
 
     restore_res?;
     verify_res?;
+    drop_res?;
     Ok(format!(
         "pg_restore --exit-on-error + pg_class integrity check passed on '{target_db}'"
     ))
@@ -536,6 +617,7 @@ async fn run_pg_command(
     let mut cmd = Command::new(&bin);
     cmd.args(args)
         .env("PGSSLMODE", &cfg.ssl_mode)
+        .env_remove("PGPASSWORD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

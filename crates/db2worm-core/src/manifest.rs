@@ -63,6 +63,10 @@ pub struct MsSqlLsnMetadata {
     /// Logical database files captured via `RESTORE FILELISTONLY` for safe `WITH MOVE` generation (#41).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logical_files: Vec<MsSqlLogicalFile>,
+    /// Native SQL Server `RESTORE HEADERONLY` `HasBackupChecksums` flag so `RESTORE` omits `CHECKSUM`
+    /// on backups taken with `checksum = false` (preventing Msg 3187, #122). `None` preserves legacy default (`true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_backup_checksums: Option<bool>,
 }
 
 /// Self-describing backup manifest stored next to every uploaded `.7z` archive on the NAS.
