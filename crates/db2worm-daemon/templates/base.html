@@ -4,8 +4,30 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="{{ theme }}" />
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        var serverTheme = root.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+        var qTheme = new URLSearchParams(window.location.search).get('theme');
+        var hasCookie = /(?:^|;\s*)db2worm_theme=(?:dark|light)(?:;|$)/i.test(document.cookie || '');
+        var savedSettings = window.location.pathname === '/settings/save';
+        if (qTheme === 'dark' || qTheme === 'light' || hasCookie || savedSettings) {
+          localStorage.setItem('db2worm_theme', serverTheme);
+        } else {
+          var stored = localStorage.getItem('db2worm_theme');
+          if ((stored === 'dark' || stored === 'light') && stored !== serverTheme) {
+            root.setAttribute('data-theme', stored);
+            var meta = document.querySelector('meta[name="color-scheme"]');
+            if (meta) meta.setAttribute('content', stored);
+            root.setAttribute('data-theme-restored', stored);
+          }
+        }
+      } catch (_) {}
+    })();
+  </script>
   <title>DB2WORM — {{ page_title }}</title>
-  <link rel="stylesheet" href="/assets/app.css" />
+  <link rel="stylesheet" href="/assets/app.css?v={{ css_version }}" />
 </head>
 <body>
   <header>
@@ -83,16 +105,100 @@
         if (e.target === activeEl) hideTip();
       });
       window.addEventListener('scroll', hideTip, true);
-      // Preserve current page query params (e.g. ?db=, ?stop_at=, ?q=, ?edit=) when toggling language or theme (#126).
-      document.querySelectorAll('.js-pref-toggle').forEach(function (link) {
-        const url = new URL(window.location.href);
-        const targetLang = link.getAttribute('data-pref-lang');
-        const targetTheme = link.getAttribute('data-pref-theme');
-        if (targetLang) url.searchParams.set('lang', targetLang);
-        if (targetTheme) url.searchParams.set('theme', targetTheme);
-        if (!url.searchParams.has('lang')) url.searchParams.set('lang', '{{ lang }}');
-        if (!url.searchParams.has('theme')) url.searchParams.set('theme', '{{ theme }}');
-        link.href = url.pathname + url.search + url.hash;
+      const isDe = {{ is_de }};
+      const currentLang = '{{ lang }}';
+      const SAFE_VIEW_PARAMS = ['db', 'stop_at', 'q', 'edit', 'new'];
+
+      function activeTheme() {
+        return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+      }
+
+      function setQueryParamsOnUrl(rawHref, langVal, themeVal, preserveViewParams) {
+        if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('http://') || rawHref.startsWith('https://') || rawHref.startsWith('mailto:')) {
+          return rawHref;
+        }
+        const url = new URL(rawHref, window.location.origin);
+        if (preserveViewParams) {
+          const cur = new URLSearchParams(window.location.search);
+          SAFE_VIEW_PARAMS.forEach(function (k) {
+            const v = cur.get(k);
+            if (v !== null && v !== '' && !url.searchParams.has(k)) {
+              url.searchParams.set(k, v);
+            }
+          });
+          if (!url.hash && window.location.hash) url.hash = window.location.hash;
+        }
+        if (langVal) url.searchParams.set('lang', langVal);
+        if (themeVal) url.searchParams.set('theme', themeVal);
+        return url.pathname + url.search + url.hash;
+      }
+
+      function syncThemeControls(themeVal) {
+        const alt = themeVal === 'dark' ? 'light' : 'dark';
+        const toggleLabel = isDe
+          ? (themeVal === 'dark' ? 'Hell' : 'Dunkel')
+          : (themeVal === 'dark' ? 'Light Mode' : 'Dark Mode');
+        // Keep the server-rendered GET base path ({{ current_path }}) so toggling after a POST
+        // form submit never sends GET to a POST-only route (405) while still preserving safe view params (#126).
+        document.querySelectorAll('.js-pref-toggle').forEach(function (link) {
+          const targetLang = link.getAttribute('data-pref-lang');
+          const isThemeToggle = link.hasAttribute('data-pref-theme');
+          if (isThemeToggle) {
+            link.setAttribute('data-pref-theme', alt);
+            link.textContent = toggleLabel;
+          }
+          const rawHref = link.getAttribute('href') || '{{ current_path }}';
+          link.href = setQueryParamsOnUrl(
+            rawHref,
+            targetLang || currentLang,
+            isThemeToggle ? alt : themeVal,
+            true
+          );
+        });
+        // Keep nav/header links and relative POST forms aligned with the active theme even when
+        // Edge/privacy settings block or strip cookies on loopback.
+        document.querySelectorAll('a[href]').forEach(function (a) {
+          if (a.classList.contains('js-pref-toggle')) return;
+          const raw = a.getAttribute('href') || '';
+          if (raw.includes('theme=')) {
+            a.setAttribute('href', setQueryParamsOnUrl(raw, null, themeVal, false));
+          }
+        });
+        document.querySelectorAll('form[method="post"], form[method="POST"]').forEach(function (form) {
+          const act = form.getAttribute('action');
+          if (act) form.setAttribute('action', setQueryParamsOnUrl(act, currentLang, themeVal, false));
+          form.querySelectorAll('[formaction]').forEach(function (btn) {
+            const fa = btn.getAttribute('formaction');
+            if (fa) btn.setAttribute('formaction', setQueryParamsOnUrl(fa, currentLang, themeVal, false));
+          });
+        });
+      }
+
+      const initialTheme = activeTheme();
+      syncThemeControls(initialTheme);
+      const restoredTheme = document.documentElement.getAttribute('data-theme-restored');
+      if (restoredTheme) {
+        const themeSel = document.getElementById('theme');
+        if (themeSel && themeSel.tagName === 'SELECT') themeSel.value = restoredTheme;
+      }
+
+      // Persist explicit toggle immediately to localStorage (works even when cookies are blocked)
+      // and keep other open tabs synchronized via the storage event.
+      document.querySelectorAll('.js-pref-toggle[data-pref-theme]').forEach(function (link) {
+        link.addEventListener('click', function () {
+          const next = link.getAttribute('data-pref-theme');
+          if (next === 'dark' || next === 'light') {
+            try { localStorage.setItem('db2worm_theme', next); } catch (_) {}
+          }
+        });
+      });
+      window.addEventListener('storage', function (ev) {
+        if (ev.key === 'db2worm_theme' && (ev.newValue === 'dark' || ev.newValue === 'light')) {
+          document.documentElement.setAttribute('data-theme', ev.newValue);
+          const meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.setAttribute('content', ev.newValue);
+          syncThemeControls(ev.newValue);
+        }
       });
     })();
   </script>

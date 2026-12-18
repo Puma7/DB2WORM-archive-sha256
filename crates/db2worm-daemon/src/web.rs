@@ -71,16 +71,31 @@ const LOGIN_RATE_LIMIT_MAX_FAILURES: usize = 10;
 const HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
 const APP_CSS: &str = include_str!("../templates/app.css");
 
-fn app_css_etag() -> &'static str {
-    static ETAG: OnceLock<String> = OnceLock::new();
-    ETAG.get_or_init(|| {
+fn app_css_version() -> &'static str {
+    static VER: OnceLock<String> = OnceLock::new();
+    VER.get_or_init(|| {
         let digest = db2worm_storage::sha256_hex(APP_CSS.as_bytes());
-        format!("\"{}\"", &digest[..16])
+        digest[..16].to_string()
     })
 }
 
-async fn app_css_handler(headers: HeaderMap) -> Response {
+fn app_css_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| format!("\"{}\"", app_css_version()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AssetQuery {
+    v: Option<String>,
+}
+
+async fn app_css_handler(headers: HeaderMap, Query(query): Query<AssetQuery>) -> Response {
     let etag = app_css_etag();
+    let cache_control = if query.v.as_deref() == Some(app_css_version()) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
     let matches = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -88,10 +103,7 @@ async fn app_css_handler(headers: HeaderMap) -> Response {
     if matches {
         return (
             StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, etag),
-                (header::CACHE_CONTROL, "public, max-age=3600"),
-            ],
+            [(header::ETAG, etag), (header::CACHE_CONTROL, cache_control)],
         )
             .into_response();
     }
@@ -100,7 +112,7 @@ async fn app_css_handler(headers: HeaderMap) -> Response {
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
             (header::ETAG, etag),
-            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::CACHE_CONTROL, cache_control),
         ],
         APP_CSS,
     )
@@ -622,7 +634,7 @@ async fn security_and_auth_middleware(
     );
     h.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     if !is_static_asset {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -637,10 +649,11 @@ async fn security_and_auth_middleware(
 }
 
 fn verify_same_origin_headers(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
-    if let Some(site) = headers
+    let sec_fetch_site = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+        .map(str::trim);
+    if let Some(site) = sec_fetch_site
         && !site.eq_ignore_ascii_case("same-origin")
         && !site.eq_ignore_ascii_case("none")
     {
@@ -660,6 +673,16 @@ fn verify_same_origin_headers(headers: &HeaderMap) -> Result<(), (StatusCode, St
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
     {
+        // Privacy modes (e.g. Microsoft Edge Tracking Prevention) or `no-referrer` contexts can
+        // send `Origin: null` on same-origin mutating requests while still attaching the browser-
+        // protected forbidden header `Sec-Fetch-Site: same-origin` (sandboxed iframes and cross-
+        // site pages send `Sec-Fetch-Site: cross-site`). Allow `null` ONLY with explicit
+        // `Sec-Fetch-Site: same-origin`; the 256-bit CSRF token check still applies unconditionally.
+        if origin.eq_ignore_ascii_case("null")
+            && sec_fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("same-origin"))
+        {
+            return Ok(());
+        }
         let origin_host = origin
             .strip_prefix("http://")
             .or_else(|| origin.strip_prefix("https://"))
@@ -1166,6 +1189,7 @@ struct UiChrome {
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
+    css_version: &'static str,
 }
 
 impl UiChrome {
@@ -1216,6 +1240,7 @@ impl UiChrome {
             nav_restore: nav_restore.to_string(),
             nav_history: nav_history.to_string(),
             nav_settings: nav_settings.to_string(),
+            css_version: app_css_version(),
         }
     }
 }
@@ -1245,6 +1270,7 @@ struct DashboardTemplate {
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
+    css_version: &'static str,
     current_path: String,
     page_title: String,
     kpi_recoverable: String,
@@ -1282,6 +1308,7 @@ struct BackupJobsTemplate {
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
+    css_version: &'static str,
     current_path: String,
     page_title: String,
     csrf_token: String,
@@ -1338,6 +1365,7 @@ struct RestoreTemplate {
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
+    css_version: &'static str,
     current_path: String,
     page_title: String,
     heading_restore: String,
@@ -1389,6 +1417,7 @@ struct HistoryTemplate {
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
+    css_version: &'static str,
     current_path: String,
     page_title: String,
     heading_history: String,
@@ -1412,6 +1441,7 @@ struct SettingsTemplate {
     nav_restore: String,
     nav_history: String,
     nav_settings: String,
+    css_version: &'static str,
     current_path: String,
     page_title: String,
     heading_settings: String,
@@ -1866,6 +1896,7 @@ async fn dashboard_handler(
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
+        css_version: chrome.css_version,
         current_path: "/".to_string(),
         page_title: "Overview".to_string(),
         kpi_recoverable: kpi_recoverable.to_string(),
@@ -2183,6 +2214,7 @@ fn render_restore_page(
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
+        css_version: chrome.css_version,
         current_path: "/restore".to_string(),
         page_title: if locale == Locale::De {
             "Wiederherstellung"
@@ -2343,6 +2375,7 @@ async fn history_handler(
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
+        css_version: chrome.css_version,
         current_path: "/history".to_string(),
         page_title: if locale == Locale::De {
             "Verlauf"
@@ -2380,6 +2413,7 @@ async fn settings_handler(
 async fn save_settings_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     Form(form): Form<SettingsForm>,
 ) -> Response {
     if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
@@ -2388,7 +2422,7 @@ async fn save_settings_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let mut candidate = current.clone();
     candidate.locale = Locale::parse_or_default(&form.locale);
     candidate.theme = Theme::parse_or_default(&form.theme);
@@ -2638,6 +2672,7 @@ async fn save_settings_handler(
 async fn save_update_settings_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -2647,7 +2682,7 @@ async fn save_update_settings_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let mut candidate = current.clone();
     if let Some(ch) = extract_urlencoded_field(&body, "update_channel") {
         candidate.updates.channel = UpdateChannel::parse_or_default(&ch);
@@ -3027,6 +3062,7 @@ async fn apply_update_handler(
 async fn add_database_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     Form(form): Form<AddDatabaseForm>,
 ) -> Response {
     if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
@@ -3035,7 +3071,7 @@ async fn add_database_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let engine = if form.engine.eq_ignore_ascii_case("postgresql")
         || form.engine.eq_ignore_ascii_case("postgres")
     {
@@ -3192,6 +3228,7 @@ async fn add_database_handler(
 async fn bulk_add_databases_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -3201,7 +3238,7 @@ async fn bulk_add_databases_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let raw_names = extract_all_urlencoded_fields(&body, "names");
     let mut seen = BTreeSet::new();
     let names: Vec<String> = raw_names
@@ -4373,6 +4410,7 @@ async fn discover_databases_handler(
 async fn remove_database_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     Form(form): Form<RemoveDatabaseForm>,
 ) -> Response {
     if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
@@ -4381,7 +4419,7 @@ async fn remove_database_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let mut candidate = current.clone();
     let name = form.name.trim().to_string();
     let before = candidate.databases.len();
@@ -4428,6 +4466,7 @@ async fn remove_database_handler(
 async fn backup_now_action_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let form_csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -4435,7 +4474,7 @@ async fn backup_now_action_handler(
         return err.into_response();
     }
     let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let action = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
@@ -4501,6 +4540,7 @@ async fn backup_now_action_handler(
 async fn restore_test_action_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let form_csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -4508,7 +4548,7 @@ async fn restore_test_action_handler(
         return err.into_response();
     }
     let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let enabled_dbs = cfg.databases.iter().any(|d| d.enabled);
     let enabled_jobs: Vec<String> = cfg
         .jobs
@@ -4572,6 +4612,7 @@ async fn restore_test_action_handler(
 async fn cutover_action_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     Form(form): Form<CutoverForm>,
 ) -> Response {
     if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
@@ -4579,7 +4620,7 @@ async fn cutover_action_handler(
     }
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let is_flag = |opt: &Option<String>| {
         opt.as_deref()
             .is_some_and(|v| v == "true" || v == "on" || v == "1")
@@ -5068,6 +5109,7 @@ async fn cutover_action_handler(
 async fn reconstruct_action_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let form_csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -5075,7 +5117,7 @@ async fn reconstruct_action_handler(
         return err.into_response();
     }
     let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
 
     // Run catalog reconstruction on the daemon-owned JobCoordinator so browser disconnects never
     // abort NAS scans and errors are redacted before logging (#119, #126).
@@ -5198,6 +5240,7 @@ async fn reconstruct_action_handler(
 async fn worm_probe_action_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let form_csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -5206,7 +5249,7 @@ async fn worm_probe_action_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     // Accept optional one-time in-memory SMB password from Quick-Test form; fallback to env or encrypted Secret Vault.
     let smb_pw = extract_urlencoded_field(&body, "smb_password_once")
         .filter(|s| !s.is_empty())
@@ -5367,13 +5410,14 @@ async fn worm_probe_action_handler(
 async fn test_upload_action_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     Form(form): Form<TestUploadForm>,
 ) -> Response {
     if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
         return err.into_response();
     }
     let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     // Prefer one-time RAM password from form if provided; otherwise fall back to env or encrypted Secret Vault.
     let smb_pw = form
         .smb_password_once
@@ -5711,6 +5755,7 @@ fn render_settings_page(
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
+        css_version: chrome.css_version,
         current_path: "/settings".to_string(),
         page_title: if locale == Locale::De {
             "Einstellungen"
@@ -6443,6 +6488,7 @@ fn render_backup_jobs_page_with_draft(
         nav_restore: chrome.nav_restore,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
+        css_version: chrome.css_version,
         current_path: "/backup-jobs".to_string(),
         page_title: if locale == Locale::De {
             "Backup-Jobs"
@@ -6484,6 +6530,7 @@ async fn backup_jobs_handler(
 async fn save_backup_job_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -6493,7 +6540,7 @@ async fn save_backup_job_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let get_s = |k: &str| {
         extract_urlencoded_field(&body, k)
             .map(|s| s.trim().to_string())
@@ -6857,6 +6904,7 @@ async fn save_backup_job_handler(
 async fn delete_backup_job_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -6867,7 +6915,7 @@ async fn delete_backup_job_handler(
     let op_id = OperationId::new();
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let mut candidate = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&candidate, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&candidate, &headers, Some(&params));
     candidate
         .jobs
         .retain(|j| !j.id.eq_ignore_ascii_case(id.trim()));
@@ -6911,6 +6959,7 @@ async fn delete_backup_job_handler(
 async fn run_backup_job_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -6919,7 +6968,7 @@ async fn run_backup_job_handler(
     }
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     if !cfg
         .jobs
         .iter()
@@ -6974,6 +7023,7 @@ async fn run_backup_job_handler(
 async fn save_server_and_smtp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -6983,7 +7033,7 @@ async fn save_server_and_smtp_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let mut candidate = current.clone();
     let get_s = |k: &str| {
         extract_urlencoded_field(&body, k)
@@ -7121,6 +7171,7 @@ async fn save_server_and_smtp_handler(
 async fn save_connection_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -7130,7 +7181,7 @@ async fn save_connection_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let get_s = |k: &str| {
         extract_urlencoded_field(&body, k)
             .map(|s| s.trim().to_string())
@@ -7298,6 +7349,7 @@ async fn save_connection_handler(
 async fn remove_connection_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -7308,7 +7360,7 @@ async fn remove_connection_handler(
     let op_id = OperationId::new();
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let current = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let mut candidate = current.clone();
     candidate
         .connections
@@ -7616,22 +7668,25 @@ async fn delete_restore_task_handler(
 async fn run_restore_task_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
-    dispatch_restore_task_action(state, headers, body, false).await
+    dispatch_restore_task_action(state, headers, params, body, false).await
 }
 
 async fn verify_restore_task_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
-    dispatch_restore_task_action(state, headers, body, true).await
+    dispatch_restore_task_action(state, headers, params, body, true).await
 }
 
 async fn dispatch_restore_task_action(
     state: Arc<AppState>,
     headers: HeaderMap,
+    params: UiParams,
     body: String,
     force_verify: bool,
 ) -> Response {
@@ -7641,7 +7696,7 @@ async fn dispatch_restore_task_action(
     }
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let Some(task) = cfg
         .restore_tasks
         .iter()
@@ -7698,6 +7753,7 @@ async fn dispatch_restore_task_action(
 async fn promote_restore_task_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(params): Query<UiParams>,
     body: String,
 ) -> Response {
     let csrf = extract_urlencoded_field(&body, "csrf_token");
@@ -7713,7 +7769,7 @@ async fn promote_restore_task_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, None);
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
 
     if !confirm {
         let msg = match ui_locale {

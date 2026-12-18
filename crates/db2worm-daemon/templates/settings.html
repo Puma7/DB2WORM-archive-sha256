@@ -1691,6 +1691,19 @@
     saveVaultSecret(this, key, 'vault_custom_value', 'custom-vault-result', '');
   });
 
+  // Pressing Enter inside a vault password input saves that secret to the encrypted vault
+  // instead of accidentally submitting an enclosing settings <form>.
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Enter') return;
+    const row = ev.target && ev.target.closest ? ev.target.closest('.pw-input-row') : null;
+    if (!row) return;
+    const saveBtn = row.querySelector('.js-save-vault-secret, #btn-save-custom-vault');
+    if (saveBtn) {
+      ev.preventDefault();
+      saveBtn.click();
+    }
+  });
+
   function refreshVaultKeysTable(keys) {
     const badge = document.getElementById('vault-count-badge');
     if (badge) badge.textContent = keys.length + (IS_DE ? ' gespeichert' : ' stored');
