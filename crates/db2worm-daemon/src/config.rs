@@ -356,8 +356,10 @@ impl DaemonConfig {
                 "bind_addr must not be empty".to_string(),
             ));
         }
+        let any_encryption_active =
+            self.encrypt_archives || self.jobs.iter().any(|j| j.enabled && j.compression.encrypt);
         if self.mode == OperatingMode::Production
-            && self.encrypt_archives
+            && any_encryption_active
             && !self.recovery_key_confirmed
         {
             return Err(ConfigError::Validation(
@@ -408,6 +410,10 @@ impl DaemonConfig {
                 "storage.quota_gb and storage.retention_days must be >= 1".to_string(),
             ));
         }
+        if !self.storage.subdir.trim().is_empty() {
+            db2worm_storage::normalize_rel_path(&self.storage.subdir)
+                .map_err(|err| ConfigError::Validation(format!("Invalid storage.subdir: {err}")))?;
+        }
         if let Some(ep) = self.storage.s3_endpoint.as_deref()
             && !ep.trim().is_empty()
             && self
@@ -418,6 +424,18 @@ impl DaemonConfig {
         {
             return Err(ConfigError::Validation(
                 "storage.s3_bucket is required when storage.s3_endpoint is configured".to_string(),
+            ));
+        }
+        if let Some(bucket) = self.storage.s3_bucket.as_deref()
+            && !bucket.trim().is_empty()
+            && self
+                .storage
+                .s3_endpoint
+                .as_deref()
+                .is_none_or(|ep| ep.trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "storage.s3_endpoint is required when storage.s3_bucket is configured".to_string(),
             ));
         }
         let mut seen_names = std::collections::HashSet::new();
@@ -512,7 +530,7 @@ pub fn non_empty_parent(path: &Path) -> Option<&Path> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod smtp_validation_tests {
+mod tests {
     use db2worm_notify::{SmtpConfig, SmtpTlsMode};
 
     use super::*;
@@ -526,6 +544,25 @@ mod smtp_validation_tests {
             from: "db2worm@example.com".to_string(),
             to: vec!["ops@example.com".to_string()],
             tls_mode: SmtpTlsMode::StartTls,
+        }
+    }
+
+    fn sample_conn() -> DbmsConnectionConfig {
+        DbmsConnectionConfig {
+            id: "c1".to_string(),
+            name: "Main SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1433),
+            instance_name: None,
+            windows_auth: true,
+            username: None,
+            password_env: None,
+            encrypt_connection: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
         }
     }
 
@@ -588,6 +625,64 @@ mod smtp_validation_tests {
             username: "authuser".to_string(),
             ..valid_smtp()
         });
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_checks_encrypted_jobs_s3_endpoint_and_storage_subdir() {
+        let mut cfg = DaemonConfig {
+            mode: OperatingMode::Production,
+            encrypt_archives: false,
+            recovery_key_confirmed: false,
+            connections: vec![sample_conn()],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        // Disabled encrypted job does NOT require recovery_key_confirmed.
+        let mut job = BackupJobConfig {
+            id: "j1".to_string(),
+            name: "Nightly".to_string(),
+            connection_id: "c1".to_string(),
+            enabled: false,
+            ..Default::default()
+        };
+        job.compression.encrypt = true;
+        cfg.jobs = vec![job.clone()];
+        assert!(cfg.validate().is_ok());
+
+        // Enabled unencrypted job does NOT require recovery_key_confirmed.
+        job.enabled = true;
+        job.compression.encrypt = false;
+        cfg.jobs = vec![job.clone()];
+        assert!(cfg.validate().is_ok());
+
+        // Enabled encrypted job in Production MUST require recovery_key_confirmed.
+        job.compression.encrypt = true;
+        cfg.jobs = vec![job];
+        assert!(cfg.validate().is_err());
+        cfg.recovery_key_confirmed = true;
+        assert!(cfg.validate().is_ok());
+
+        // storage.s3_bucket without storage.s3_endpoint rejected; blank bucket allowed; both allowed.
+        cfg.storage.s3_bucket = Some("worm-bucket".to_string());
+        cfg.storage.s3_endpoint = None;
+        assert!(cfg.validate().is_err());
+        cfg.storage.s3_endpoint = Some("   ".to_string());
+        assert!(cfg.validate().is_err());
+        cfg.storage.s3_endpoint = Some("https://s3.example.com".to_string());
+        assert!(cfg.validate().is_ok());
+        cfg.storage.s3_bucket = Some("   ".to_string());
+        cfg.storage.s3_endpoint = None;
+        assert!(cfg.validate().is_ok());
+        cfg.storage.s3_bucket = None;
+
+        // storage.subdir validated via normalize_rel_path when non-empty.
+        cfg.storage.subdir = "../escape".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.storage.subdir = String::new();
+        assert!(cfg.validate().is_ok());
+        cfg.storage.subdir = "DB2WORM/Prod".to_string();
         assert!(cfg.validate().is_ok());
     }
 }

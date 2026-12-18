@@ -33,6 +33,9 @@ enum Commands {
         /// Optional explicit state/catalog directory (defaults to `<config_dir>/data`, #23, #46).
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Overwrite an existing configuration file at `--output` (#125).
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Runs the background scheduler + embedded local Web UI (`127.0.0.1:8742`).
     Serve {
@@ -118,7 +121,11 @@ fn main() -> ExitCode {
             .with_writer(ServiceLogMakeWriter::new(config.clone()))
             .init();
     } else {
-        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+        // Route CLI logs to stderr so stdout stays pure for JSON output & `print-systemd` (#125).
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(std::io::stderr)
+            .init();
     }
 
     let result = match cli.command {
@@ -150,7 +157,18 @@ fn main() -> ExitCode {
 
 async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn std::error::Error>> {
     match command {
-        Commands::InitConfig { output, data_dir } => {
+        Commands::InitConfig {
+            output,
+            data_dir,
+            force,
+        } => {
+            if output.exists() && !force {
+                return Err(format!(
+                    "Configuration file '{}' already exists. Pass --force to overwrite it (#125).",
+                    output.display()
+                )
+                .into());
+            }
             let cfg = DaemonConfig::for_config_path(&output, data_dir);
             cfg.save(&output)?;
             info!(
@@ -227,6 +245,20 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
         } => {
             let mut cfg = DaemonConfig::load(&cfg_path)?;
             anchor_relative_data_dir(&mut cfg, &cfg_path);
+            if !cfg
+                .restore_tasks
+                .iter()
+                .any(|t| t.id.eq_ignore_ascii_case(task.trim()))
+            {
+                let available: Vec<&str> =
+                    cfg.restore_tasks.iter().map(|t| t.id.as_str()).collect();
+                return Err(format!(
+                    "Unknown standby task '{task}' in '{}'. Configured task IDs: [{}]",
+                    cfg_path.display(),
+                    available.join(", ")
+                )
+                .into());
+            }
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);

@@ -13,6 +13,7 @@ use zeroize::Zeroize;
 
 pub const VAULT_FILE_NAME: &str = "secrets.enc.json";
 pub const VAULT_KEY_FILE_NAME: &str = ".vault.key";
+const VAULT_LOCK_FILE_NAME: &str = ".vault.lock";
 
 const VAULT_FORMAT_VERSION: u8 = 1;
 const MASTER_KEY_LEN: usize = 32;
@@ -71,9 +72,10 @@ struct VaultEnvelope {
 
 /// Encrypted local secret store anchored inside `data_dir` (`secrets.enc.json` + `.vault.key`).
 ///
-/// Never writes plaintext secrets into `db2worm.toml` or logs. On Windows MSI installs,
-/// `data_dir` is restricted via SDDL to `SYSTEM` + `Administrators`; on Unix both files
-/// are written with mode `0600`.
+/// Never writes plaintext secrets into `db2worm.toml` or logs. Protected by both an in-process
+/// mutex and a cross-process OS advisory lock (`.vault.lock`). On Windows, explicit NTFS DACLs
+/// restrict `.vault.key` and `secrets.enc.json` to `SYSTEM`, `Administrators`, and the owning
+/// account; on Unix `data_dir` is set to `0700` and vault files are created with mode `0600`.
 #[derive(Debug, Default)]
 pub struct SecretVault {
     entries: BTreeMap<String, String>,
@@ -87,10 +89,34 @@ impl Drop for SecretVault {
     }
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl SecretVault {
     /// Loads and decrypts `<data_dir>/secrets.enc.json`, returning an empty vault when absent.
     pub fn load(data_dir: &Path) -> Result<Self, VaultError> {
         let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if !vault_file_path(data_dir).exists() {
+            return Ok(Self::default());
+        }
+        let _file_lock = acquire_vault_file_lock(data_dir)?;
         Self::load_unlocked(data_dir)
     }
 
@@ -123,23 +149,29 @@ impl SecretVault {
         key_bytes.zeroize();
         let key = LessSafeKey::new(unbound?);
 
-        let plaintext = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce_arr),
-                Aad::from(VAULT_AAD),
-                &mut ciphertext,
-            )
-            .map_err(|_| VaultError::Crypto)?;
-
-        let parsed: Result<BTreeMap<String, String>, _> = serde_json::from_slice(plaintext);
+        let parsed = match key.open_in_place(
+            Nonce::assume_unique_for_key(nonce_arr),
+            Aad::from(VAULT_AAD),
+            &mut ciphertext,
+        ) {
+            Ok(plaintext) => serde_json::from_slice::<BTreeMap<String, String>>(plaintext)
+                .map_err(|e| VaultError::Corrupt(format!("invalid vault payload JSON: {e}"))),
+            Err(_) => Err(VaultError::Crypto),
+        };
         ciphertext.zeroize();
-        let entries =
-            parsed.map_err(|e| VaultError::Corrupt(format!("invalid vault payload JSON: {e}")))?;
+        let raw_entries = parsed?;
+        let mut entries = BTreeMap::new();
+        for (k, v) in raw_entries {
+            let canonical = k.trim().to_ascii_uppercase();
+            if let Some(mut prev) = entries.insert(canonical, v) {
+                prev.zeroize();
+            }
+        }
         Ok(Self { entries })
     }
 
     fn save_unlocked(&self, data_dir: &Path) -> Result<(), VaultError> {
-        std::fs::create_dir_all(data_dir)?;
+        ensure_private_dir(data_dir)?;
         let mut key_bytes = read_or_create_master_key(data_dir)?;
         let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| VaultError::Crypto);
         key_bytes.zeroize();
@@ -175,9 +207,9 @@ impl SecretVault {
 
     #[must_use]
     pub fn get(&self, key: &str) -> Option<SecretString> {
-        let trimmed = key.trim();
+        let canonical = key.trim().to_ascii_uppercase();
         self.entries
-            .get(trimmed)
+            .get(&canonical)
             .filter(|v| !v.trim().is_empty())
             .cloned()
             .map(SecretString::new)
@@ -185,9 +217,9 @@ impl SecretVault {
 
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
-        let trimmed = key.trim();
+        let canonical = key.trim().to_ascii_uppercase();
         self.entries
-            .get(trimmed)
+            .get(&canonical)
             .is_some_and(|v| !v.trim().is_empty())
     }
 
@@ -195,9 +227,72 @@ impl SecretVault {
     pub fn keys(&self) -> Vec<String> {
         self.entries.keys().cloned().collect()
     }
+
+    /// Resolves a secret using process environment first, then this loaded vault snapshot.
+    #[must_use]
+    pub fn resolve(&self, key: &str) -> Option<SecretString> {
+        self.resolve_with(key, |k| std::env::var(k).ok())
+    }
+
+    /// Reports secret source using process environment first, then this loaded vault snapshot.
+    #[must_use]
+    pub fn source_for(&self, key: &str) -> SecretSource {
+        self.source_for_with(key, |k| std::env::var(k).ok())
+    }
+
+    fn resolve_with<F>(&self, key: &str, env_lookup: F) -> Option<SecretString>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(raw) = lookup_env_case_fallback(trimmed, &env_lookup) {
+            return Some(SecretString::new(raw));
+        }
+        self.get(trimmed)
+    }
+
+    fn source_for_with<F>(&self, key: &str, env_lookup: F) -> SecretSource
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return SecretSource::Missing;
+        }
+        if lookup_env_case_fallback(trimmed, &env_lookup).is_some() {
+            return SecretSource::Env;
+        }
+        if self.contains(trimmed) {
+            return SecretSource::Vault;
+        }
+        SecretSource::Missing
+    }
 }
 
-/// Validates a secret variable name so the vault cannot shadow sensitive host/auth controls.
+fn lookup_env_case_fallback<F>(trimmed: &str, env_lookup: &F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = env_lookup(trimmed)
+        && !raw.trim().is_empty()
+    {
+        return Some(raw);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper != trimmed
+        && let Some(raw) = env_lookup(&upper)
+        && !raw.trim().is_empty()
+    {
+        return Some(raw);
+    }
+    None
+}
+
+/// Validates and canonicalizes (uppercase ASCII) a secret variable name so the vault cannot
+/// shadow sensitive host/auth controls.
 pub fn validate_secret_key(raw: &str) -> Result<String, VaultError> {
     let trimmed = raw.trim();
     if trimmed.len() < 2 || trimmed.len() > 128 {
@@ -230,7 +325,7 @@ pub fn validate_secret_key(raw: &str) -> Result<String, VaultError> {
             "'{trimmed}' is reserved and cannot be stored in the Web UI secret vault"
         )));
     }
-    Ok(trimmed.to_string())
+    Ok(trimmed.to_ascii_uppercase())
 }
 
 /// Encrypts and persists a single secret inside `<data_dir>/secrets.enc.json`.
@@ -240,8 +335,12 @@ pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, Va
         return Err(VaultError::EmptyValue);
     }
     let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    ensure_private_dir(data_dir)?;
+    let _file_lock = acquire_vault_file_lock(data_dir)?;
     let mut vault = SecretVault::load_unlocked(data_dir)?;
-    vault.entries.insert(clean_key.clone(), value.to_string());
+    if let Some(mut old) = vault.entries.insert(clean_key.clone(), value.to_string()) {
+        old.zeroize();
+    }
     vault.save_unlocked(data_dir)?;
     Ok(clean_key)
 }
@@ -250,6 +349,10 @@ pub fn save_secret(data_dir: &Path, key: &str, value: &str) -> Result<String, Va
 pub fn delete_secret(data_dir: &Path, key: &str) -> Result<bool, VaultError> {
     let clean_key = validate_secret_key(key)?;
     let _guard = VAULT_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if !vault_file_path(data_dir).exists() {
+        return Ok(false);
+    }
+    let _file_lock = acquire_vault_file_lock(data_dir)?;
     let mut vault = SecretVault::load_unlocked(data_dir)?;
     let removed = vault.entries.remove(&clean_key).map(|mut old| {
         old.zeroize();
@@ -266,9 +369,17 @@ pub fn delete_secret(data_dir: &Path, key: &str) -> Result<bool, VaultError> {
 /// Lists all secret key names stored in the local encrypted vault (never returns values).
 #[must_use]
 pub fn list_vault_keys(data_dir: &Path) -> Vec<String> {
-    SecretVault::load(data_dir)
-        .map(|v| v.keys())
-        .unwrap_or_default()
+    match SecretVault::load(data_dir) {
+        Ok(v) => v.keys(),
+        Err(err) => {
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                error = %err,
+                "Failed to load local secret vault while listing keys"
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Resolves a secret with priority: process environment variable > encrypted local vault.
@@ -291,12 +402,20 @@ where
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(raw) = env_lookup(trimmed)
-        && !raw.trim().is_empty()
-    {
+    if let Some(raw) = lookup_env_case_fallback(trimmed, &env_lookup) {
         return Some(SecretString::new(raw));
     }
-    SecretVault::load(data_dir).ok()?.get(trimmed)
+    match SecretVault::load(data_dir) {
+        Ok(v) => v.get(trimmed),
+        Err(err) => {
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                error = %err,
+                "Failed to load local secret vault while resolving secret"
+            );
+            None
+        }
+    }
 }
 
 fn secret_source_with<F>(data_dir: &Path, key: &str, env_lookup: F) -> SecretSource
@@ -307,16 +426,21 @@ where
     if trimmed.is_empty() {
         return SecretSource::Missing;
     }
-    if env_lookup(trimmed).is_some_and(|v| !v.trim().is_empty()) {
+    if lookup_env_case_fallback(trimmed, &env_lookup).is_some() {
         return SecretSource::Env;
     }
-    if SecretVault::load(data_dir)
-        .ok()
-        .is_some_and(|v| v.contains(trimmed))
-    {
-        return SecretSource::Vault;
+    match SecretVault::load(data_dir) {
+        Ok(v) if v.contains(trimmed) => SecretSource::Vault,
+        Ok(_) => SecretSource::Missing,
+        Err(err) => {
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                error = %err,
+                "Failed to load local secret vault while checking secret source"
+            );
+            SecretSource::Missing
+        }
     }
-    SecretSource::Missing
 }
 
 #[must_use]
@@ -327,6 +451,88 @@ pub fn vault_file_path(data_dir: &Path) -> PathBuf {
 #[must_use]
 pub fn vault_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(VAULT_KEY_FILE_NAME)
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), VaultError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn acquire_vault_file_lock(data_dir: &Path) -> Result<std::fs::File, VaultError> {
+    let lock_path = data_dir.join(VAULT_LOCK_FILE_NAME);
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn restrict_windows_file_acl(path: &Path) {
+    use std::sync::OnceLock;
+    static CURRENT_USER_SID: OnceLock<Option<String>> = OnceLock::new();
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let sys32 = PathBuf::from(&system_root).join("System32");
+    let user_sid = CURRENT_USER_SID.get_or_init(|| {
+        let out = std::process::Command::new(sys32.join("whoami.exe"))
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let sid = line.trim().rsplit(',').next()?.trim().trim_matches('"');
+        sid.starts_with("S-1-").then(|| sid.to_string())
+    });
+    let mut cmd = std::process::Command::new(sys32.join("icacls.exe"));
+    cmd.arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg("*S-1-5-18:(F)")
+        .arg("/grant:r")
+        .arg("*S-1-5-32-544:(F)");
+    if let Some(sid) = user_sid.as_deref()
+        && !sid.eq_ignore_ascii_case("S-1-5-18")
+    {
+        cmd.arg("/grant:r").arg(format!("*{sid}:(F)"));
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => tracing::warn!(
+            path = %path.display(),
+            status = ?out.status.code(),
+            "Failed to tighten Windows NTFS ACL on secret vault file"
+        ),
+        Err(err) => tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "Unable to execute icacls.exe to tighten Windows NTFS ACL on secret vault file"
+        ),
+    }
 }
 
 fn read_master_key(data_dir: &Path) -> Result<[u8; MASTER_KEY_LEN], VaultError> {
@@ -356,10 +562,47 @@ fn read_or_create_master_key(data_dir: &Path) -> Result<[u8; MASTER_KEY_LEN], Va
     if key_path.exists() {
         return read_master_key(data_dir);
     }
+    ensure_private_dir(data_dir)?;
     let mut key = [0u8; MASTER_KEY_LEN];
     getrandom::fill(&mut key)
         .map_err(|e| VaultError::Corrupt(format!("OS CSPRNG unavailable: {e}")))?;
-    write_private_atomic(&key_path, &key)?;
+
+    #[cfg(unix)]
+    let open_res = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key_path)
+    };
+    #[cfg(not(unix))]
+    let open_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&key_path);
+
+    let mut file = match open_res {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            key.zeroize();
+            return read_master_key(data_dir);
+        }
+        Err(e) => {
+            key.zeroize();
+            return Err(VaultError::Io(e));
+        }
+    };
+
+    let mut guard = TempFileGuard::new(key_path.clone());
+    #[cfg(windows)]
+    restrict_windows_file_acl(&key_path);
+    if let Err(e) = file.write_all(&key).and_then(|()| file.sync_all()) {
+        drop(file);
+        key.zeroize();
+        return Err(VaultError::Io(e));
+    }
+    guard.disarm();
     Ok(key)
 }
 
@@ -367,13 +610,14 @@ fn write_private_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
     let name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("vault.tmp");
     let tmp_path = dest.with_file_name(format!(".{name}.{}.tmp", OperationId::new()));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
     {
         #[cfg(unix)]
         let mut f = {
@@ -389,10 +633,13 @@ fn write_private_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
+        #[cfg(windows)]
+        restrict_windows_file_acl(&tmp_path);
         f.write_all(bytes)?;
         f.sync_all()?;
     }
     atomic_replace_file(&tmp_path, dest)?;
+    guard.disarm();
     Ok(())
 }
 
@@ -615,5 +862,84 @@ mod tests {
             loaded.get("DB2WORM_SMB_PASSWORD").expect("val").expose(),
             "TopSecret!"
         );
+    }
+
+    #[test]
+    fn vault_canonicalizes_case_snapshots_and_preserves_existing_master_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path();
+
+        // Deleting from absent vault returns Ok(false) without creating files.
+        assert!(!delete_secret(data_dir, "db2worm_smb_password").expect("absent delete"));
+        assert!(!vault_file_path(data_dir).exists());
+
+        // Case-insensitive save, lookup, snapshot resolve/source_for, and delete.
+        assert_eq!(
+            validate_secret_key("db2worm_smb_password").expect("canonical"),
+            "DB2WORM_SMB_PASSWORD"
+        );
+        let saved_key =
+            save_secret(data_dir, "db2worm_smb_password", "CaseSecret1").expect("save lowercase");
+        assert_eq!(saved_key, "DB2WORM_SMB_PASSWORD");
+        let key_before = std::fs::read(vault_key_path(data_dir)).expect("read master key");
+
+        // Overwrite with mixed case rotates value without changing master key.
+        save_secret(data_dir, "Db2Worm_Smb_Password", "CaseSecret2").expect("overwrite mixed");
+        let key_after = std::fs::read(vault_key_path(data_dir)).expect("read master key again");
+        assert_eq!(key_before, key_after);
+
+        let snap = SecretVault::load(data_dir).expect("load snapshot");
+        assert!(snap.contains("db2worm_smb_password"));
+        assert_eq!(
+            snap.get("db2worm_smb_password").expect("get").expose(),
+            "CaseSecret2"
+        );
+        assert_eq!(
+            snap.source_for_with("db2worm_smb_password", |_| None),
+            SecretSource::Vault
+        );
+        assert_eq!(
+            snap.source_for_with("db2worm_smb_password", |k| {
+                (k == "DB2WORM_SMB_PASSWORD").then(|| "EnvUpper".to_string())
+            }),
+            SecretSource::Env
+        );
+        assert_eq!(
+            snap.resolve_with("db2worm_smb_password", |k| {
+                (k == "DB2WORM_SMB_PASSWORD").then(|| "EnvUpper".to_string())
+            })
+            .expect("env fallback")
+            .expose(),
+            "EnvUpper"
+        );
+        assert_eq!(
+            snap.resolve("db2worm_smb_password")
+                .expect("snap resolve")
+                .expose(),
+            "CaseSecret2"
+        );
+        assert_eq!(snap.source_for(""), SecretSource::Missing);
+        assert!(snap.resolve("").is_none());
+        assert_eq!(
+            snap.source_for("DB2WORM_MISSING_KEY_XYZ"),
+            SecretSource::Missing
+        );
+
+        // Corrupt vault triggers warn path cleanly in wrappers without panicking.
+        std::fs::write(vault_file_path(data_dir), "{bad").expect("corrupt");
+        assert!(resolve_secret_with(data_dir, "DB2WORM_SMB_PASSWORD", |_| None).is_none());
+        assert_eq!(
+            secret_source_with(data_dir, "DB2WORM_SMB_PASSWORD", |_| None),
+            SecretSource::Missing
+        );
+        assert!(list_vault_keys(data_dir).is_empty());
+
+        // TempFileGuard deletes orphaned temp file on Drop.
+        let orphan = data_dir.join("orphan.tmp");
+        std::fs::write(&orphan, b"tmp").expect("write orphan");
+        {
+            let _g = TempFileGuard::new(orphan.clone());
+        }
+        assert!(!orphan.exists());
     }
 }

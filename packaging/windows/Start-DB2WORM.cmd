@@ -18,8 +18,9 @@ goto :launch_ui
 echo [1/3] Using existing local db2worm.toml...
 
 :launch_ui
+set "DB2WORM_CFG=%~dp0db2worm.toml"
 set "DB2WORM_ADDR=127.0.0.1:8742"
-for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$raw = Get-Content -Raw -LiteralPath '%~dp0db2worm.toml' -ErrorAction SilentlyContinue; if ($raw -match '(?m)^\s*bind_addr\s*=\s*\"([^\"]+)\"') { $a = $Matches[1].Trim() } else { $a = '127.0.0.1:8742' }; $a = $a -replace '^0\.0\.0\.0:', '127.0.0.1:' -replace '^\[::\]:', '127.0.0.1:'; Write-Output $a"`) do set "DB2WORM_ADDR=%%A"
+for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$raw = Get-Content -Raw -LiteralPath $env:DB2WORM_CFG -ErrorAction SilentlyContinue; if ($raw -match '(?m)^\s*bind_addr\s*=\s*\x22([^\x22]+)\x22') { $a = $Matches[1].Trim() } else { $a = '127.0.0.1:8742' }; $a = $a -replace '^0\.0\.0\.0:', '127.0.0.1:' -replace '^\[::\]:', '127.0.0.1:'; Write-Output $a"`) do set "DB2WORM_ADDR=%%A"
 
 powershell -NoProfile -Command "try { if ((Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 ('http://' + $env:DB2WORM_ADDR + '/health')).StatusCode -eq 200) { exit 0 } } catch {}; exit 1"
 if not errorlevel 1 goto :already_running

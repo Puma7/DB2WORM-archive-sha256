@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -16,10 +17,11 @@ use db2worm_storage::{join_rel, normalize_rel_path};
 use serde::Serialize;
 
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
-use crate::jobs::{DbmsConnectionConfig, next_job_action_after};
+use crate::jobs::{DatabaseSelectionMode, DbmsConnectionConfig, next_job_action_after};
 use crate::pipeline::{check_network_gate, open_configured_storage};
 use crate::producers::MsSqlBackupProducer;
 use crate::scheduler::{ScheduledAction, next_due_action_after};
+use crate::secrets::{SecretVault, vault_file_path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,26 +53,55 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     let now = Utc::now();
     let mut checks = Vec::new();
 
-    // 1. Config, legacy databases & multi-server jobs (#102)
+    // 0. Load SecretVault once up front so corruption is surfaced explicitly as Fail (#125)
+    let vault_snapshot = match SecretVault::load(&cfg.data_dir) {
+        Ok(v) => {
+            if vault_file_path(&cfg.data_dir).exists() {
+                checks.push(DoctorCheck {
+                    name: "secret_vault".to_string(),
+                    status: CheckStatus::Ok,
+                    detail: format!(
+                        "Encrypted Secret Vault verified ({} stored key(s))",
+                        v.keys().len()
+                    ),
+                });
+            }
+            v
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "secret_vault".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("Encrypted Secret Vault is corrupt or unreadable: {err}"),
+            });
+            SecretVault::default()
+        }
+    };
+
+    // 1. Config, legacy databases, multi-server jobs & standby restore tasks (#102, #125)
     let enabled_legacy_dbs = cfg.databases.iter().filter(|d| d.enabled).count();
     let enabled_jobs = cfg.jobs.iter().filter(|j| j.enabled).count();
+    let enabled_restore_tasks = cfg.restore_tasks.iter().filter(|t| t.enabled).count();
     match cfg.validate() {
-        Ok(()) if enabled_legacy_dbs > 0 || enabled_jobs > 0 => checks.push(DoctorCheck {
-            name: "config".to_string(),
-            status: CheckStatus::Ok,
-            detail: format!(
-                "Valid ({:?} mode, {} enabled database(s), {} enabled job(s), {} connection(s))",
-                cfg.mode,
-                enabled_legacy_dbs,
-                enabled_jobs,
-                cfg.connections.iter().filter(|c| c.enabled).count()
-            ),
-        }),
+        Ok(()) if enabled_legacy_dbs > 0 || enabled_jobs > 0 || enabled_restore_tasks > 0 => {
+            checks.push(DoctorCheck {
+                name: "config".to_string(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "Valid ({:?} mode, {} enabled database(s), {} enabled job(s), {} restore task(s), {} connection(s))",
+                    cfg.mode,
+                    enabled_legacy_dbs,
+                    enabled_jobs,
+                    enabled_restore_tasks,
+                    cfg.connections.iter().filter(|c| c.enabled).count()
+                ),
+            });
+        }
         Ok(()) => checks.push(DoctorCheck {
             name: "config".to_string(),
             status: CheckStatus::Warn,
             detail: format!(
-                "Valid ({:?} mode), but 0 enabled databases under [[databases]] and 0 enabled jobs under [[jobs]]",
+                "Valid ({:?} mode), but 0 enabled databases under [[databases]], 0 enabled jobs under [[jobs]], and 0 enabled [[restore_tasks]]",
                 cfg.mode
             ),
         }),
@@ -293,8 +324,52 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }),
     }
 
+    // 4b. Check custom per-job `options.temp_staging_dir` writability & DiskGuard (#125)
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        if let Some(ref custom_dir) = job.options.temp_staging_dir
+            && !custom_dir.as_os_str().is_empty()
+        {
+            let write_err = std::fs::create_dir_all(custom_dir).err().or_else(|| {
+                let probe_file = custom_dir.join(format!(".doctor_{op_id}.tmp"));
+                let r = std::fs::write(&probe_file, b"ok").err();
+                let _ = std::fs::remove_file(&probe_file);
+                r
+            });
+            if let Some(err) = write_err {
+                checks.push(DoctorCheck {
+                    name: format!("job_staging:{}", job.id),
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "Custom temp_staging_dir '{}' is not writable: {err}",
+                        custom_dir.display()
+                    ),
+                });
+            } else {
+                match check_available_space(custom_dir, min_req) {
+                    Ok(res) => checks.push(DoctorCheck {
+                        name: format!("job_staging:{}", job.id),
+                        status: CheckStatus::Ok,
+                        detail: format!(
+                            "Custom staging '{}' writable ({} GiB free)",
+                            custom_dir.display(),
+                            res.available_bytes / GIB
+                        ),
+                    }),
+                    Err(err) => checks.push(DoctorCheck {
+                        name: format!("job_staging:{}", job.id),
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "Custom staging '{}' DiskGuard failed: {err}",
+                            custom_dir.display()
+                        ),
+                    }),
+                }
+            }
+        }
+    }
+
     // 5. Storage target: write + read-back small probe object under `_worm_probes` (#64, #70)
-    let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+    let smb_pw = vault_snapshot.resolve("DB2WORM_SMB_PASSWORD");
     let assessment = cfg.storage.vendor_profile.assess(locale);
     if !network_gate_ok {
         checks.push(DoctorCheck {
@@ -358,13 +433,11 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }
     }
 
-    // 6. Secret presence check — ALL missing required secrets MUST report Fail, never Warn (#58, #64, #102)!
+    // 6. Secret presence check — ALL missing required secrets MUST report Fail, never Warn (#58, #64, #102, #125)!
     let mut missing_required_secrets = Vec::new();
     let check_env_missing = |env_name: &str, missing: &mut Vec<String>| {
         let trimmed = env_name.trim();
-        if !trimmed.is_empty()
-            && !crate::secrets::secret_source(&cfg.data_dir, trimmed).is_configured()
-        {
+        if !trimmed.is_empty() && !vault_snapshot.source_for(trimmed).is_configured() {
             missing.push(trimmed.to_string());
         }
     };
@@ -379,6 +452,26 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                 job.compression.password_env.trim()
             };
             check_env_missing(env_name, &mut missing_required_secrets);
+        }
+    }
+    for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+        let linked_job = task
+            .source_job_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)));
+        if let Some(job) = linked_job {
+            if job.compression.encrypt {
+                let env_name = if job.compression.password_env.trim().is_empty() {
+                    "DB2WORM_7Z_PASSWORD"
+                } else {
+                    job.compression.password_env.trim()
+                };
+                check_env_missing(env_name, &mut missing_required_secrets);
+            }
+        } else if cfg.encrypt_archives {
+            check_env_missing("DB2WORM_7Z_PASSWORD", &mut missing_required_secrets);
         }
     }
     if cfg.storage.local_path.is_none() {
@@ -413,16 +506,24 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         check_env_missing("DB2WORM_SMTP_PASSWORD", &mut missing_required_secrets);
     }
     for db in cfg.databases.iter().filter(|d| d.enabled) {
-        if !db.windows_auth
-            && let Some(env_name) = &db.password_env
-        {
+        if !db.windows_auth {
+            let env_name = db
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DB2WORM_DB_PASSWORD");
             check_env_missing(env_name, &mut missing_required_secrets);
         }
     }
     for conn in cfg.connections.iter().filter(|c| c.enabled) {
-        if !conn.windows_auth
-            && let Some(env_name) = &conn.password_env
-        {
+        if !conn.windows_auth {
+            let env_name = conn
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DB2WORM_DB_PASSWORD");
             check_env_missing(env_name, &mut missing_required_secrets);
         }
     }
@@ -446,38 +547,94 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         });
     }
 
-    // 7. Live per-database, multi-server connection & standby restore-task checks (#64, #102)
+    // 7. Live per-database, multi-server connection, job DBs & standby restore-task checks (#64, #102, #125)
     for db in cfg.databases.iter().filter(|d| d.enabled) {
-        checks.push(check_database_target(db, cfg.mode, &cfg.data_dir).await);
+        checks.push(check_database_target(db, cfg.mode, &cfg.data_dir, &vault_snapshot).await);
     }
+    let mut conn_status: HashMap<String, CheckStatus> = HashMap::new();
     for conn in cfg.connections.iter().filter(|c| c.enabled) {
-        checks.push(check_connection_target(conn, &cfg.data_dir).await);
+        let chk = check_connection_target(conn, &vault_snapshot).await;
+        conn_status.insert(conn.id.trim().to_ascii_lowercase(), chk.status.clone());
+        checks.push(chk);
     }
-    for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
-        let target_ok = cfg
+    // Check explicitly selected databases for enabled `[[jobs]]` when their connection is online (#125).
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        let cid = job.connection_id.trim().to_ascii_lowercase();
+        let Some(conn) = cfg
             .connections
             .iter()
-            .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
-            .is_some_and(|c| c.enabled);
-        checks.push(DoctorCheck {
-            name: format!("restore_task:{}", task.id),
-            status: if target_ok {
-                CheckStatus::Ok
+            .find(|c| c.id.trim().to_ascii_lowercase() == cid && c.enabled)
+        else {
+            continue;
+        };
+        if conn_status.get(&cid) != Some(&CheckStatus::Ok) {
+            continue;
+        }
+        if job.selection_mode == DatabaseSelectionMode::Selected {
+            for db_name in &job.selected_databases {
+                let target = conn.to_database_target(db_name, &job.options);
+                let mut db_chk =
+                    check_database_target(&target, cfg.mode, &cfg.data_dir, &vault_snapshot).await;
+                db_chk.name = format!("job_db:{}:{}", job.id, db_name);
+                checks.push(db_chk);
+            }
+        }
+    }
+    for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+        let cid = task.target_connection_id.trim().to_ascii_lowercase();
+        let target_conn = cfg
+            .connections
+            .iter()
+            .find(|c| c.id.trim().to_ascii_lowercase() == cid && c.enabled);
+        let mut issues = Vec::new();
+        if target_conn.is_none() {
+            issues.push(format!(
+                "target connection '{}' missing or disabled",
+                task.target_connection_id
+            ));
+        } else if conn_status.get(&cid) == Some(&CheckStatus::Fail) {
+            issues.push(format!(
+                "target connection '{}' failed live connectivity check (see conn:{})",
+                task.target_connection_id, task.target_connection_id
+            ));
+        }
+        if !task.source_worm_subdir.trim().is_empty()
+            && let Err(err) = normalize_rel_path(&task.source_worm_subdir)
+        {
+            issues.push(format!(
+                "invalid source_worm_subdir '{}': {err}",
+                task.source_worm_subdir
+            ));
+        }
+        if let Some(ref reloc) = task.relocate_data_dir
+            && reloc.to_string_lossy().trim().is_empty()
+        {
+            issues.push("relocate_data_dir is set to a blank string".to_string());
+        }
+        if !issues.is_empty() {
+            checks.push(DoctorCheck {
+                name: format!("restore_task:{}", task.id),
+                status: CheckStatus::Fail,
+                detail: issues.join("; "),
+            });
+        } else {
+            let checkdb_note = if task.verify_checkdb {
+                task.checkdb_hour_utc.map_or_else(
+                    || "verify_checkdb=on (after FULL)".to_string(),
+                    |h| format!("verify_checkdb=on ({h:02}:00 UTC)"),
+                )
             } else {
-                CheckStatus::Fail
-            },
-            detail: if target_ok {
-                format!(
-                    "Target connection '{}' enabled (source='{}', mode={:?})",
+                "verify_checkdb=off".to_string()
+            };
+            checks.push(DoctorCheck {
+                name: format!("restore_task:{}", task.id),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "Target connection '{}' online (source='{}', mode={:?}, {checkdb_note})",
                     task.target_connection_id, task.source_database, task.restore_mode
-                )
-            } else {
-                format!(
-                    "Target connection '{}' missing or disabled",
-                    task.target_connection_id
-                )
-            },
-        });
+                ),
+            });
+        }
     }
 
     let passed = checks.iter().all(|c| c.status != CheckStatus::Fail);
@@ -492,6 +649,7 @@ async fn check_database_target(
     db: &DatabaseTargetConfig,
     mode: OperatingMode,
     data_dir: &std::path::Path,
+    vault: &SecretVault,
 ) -> DoctorCheck {
     let check_name = format!("db:{}", db.name);
     match db.engine {
@@ -602,7 +760,7 @@ async fn check_database_target(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(env_name) => match crate::secrets::resolve_secret(data_dir, env_name) {
+                Some(env_name) => match vault.resolve(env_name) {
                     Some(secret) => Some(secret),
                     None => {
                         return DoctorCheck {
@@ -614,7 +772,7 @@ async fn check_database_target(
                         };
                     }
                 },
-                None => crate::secrets::resolve_secret(data_dir, "DB2WORM_DB_PASSWORD"),
+                None => vault.resolve("DB2WORM_DB_PASSWORD"),
             };
             let mut pg_cfg = PgConfig::new(
                 db.host.clone(),
@@ -703,10 +861,7 @@ async fn check_database_target(
     }
 }
 
-async fn check_connection_target(
-    conn: &DbmsConnectionConfig,
-    data_dir: &std::path::Path,
-) -> DoctorCheck {
+async fn check_connection_target(conn: &DbmsConnectionConfig, vault: &SecretVault) -> DoctorCheck {
     let check_name = format!("conn:{}", conn.id);
     match conn.engine {
         DatabaseEngine::MsSql => {
@@ -727,7 +882,7 @@ async fn check_connection_target(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(env_name) => match crate::secrets::resolve_secret(data_dir, env_name) {
+                    Some(env_name) => match vault.resolve(env_name) {
                         Some(secret) => secret,
                         None => {
                             return DoctorCheck {
@@ -739,7 +894,7 @@ async fn check_connection_target(
                             };
                         }
                     },
-                    None => match crate::secrets::resolve_secret(data_dir, "DB2WORM_DB_PASSWORD") {
+                    None => match vault.resolve("DB2WORM_DB_PASSWORD") {
                         Some(secret) => secret,
                         None => {
                             return DoctorCheck {
@@ -804,7 +959,7 @@ async fn check_connection_target(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(env_name) => match crate::secrets::resolve_secret(data_dir, env_name) {
+                Some(env_name) => match vault.resolve(env_name) {
                     Some(secret) => Some(secret),
                     None => {
                         return DoctorCheck {
@@ -816,7 +971,7 @@ async fn check_connection_target(
                         };
                     }
                 },
-                None => crate::secrets::resolve_secret(data_dir, "DB2WORM_DB_PASSWORD"),
+                None => vault.resolve("DB2WORM_DB_PASSWORD"),
             };
             let mut pg_cfg = PgConfig::new(
                 conn.host.clone(),
@@ -1013,16 +1168,28 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "conn:sql-primary" && c.status == CheckStatus::Fail)
         );
+        // Because conn:sql-primary failed live connectivity, restore_task:standby-1 MUST also Fail (#125)!
         assert!(
             ms_rep
                 .checks
                 .iter()
-                .any(|c| c.name == "restore_task:standby-1" && c.status == CheckStatus::Ok)
+                .any(|c| c.name == "restore_task:standby-1" && c.status == CheckStatus::Fail)
         );
         let secrets_chk = ms_rep.checks.iter().find(|c| c.name == "secrets").unwrap();
         assert_eq!(secrets_chk.status, CheckStatus::Fail);
         assert!(secrets_chk.detail.contains("DB2WORM_MISSING_CONN_PW"));
         assert!(secrets_chk.detail.contains("DB2WORM_MISSING_JOB_PW"));
         assert!(secrets_chk.detail.contains("DB2WORM_SMTP_PASSWORD"));
+
+        // Corrupt Secret Vault MUST fail doctor explicitly instead of being silently ignored (#125).
+        std::fs::create_dir_all(&ms_cfg.data_dir).unwrap();
+        std::fs::write(vault_file_path(&ms_cfg.data_dir), "{corrupt-vault").unwrap();
+        let corrupt_rep = run_doctor(&ms_cfg, Locale::En).await;
+        assert!(
+            corrupt_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "secret_vault" && c.status == CheckStatus::Fail)
+        );
     }
 }
