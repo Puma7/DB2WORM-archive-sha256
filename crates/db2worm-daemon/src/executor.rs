@@ -20,11 +20,13 @@ use crate::jobs::{
     ArchiveFormat, BrokenChainBehavior, CompressionPriority, SqlServerCompressionMode,
 };
 use crate::pipeline::{
-    PipelineError, PipelineExecutionOptions, check_network_gate, execute_automated_restore_test,
-    execute_backup_pipeline_with_options, open_configured_storage, replay_pending_uploads,
+    PipelineError, PipelineExecutionOptions, check_network_gate,
+    execute_automated_restore_test_for_source, execute_backup_pipeline_with_options,
+    open_configured_storage, replay_pending_uploads_for_source,
 };
 use crate::producers::{
-    ProducerExecutionOptions, build_producer_with_options, cleanup_mssql_msdb_history,
+    ProducerExecutionOptions, build_producer_with_options, build_source_id,
+    cleanup_mssql_msdb_history,
 };
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 
@@ -124,18 +126,33 @@ pub struct WormProbeState {
     pub probed_at_utc: chrono::DateTime<Utc>,
 }
 
+fn load_worm_probe_map(
+    path: &std::path::Path,
+) -> std::collections::BTreeMap<String, WormProbeState> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    if let Ok(map) =
+        serde_json::from_str::<std::collections::BTreeMap<String, WormProbeState>>(&raw)
+    {
+        return map;
+    }
+    if let Ok(single) = serde_json::from_str::<WormProbeState>(&raw) {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(single.target_id.clone(), single);
+        return map;
+    }
+    std::collections::BTreeMap::new()
+}
+
 pub fn load_observed_worm_level(
     data_dir: &std::path::Path,
     target_id: &str,
 ) -> WormProtectionLevel {
     let path = data_dir.join("worm_probe_state.json");
-    if let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(state) = serde_json::from_str::<WormProbeState>(&raw)
-        && state.target_id == target_id
-    {
-        return state.observed_level;
-    }
-    WormProtectionLevel::Standard
+    load_worm_probe_map(&path)
+        .get(target_id)
+        .map_or(WormProtectionLevel::Standard, |s| s.observed_level)
 }
 
 pub fn save_observed_worm_level(
@@ -144,29 +161,57 @@ pub fn save_observed_worm_level(
     level: WormProtectionLevel,
 ) {
     let _ = std::fs::create_dir_all(data_dir);
-    let state = WormProbeState {
-        target_id: target_id.to_string(),
-        observed_level: level,
-        probed_at_utc: Utc::now(),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = std::fs::write(data_dir.join("worm_probe_state.json"), json);
+    let path = data_dir.join("worm_probe_state.json");
+    let mut map = load_worm_probe_map(&path);
+    map.insert(
+        target_id.to_string(),
+        WormProbeState {
+            target_id: target_id.to_string(),
+            observed_level: level,
+            probed_at_utc: Utc::now(),
+        },
+    );
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let tmp = data_dir.join(format!(".worm_probe_state.{}.tmp", OperationId::new()));
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if write_ok.is_ok() {
+            let _ = db2worm_core::atomic_replace_file(&tmp, &path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
-/// Estimates staging size for `database_name` from recent catalog history instead of passing `0` (#31).
-fn estimate_db_size_from_catalog(catalog: &Mutex<CatalogStore>, database_name: &str) -> u64 {
+/// Estimates staging size for `database_name` from the latest active FULL backup directly in SQLite
+/// (immune to the 32-row general history cap when frequent LOGs run, #31, #98).
+fn estimate_db_size_from_catalog(
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    source_id: Option<&str>,
+) -> u64 {
     let Ok(cat) = catalog.lock() else {
         return 0;
     };
+    if let Ok(Some(full_size)) = cat.latest_full_original_size(database_name, source_id) {
+        return full_size;
+    }
+    if source_id.is_some()
+        && let Ok(Some(full_size)) = cat.latest_full_original_size(database_name, None)
+    {
+        return full_size;
+    }
     let Ok(rows) = cat.list_backups(Some(database_name), 32) else {
         return 0;
     };
     rows.iter()
-        .filter(|r| r.manifest.backup_kind == BackupKind::Full)
         .map(|r| r.manifest.original_size_bytes)
         .max()
-        .or_else(|| rows.iter().map(|r| r.manifest.original_size_bytes).max())
         .unwrap_or(0)
 }
 
@@ -498,6 +543,7 @@ pub async fn execute_scheduled_action_with_job_options(
     )> = std::collections::HashSet::new();
 
     for db in &applicable_dbs {
+        let source_id = build_source_id(db, &db.name);
         match action {
             ScheduledAction::RestoreTest => {
                 let Some(ref arch) = archiver else {
@@ -508,13 +554,15 @@ pub async fn execute_scheduled_action_with_job_options(
                     problem_keys.push(ProblemKey::new(&db.name, &action_scope, "E_7ZIP"));
                     continue;
                 };
-                match execute_automated_restore_test(
+                match execute_automated_restore_test_for_source(
                     cfg,
                     backend.as_ref(),
                     arch,
                     catalog,
                     &db.name,
+                    Some(source_id.as_str()),
                     archive_pw.as_ref(),
+                    None,
                 )
                 .await
                 {
@@ -559,15 +607,17 @@ pub async fn execute_scheduled_action_with_job_options(
                 };
 
                 let observed_worm = load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
-                let estimated_bytes = estimate_db_size_from_catalog(catalog, &db.name);
-                // Replay any pending interrupted uploads for this DB before taking a new backup (#20).
+                let estimated_bytes =
+                    estimate_db_size_from_catalog(catalog, &db.name, Some(source_id.as_str()));
+                // Replay any pending interrupted uploads for this DB/source before taking a new backup (#20, #103).
                 if let Some(ref arch) = archiver
-                    && let Err(err) = replay_pending_uploads(
+                    && let Err(err) = replay_pending_uploads_for_source(
                         cfg,
                         arch,
                         backend.as_ref(),
                         catalog,
                         Some(&db.name),
+                        Some(source_id.as_str()),
                         archive_pw.as_ref(),
                         observed_worm,
                     )

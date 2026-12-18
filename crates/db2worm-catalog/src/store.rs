@@ -32,6 +32,8 @@ pub struct CatalogBackupRow {
 pub struct DatabaseSummary {
     pub database_name: String,
     pub engine: DatabaseEngine,
+    /// Optional `source_id` distinguishing same-name databases across multiple servers (#103).
+    pub source_id: Option<String>,
     pub latest_full_utc: Option<DateTime<Utc>>,
     pub latest_diff_utc: Option<DateTime<Utc>>,
     pub latest_log_utc: Option<DateTime<Utc>>,
@@ -367,34 +369,84 @@ impl CatalogStore {
         self.list_backups(Some(database_name), usize::MAX)
     }
 
+    /// Returns the `original_size_bytes` of the most recent active FULL backup for `database_name`
+    /// without a 32-row window cap so `DiskGuard` never underestimates daily FULL size after many LOGs (#98).
+    pub fn latest_full_original_size(
+        &self,
+        database_name: &str,
+        source_id: Option<&str>,
+    ) -> Result<Option<u64>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT manifest_json FROM backups
+             WHERE LOWER(database_name) = LOWER(?1)
+               AND backup_kind = 'FULL'
+               AND lifecycle_state = 'active'
+             ORDER BY created_at_epoch DESC
+             LIMIT 32",
+        )?;
+        let rows = stmt.query_map(params![database_name], |r| r.get::<_, String>(0))?;
+        let mut fallback: Option<u64> = None;
+        for json_res in rows {
+            let json = json_res?;
+            let Ok(m) = serde_json::from_str::<BackupManifest>(&json) else {
+                continue;
+            };
+            if fallback.is_none() {
+                fallback = Some(m.original_size_bytes);
+            }
+            if let Some(wanted) = source_id {
+                if m.source_id
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
+                {
+                    return Ok(Some(m.original_size_bytes));
+                }
+            } else {
+                return Ok(Some(m.original_size_bytes));
+            }
+        }
+        Ok(fallback)
+    }
+
     /// Computes per-database dashboard summaries ("Recoverable up to HH:MM", WORM level, totals).
-    /// Reads all active backups without truncation (#30) and computes honest chain/anchor recovery (#9).
+    /// Groups strictly by `(engine, source_id || database_name)` so multi-server same-name DBs never collide (#103),
+    /// reads all active backups without truncation (#30), and computes honest chain/anchor recovery (#9).
     pub fn database_summaries(&self) -> Result<Vec<DatabaseSummary>, CatalogError> {
         let rows = self.list_backups(None, usize::MAX)?;
-        let mut grouped: std::collections::BTreeMap<
-            String,
-            (DatabaseSummary, Vec<(BackupManifest, WormProtectionLevel)>),
-        > = std::collections::BTreeMap::new();
+        type SummaryBucket = (DatabaseSummary, Vec<(BackupManifest, WormProtectionLevel)>);
+        let mut grouped: std::collections::BTreeMap<(String, String), SummaryBucket> =
+            std::collections::BTreeMap::new();
 
         for row in rows {
             let m = &row.manifest;
-            let (entry, items) = grouped.entry(m.database_name.clone()).or_insert_with(|| {
-                (
-                    DatabaseSummary {
-                        database_name: m.database_name.clone(),
-                        engine: m.engine,
-                        latest_full_utc: None,
-                        latest_diff_utc: None,
-                        latest_log_utc: None,
-                        latest_uploaded_utc: None,
-                        recoverable_until_utc: None,
-                        backup_count: 0,
-                        total_archive_bytes: 0,
-                        worm_level: row.verified_worm_level,
-                    },
-                    Vec::new(),
-                )
-            });
+            let engine_key = format!("{:?}", m.engine);
+            let identity_key = m
+                .source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&m.database_name)
+                .to_ascii_lowercase();
+            let (entry, items) = grouped
+                .entry((engine_key, identity_key))
+                .or_insert_with(|| {
+                    (
+                        DatabaseSummary {
+                            database_name: m.database_name.clone(),
+                            engine: m.engine,
+                            source_id: m.source_id.clone(),
+                            latest_full_utc: None,
+                            latest_diff_utc: None,
+                            latest_log_utc: None,
+                            latest_uploaded_utc: None,
+                            recoverable_until_utc: None,
+                            backup_count: 0,
+                            total_archive_bytes: 0,
+                            worm_level: row.verified_worm_level,
+                        },
+                        Vec::new(),
+                    )
+                });
 
             entry.backup_count += 1;
             entry.total_archive_bytes = entry

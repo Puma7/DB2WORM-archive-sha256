@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Timelike, Utc};
@@ -135,6 +135,32 @@ pub struct PlannedWatchAudit {
 }
 
 #[derive(Debug, Clone)]
+struct AuditedBucket {
+    display_name: String,
+    database_name: String,
+    source_id: Option<String>,
+    manifests: Vec<BackupManifest>,
+}
+
+fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String) {
+    if let Some(sid) = manifest
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (
+            sid.to_ascii_lowercase(),
+            format!("{} ({sid})", manifest.database_name),
+        )
+    } else {
+        (
+            manifest.database_name.to_ascii_lowercase(),
+            manifest.database_name.clone(),
+        )
+    }
+}
+#[derive(Debug, Clone)]
 struct DbExpectation {
     name: String,
     engine_override: Option<DatabaseEngine>,
@@ -227,7 +253,7 @@ pub fn run_nas_audit_planned(
     let mut seen_manifest_keys = HashSet::new();
     let mut manifest_referenced_archives: HashSet<PathBuf> = HashSet::new();
     let mut discovered_archives: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
-    let mut by_db: HashMap<String, Vec<BackupManifest>> = HashMap::new();
+    let mut by_db: BTreeMap<String, AuditedBucket> = BTreeMap::new();
     let mut latest_server_free: Option<(DateTime<Utc>, u64)> = None;
 
     let mut files = Vec::new();
@@ -312,9 +338,16 @@ pub fn run_nas_audit_planned(
                     manifest.archive_file_name
                 ));
                 cache.entries.remove(&rel_key);
+                let (bucket_key, display_name) = manifest_bucket_key(&manifest);
                 by_db
-                    .entry(manifest.database_name.clone())
-                    .or_default()
+                    .entry(bucket_key)
+                    .or_insert_with(|| AuditedBucket {
+                        display_name,
+                        database_name: manifest.database_name.clone(),
+                        source_id: manifest.source_id.clone(),
+                        manifests: Vec::new(),
+                    })
+                    .manifests
                     .push(manifest);
                 continue;
             }
@@ -396,9 +429,16 @@ pub fn run_nas_audit_planned(
             _ => latest_server_free = Some((manifest.created_at_utc, manifest.server_free_bytes)),
         }
 
+        let (bucket_key, display_name) = manifest_bucket_key(&manifest);
         by_db
-            .entry(manifest.database_name.clone())
-            .or_default()
+            .entry(bucket_key)
+            .or_insert_with(|| AuditedBucket {
+                display_name,
+                database_name: manifest.database_name.clone(),
+                source_id: manifest.source_id.clone(),
+                manifests: Vec::new(),
+            })
+            .manifests
             .push(manifest);
     }
 
@@ -432,32 +472,55 @@ pub fn run_nas_audit_planned(
         );
     }
 
-    // Build audited DB expectations: required specs if configured, otherwise all discovered DBs (#10).
-    let expectations: Vec<DbExpectation> = if !cfg.required_databases.is_empty() {
-        cfg.required_databases
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| parse_db_expectation(s))
-            .collect()
-    } else {
-        let discovered: BTreeSet<&String> = by_db.keys().collect();
-        discovered
-            .into_iter()
-            .map(|name| DbExpectation {
-                name: name.clone(),
-                engine_override: None,
-                expect_diff: None,
-                expect_log: None,
-            })
-            .collect()
-    };
+    // Build audited DB targets: required specs (case-insensitive, #103) or all discovered buckets (#10, #103).
+    let audit_targets: Vec<(String, Option<&AuditedBucket>, DbExpectation)> =
+        if !cfg.required_databases.is_empty() {
+            let mut targets = Vec::new();
+            for raw in cfg
+                .required_databases
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let exp = parse_db_expectation(raw);
+                let matched: Vec<&AuditedBucket> = by_db
+                    .values()
+                    .filter(|b| {
+                        b.database_name.eq_ignore_ascii_case(&exp.name)
+                            || b.source_id
+                                .as_deref()
+                                .is_some_and(|sid| sid.eq_ignore_ascii_case(&exp.name))
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    targets.push((exp.name.clone(), None, exp));
+                } else {
+                    for bucket in matched {
+                        targets.push((bucket.display_name.clone(), Some(bucket), exp.clone()));
+                    }
+                }
+            }
+            targets
+        } else {
+            by_db
+                .values()
+                .map(|bucket| {
+                    let exp = DbExpectation {
+                        name: bucket.display_name.clone(),
+                        engine_override: None,
+                        expect_diff: None,
+                        expect_log: None,
+                    };
+                    (bucket.display_name.clone(), Some(bucket), exp)
+                })
+                .collect()
+        };
 
-    for exp in &expectations {
-        let db = &exp.name;
-        let Some(db_manifests) = by_db.get(db) else {
+    for (db, bucket_opt, exp) in &audit_targets {
+        let Some(bucket) = bucket_opt else {
             problems.push(format!("Database '{db}': no backup manifests found on NAS"));
             continue;
         };
+        let db_manifests = &bucket.manifests;
 
         let engine = exp
             .engine_override
@@ -646,18 +709,7 @@ pub fn write_file_atomic(path: &Path, contents: &str) -> Result<(), std::io::Err
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
     }
-    #[cfg(unix)]
-    std::fs::rename(&tmp, path)?;
-    #[cfg(not(unix))]
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)?;
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-    }
+    db2worm_core::atomic_replace_file(&tmp, path)?;
     Ok(())
 }
 

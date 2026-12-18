@@ -153,7 +153,9 @@ impl MsSqlClient {
         }
 
         let inner = tokio::time::timeout(connect_timeout, async {
-            let tcp = connect_tcp(&tcfg, cfg.instance_name.is_some()).await?;
+            // Only invoke UDP SQL Server Browser when instance_name is set WITHOUT an explicit static port (#103).
+            let use_browser = cfg.instance_name.is_some() && cfg.port.is_none();
+            let tcp = connect_tcp(&tcfg, use_browser).await?;
             tcp.set_nodelay(true)?;
             let client = Client::connect(tcfg, tcp.compat_write()).await?;
             Ok::<_, MsSqlError>(client)
@@ -171,13 +173,14 @@ impl MsSqlClient {
         })
     }
 
-    /// Checks whether the connected login has backup permissions on `db_name` (used by `doctor`, #64).
+    /// Checks whether the connected login has BOTH `BACKUP DATABASE` and `BACKUP LOG` permissions on `db_name` (#64, #103).
     pub async fn check_backup_privileges(&mut self, db_name: &str) -> Result<bool, MsSqlError> {
         let q_db = quote_literal(db_name)?;
         let timeout_secs = self.metadata_timeout.as_secs();
         let sql = format!(
             "SELECT CAST(CASE WHEN ISNULL(IS_SRVROLEMEMBER('sysadmin'), 0) = 1 \
-             OR ISNULL(HAS_PERMS_BY_NAME({q_db}, 'DATABASE', 'BACKUP DATABASE'), 0) = 1 \
+             OR (ISNULL(HAS_PERMS_BY_NAME({q_db}, 'DATABASE', 'BACKUP DATABASE'), 0) = 1 \
+                 AND ISNULL(HAS_PERMS_BY_NAME({q_db}, 'DATABASE', 'BACKUP LOG'), 0) = 1) \
              THEN 1 ELSE 0 END AS int) AS can_backup;"
         );
         let row = tokio::time::timeout(self.metadata_timeout, async {
@@ -225,14 +228,13 @@ impl MsSqlClient {
         Ok((ver, login, is_sysadmin))
     }
 
-    /// Queries the SQL Server instance's current local UTC offset in minutes (`DATEDIFF(MINUTE, GETUTCDATE(), GETDATE())`, #22/#41).
+    /// Queries the SQL Server instance's exact local UTC offset in minutes via `DATEPART(TZOFFSET, SYSDATETIMEOFFSET())`
+    /// (free of `DATEDIFF` minute-boundary jitter, #22, #41, #103).
     pub async fn server_utc_offset_minutes(&mut self) -> Result<i32, MsSqlError> {
         let timeout_secs = self.metadata_timeout.as_secs();
         let row = tokio::time::timeout(self.metadata_timeout, async {
             self.inner
-                .simple_query(
-                    "SELECT CAST(DATEDIFF(MINUTE, GETUTCDATE(), GETDATE()) AS int) AS off;",
-                )
+                .simple_query("SELECT CAST(DATEPART(TZOFFSET, SYSDATETIMEOFFSET()) AS int) AS off;")
                 .await?
                 .into_row()
                 .await
@@ -628,20 +630,27 @@ impl MsSqlClient {
     }
 
     /// Prunes old `msdb` backup history in bounded 7-day slices via parameterized `sp_delete_backuphistory`
-    /// anchored to SQL Server's own local clock (`GETDATE()`, #36).
+    /// anchored to SQL Server's own local clock (`GETDATE()`, #36) with strict timeout (#103).
     pub async fn cleanup_msdb_history_weekly(
         &mut self,
         keep_days: i64,
     ) -> Result<usize, MsSqlError> {
-        let oldest_row = self
-            .inner
-            .simple_query(
-                "SELECT MIN(backup_finish_date) AS oldest_dt, GETDATE() AS server_now \
-                 FROM msdb.dbo.backupset WITH (NOLOCK);",
-            )
-            .await?
-            .into_row()
-            .await?;
+        let meta_secs = self.metadata_timeout.as_secs();
+        let oldest_row = tokio::time::timeout(self.metadata_timeout, async {
+            self.inner
+                .simple_query(
+                    "SELECT MIN(backup_finish_date) AS oldest_dt, GETDATE() AS server_now \
+                     FROM msdb.dbo.backupset WITH (NOLOCK);",
+                )
+                .await?
+                .into_row()
+                .await
+        })
+        .await
+        .map_err(|_| MsSqlError::Timeout {
+            operation: "cleanup_msdb_history_weekly.query_bounds".to_string(),
+            timeout_secs: meta_secs,
+        })??;
 
         let Some(row) = oldest_row else {
             return Ok(0);
@@ -659,16 +668,24 @@ impl MsSqlClient {
             keep_days,
             server_now,
         );
+        let slice_secs = self.backup_timeout.as_secs();
         for slice_dt in &slices {
             let naive_param = slice_dt.naive_utc();
-            self.inner
-                .query(
-                    "EXEC msdb.dbo.sp_delete_backuphistory @oldest_date = @P1;",
-                    &[&naive_param],
-                )
-                .await?
-                .into_results()
-                .await?;
+            tokio::time::timeout(self.backup_timeout, async {
+                self.inner
+                    .query(
+                        "EXEC msdb.dbo.sp_delete_backuphistory @oldest_date = @P1;",
+                        &[&naive_param],
+                    )
+                    .await?
+                    .into_results()
+                    .await
+            })
+            .await
+            .map_err(|_| MsSqlError::Timeout {
+                operation: "cleanup_msdb_history_weekly.sp_delete_backuphistory".to_string(),
+                timeout_secs: slice_secs,
+            })??;
         }
         Ok(slices.len())
     }
@@ -706,16 +723,21 @@ pub fn naive_server_local_to_utc(naive: NaiveDateTime, utc_offset_minutes: i32) 
     naive.and_utc()
 }
 
-/// Escapes `%`, `_`, `[`, and `!` so a staging root prefix is matched literally in SQL `LIKE ... ESCAPE '!'` (#35).
+/// Escapes `%`, `_`, `[`, and `!` and appends the directory separator so a staging root prefix
+/// cannot falsely match sibling directories like `C:\staging_other` (`LIKE ... ESCAPE '!'`, #35, #103).
 #[must_use]
 pub fn build_sql_like_prefix_pattern(own_staging_root: &str) -> String {
     let trimmed = own_staging_root.trim_end_matches(['\\', '/']);
-    let mut escaped = String::with_capacity(trimmed.len() + 4);
+    let sep = if trimmed.starts_with('/') { '/' } else { '\\' };
+    let mut escaped = String::with_capacity(trimmed.len() + 5);
     for ch in trimmed.chars() {
         if matches!(ch, '!' | '%' | '_' | '[') {
             escaped.push('!');
         }
         escaped.push(ch);
+    }
+    if !trimmed.is_empty() {
+        escaped.push(sep);
     }
     escaped.push('%');
     escaped

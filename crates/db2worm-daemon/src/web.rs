@@ -13,14 +13,16 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogStore, compute_storage_forecast};
 use db2worm_core::{
-    AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId, SecretString,
-    WormProtectionLevel, sanitize_identifier,
+    AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId,
+    PgGlobalsStatus, SecretString, WormProtectionLevel, sanitize_identifier,
 };
 use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
 use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version, discover_postgres_databases,
 };
-use db2worm_notify::{SmtpConfig, SmtpTlsMode, redact_url_for_log};
+use db2worm_notify::{
+    NotificationMessage, Notifier, NotifyConfig, SmtpConfig, SmtpTlsMode, redact_url_for_log,
+};
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script,
@@ -68,6 +70,8 @@ fn generate_random_hex_token() -> String {
 
 pub struct AppState {
     pub config: Mutex<DaemonConfig>,
+    /// Serializes concurrent config read-modify-save handlers to prevent lost updates (#99).
+    pub config_write_lock: tokio::sync::Mutex<()>,
     pub catalog: Mutex<CatalogStore>,
     pub config_path: PathBuf,
     pub coordinator: Arc<JobCoordinator>,
@@ -92,6 +96,7 @@ impl AppState {
         let csrf_token = generate_random_hex_token();
         Self {
             config: Mutex::new(config),
+            config_write_lock: tokio::sync::Mutex::new(()),
             catalog: Mutex::new(catalog),
             config_path,
             coordinator: Arc::new(JobCoordinator::new()),
@@ -393,6 +398,41 @@ fn verify_mutating_request(
     }
 }
 
+/// Percent-encodes a URL query parameter value per RFC 3986 unreserved characters (#97).
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_required_u64(raw: &str, field: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid number for '{field}': '{}'", raw.trim()))
+}
+
+fn parse_required_u32(raw: &str, field: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid number for '{field}': '{}'", raw.trim()))
+}
+
+fn parse_optional_u32(raw: Option<&str>, field: &str) -> Result<Option<u32>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("Invalid number for '{field}': '{s}'")),
+        None => Ok(None),
+    }
+}
+
 fn percent_decode_form(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -467,20 +507,20 @@ pub struct SettingsForm {
     pub locale: String,
     pub theme: String,
     pub mode: String,
-    pub quota_gb: u64,
-    pub retention_days: u32,
-    pub worm_lock_days: u32,
-    pub full_hour_utc: u32,
-    pub full_minute_utc: u32,
-    pub diff_start_hour_utc: Option<u32>,
-    pub diff_end_hour_utc: Option<u32>,
-    pub diff_interval_hours: Option<u32>,
-    pub diff_minute_utc: Option<u32>,
-    pub log_interval_minutes: u32,
-    pub log_offset_minute: Option<u32>,
-    pub restore_test_weekday: Option<u32>,
-    pub restore_test_hour_utc: Option<u32>,
-    pub restore_test_minute_utc: Option<u32>,
+    pub quota_gb: String,
+    pub retention_days: String,
+    pub worm_lock_days: String,
+    pub full_hour_utc: String,
+    pub full_minute_utc: String,
+    pub diff_start_hour_utc: Option<String>,
+    pub diff_end_hour_utc: Option<String>,
+    pub diff_interval_hours: Option<String>,
+    pub diff_minute_utc: Option<String>,
+    pub log_interval_minutes: String,
+    pub log_offset_minute: Option<String>,
+    pub restore_test_weekday: Option<String>,
+    pub restore_test_hour_utc: Option<String>,
+    pub restore_test_minute_utc: Option<String>,
     pub recovery_key_confirmed: Option<String>,
     pub network_profile: Option<String>,
     pub tailscale_target_ip: Option<String>,
@@ -559,8 +599,28 @@ pub struct DbConnectionRequest {
     pub password_env: Option<String>,
     pub password_once: Option<String>,
     pub windows_auth: Option<bool>,
+    pub encrypt_connection: Option<bool>,
     pub trust_server_certificate: Option<bool>,
     pub database_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SmtpTestRequest {
+    pub csrf_token: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<String>,
+    pub username: Option<String>,
+    pub password_once: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub tls_mode: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SmtpTestResponse {
+    ok: bool,
+    summary: String,
+    operation_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -605,7 +665,7 @@ pub struct CutoverForm {
     pub csrf_token: Option<String>,
     pub nas_restore_verified: Option<String>,
     pub foreign_tool_disabled: Option<String>,
-    pub minutes_since_foreign: Option<i64>,
+    pub minutes_since_foreign: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -642,6 +702,7 @@ struct DbmsConnectionView {
 
 struct BackupJobSummaryView {
     id: String,
+    id_url: String,
     name: String,
     enabled: bool,
     connection_name: String,
@@ -797,6 +858,7 @@ impl UiChrome {
 
 struct DbRowView {
     name: String,
+    name_url: String,
     latest_full: String,
     latest_diff: String,
     latest_log: String,
@@ -885,6 +947,7 @@ struct RestoreDbOption {
 
 struct RecoveryPointOption {
     timestamp_rfc3339: String,
+    timestamp_url_encoded: String,
     display_label: String,
     short_time: String,
     kind: String,
@@ -911,7 +974,7 @@ struct RestoreTemplate {
     heading_restore: String,
     btn_calculate: String,
     heading_chain: String,
-    selected_db: String,
+    selected_db_url: String,
     stop_at: String,
     covered_until: String,
     plan_error: String,
@@ -1085,6 +1148,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/settings/databases/remove", post(remove_database_handler))
         .route("/api/storage/test", post(test_storage_connection_handler))
+        .route("/api/smtp/test", post(test_smtp_handler))
         .route(
             "/api/databases/test",
             post(test_database_connection_handler),
@@ -1184,29 +1248,52 @@ async fn dashboard_handler(
         Utc::now(),
     );
 
-    // Include enabled configured databases that have zero backups yet so dashboard never hides uncovered sources (#9).
-    let mut summary_by_db: std::collections::BTreeMap<String, db2worm_catalog::DatabaseSummary> =
-        summaries
-            .into_iter()
-            .map(|s| (s.database_name.to_ascii_lowercase(), s))
-            .collect();
-    for configured in cfg.databases.iter().filter(|d| d.enabled) {
-        summary_by_db
-            .entry(configured.name.to_ascii_lowercase())
-            .or_insert_with(|| db2worm_catalog::DatabaseSummary {
-                database_name: configured.name.clone(),
-                engine: configured.engine,
-                latest_full_utc: None,
-                latest_diff_utc: None,
-                latest_log_utc: None,
-                latest_uploaded_utc: None,
-                recoverable_until_utc: None,
-                backup_count: 0,
-                total_archive_bytes: 0,
-                worm_level: WormProtectionLevel::Standard,
-            });
+    // Include enabled configured databases that have zero backups yet so dashboard never hides uncovered sources (#9, #103).
+    let mut name_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for s in &summaries {
+        *name_counts
+            .entry(s.database_name.to_ascii_lowercase())
+            .or_insert(0) += 1;
     }
-    let all_summaries: Vec<_> = summary_by_db.into_values().collect();
+    let mut summary_by_key: std::collections::BTreeMap<
+        (String, String),
+        db2worm_catalog::DatabaseSummary,
+    > = summaries
+        .into_iter()
+        .map(|s| {
+            let key = (
+                s.database_name.to_ascii_lowercase(),
+                s.source_id
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+            );
+            (key, s)
+        })
+        .collect();
+    for configured in cfg.databases.iter().filter(|d| d.enabled) {
+        let db_lower = configured.name.to_ascii_lowercase();
+        if !summary_by_key.keys().any(|(n, _)| n == &db_lower) {
+            summary_by_key.insert(
+                (db_lower, String::new()),
+                db2worm_catalog::DatabaseSummary {
+                    database_name: configured.name.clone(),
+                    engine: configured.engine,
+                    source_id: None,
+                    latest_full_utc: None,
+                    latest_diff_utc: None,
+                    latest_log_utc: None,
+                    latest_uploaded_utc: None,
+                    recoverable_until_utc: None,
+                    backup_count: 0,
+                    total_archive_bytes: 0,
+                    worm_level: WormProtectionLevel::Standard,
+                },
+            );
+        }
+    }
+    let all_summaries: Vec<_> = summary_by_key.into_values().collect();
 
     // Report conservative minimum recoverable timestamp across all tracked DBs (never hide an uncovered DB behind max, #9)!
     let latest_recoverable = if all_summaries.is_empty()
@@ -1251,8 +1338,20 @@ async fn dashboard_handler(
                 WormProtectionLevel::Standard => "badge-err",
             }
             .to_string();
+            let display_name = if name_counts
+                .get(&s.database_name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+                && let Some(ref sid) = s.source_id
+            {
+                format!("{} ({sid})", s.database_name)
+            } else {
+                s.database_name.clone()
+            };
             DbRowView {
-                name: s.database_name,
+                name_url: percent_encode_query_value(&s.database_name),
+                name: display_name,
                 latest_full: fmt_opt_time(s.latest_full_utc),
                 latest_diff: fmt_opt_time(s.latest_diff_utc),
                 latest_log: fmt_opt_time(s.latest_log_utc),
@@ -1372,7 +1471,17 @@ async fn restore_handler(
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
     let cfg = state.config_snapshot();
-    let (locale, theme) = resolve_ui_prefs(&cfg, &params);
+    render_restore_page(&state, &cfg, &params, String::new(), false)
+}
+
+fn render_restore_page(
+    state: &AppState,
+    cfg: &DaemonConfig,
+    params: &UiParams,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
+    let (locale, theme) = resolve_ui_prefs(cfg, params);
     let chrome = UiChrome::build(locale, theme, cfg.mode);
 
     // Gather all real databases from catalog + configured targets so users pick from a real dropdown.
@@ -1461,9 +1570,17 @@ async fn restore_handler(
             earliest_utc = first_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
             latest_utc = last_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
         }
+        let parsed_stop_for_match = if stop_at.trim().is_empty() {
+            None
+        } else {
+            DateTime::parse_from_rfc3339(stop_at.trim())
+                .ok()
+                .map(|d| d.with_timezone(&Utc))
+        };
         let make_point = |r: &db2worm_catalog::CatalogBackupRow| -> RecoveryPointOption {
             let ts = r.manifest.created_at_utc;
-            let rfc = ts.to_rfc3339();
+            // Use `Z` UTC suffix (never `+00:00`) so URL query strings stay unambiguous (#97).
+            let rfc = ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
             let kind = r.manifest.backup_kind.as_str().to_string();
             let kind_class = match r.manifest.backup_kind {
                 BackupKind::Full => "pt-full",
@@ -1476,10 +1593,13 @@ async fn restore_handler(
             } else {
                 ""
             };
+            let is_selected = (!stop_at.trim().is_empty() && stop_at.trim() == rfc)
+                || parsed_stop_for_match.is_some_and(|p| p == ts);
             RecoveryPointOption {
                 display_label: format!("[{kind}{copy_tag}] {} UTC", ts.format("%Y-%m-%d %H:%M:%S")),
                 short_time: ts.format("%m-%d %H:%M").to_string(),
-                selected: !stop_at.trim().is_empty() && stop_at.trim() == rfc,
+                selected: is_selected,
+                timestamp_url_encoded: percent_encode_query_value(&rfc),
                 timestamp_rfc3339: rfc,
                 kind,
                 kind_class,
@@ -1520,11 +1640,18 @@ async fn restore_handler(
                             let test_db = format!("{}_RestoreTest", manifest.database_name);
                             let safe_db = sanitize_identifier(&manifest.database_name);
                             let globals = format!("{safe_db}_globals.sql");
+                            let has_globals = matches!(
+                                manifest.pg_globals_status,
+                                Some(
+                                    PgGlobalsStatus::Included
+                                        | PgGlobalsStatus::IncludedNoRolePasswords
+                                )
+                            );
                             sql_preview = generate_postgres_restore_script(
                                 &test_db,
                                 false,
                                 &manifest.original_file_name,
-                                Some(&globals),
+                                has_globals.then_some(globals.as_str()),
                             )
                             .unwrap_or_else(|e| format!("# error: {e}"));
                         }
@@ -1574,6 +1701,7 @@ async fn restore_handler(
                                         .map(|s| s.logical_files.as_slice())
                                         .unwrap_or(&[]),
                                     relocate_data_dir: None,
+                                    ..Default::default()
                                 },
                             )
                             .unwrap_or_else(|e| format!("-- error: {e}"));
@@ -1627,7 +1755,7 @@ async fn restore_handler(
         heading_restore: heading_restore.to_string(),
         btn_calculate: btn_calculate.to_string(),
         heading_chain: heading_chain.to_string(),
-        selected_db,
+        selected_db_url: percent_encode_query_value(&selected_db),
         stop_at,
         covered_until,
         plan_error,
@@ -1640,12 +1768,12 @@ async fn restore_handler(
         latest_utc,
         is_postgres,
         has_backups,
-        restore_tasks: build_restore_task_views(&cfg),
-        connections: build_connection_views(&cfg),
-        jobs: build_job_summary_views(&cfg, locale),
+        restore_tasks: build_restore_task_views(cfg),
+        connections: build_connection_views(cfg),
+        jobs: build_job_summary_views(cfg, locale),
         csrf_token: state.csrf_token.clone(),
-        status_message: String::new(),
-        status_is_error: false,
+        status_message,
+        status_is_error,
     })
 }
 
@@ -1753,6 +1881,7 @@ async fn save_settings_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let mut candidate = current.clone();
@@ -1788,35 +1917,69 @@ async fn save_settings_handler(
         .into_response();
     }
 
-    candidate.storage.quota_gb = form.quota_gb;
-    candidate.storage.retention_days = form.retention_days;
-    candidate.storage.worm_lock_days = form.worm_lock_days;
-    candidate.schedule.full_hour_utc = form.full_hour_utc;
-    candidate.schedule.full_minute_utc = form.full_minute_utc;
-    if let Some(v) = form.diff_start_hour_utc {
-        candidate.schedule.diff_start_hour_utc = v;
-    }
-    if let Some(v) = form.diff_end_hour_utc {
-        candidate.schedule.diff_end_hour_utc = v;
-    }
-    if let Some(v) = form.diff_interval_hours {
-        candidate.schedule.diff_interval_hours = v;
-    }
-    if let Some(v) = form.diff_minute_utc {
-        candidate.schedule.diff_minute_utc = v;
-    }
-    candidate.schedule.log_interval_minutes = form.log_interval_minutes;
-    if let Some(v) = form.log_offset_minute {
-        candidate.schedule.log_offset_minute = v;
-    }
-    if let Some(v) = form.restore_test_weekday {
-        candidate.schedule.restore_test_weekday = v;
-    }
-    if let Some(v) = form.restore_test_hour_utc {
-        candidate.schedule.restore_test_hour_utc = v;
-    }
-    if let Some(v) = form.restore_test_minute_utc {
-        candidate.schedule.restore_test_minute_utc = v;
+    let parsed_numbers: Result<(), String> = (|| {
+        candidate.storage.quota_gb = parse_required_u64(&form.quota_gb, "quota_gb")?;
+        candidate.storage.retention_days =
+            parse_required_u32(&form.retention_days, "retention_days")?;
+        candidate.storage.worm_lock_days =
+            parse_required_u32(&form.worm_lock_days, "worm_lock_days")?;
+        candidate.schedule.full_hour_utc =
+            parse_required_u32(&form.full_hour_utc, "full_hour_utc")?;
+        candidate.schedule.full_minute_utc =
+            parse_required_u32(&form.full_minute_utc, "full_minute_utc")?;
+        if let Some(v) =
+            parse_optional_u32(form.diff_start_hour_utc.as_deref(), "diff_start_hour_utc")?
+        {
+            candidate.schedule.diff_start_hour_utc = v;
+        }
+        if let Some(v) = parse_optional_u32(form.diff_end_hour_utc.as_deref(), "diff_end_hour_utc")?
+        {
+            candidate.schedule.diff_end_hour_utc = v;
+        }
+        if let Some(v) =
+            parse_optional_u32(form.diff_interval_hours.as_deref(), "diff_interval_hours")?
+        {
+            candidate.schedule.diff_interval_hours = v;
+        }
+        if let Some(v) = parse_optional_u32(form.diff_minute_utc.as_deref(), "diff_minute_utc")? {
+            candidate.schedule.diff_minute_utc = v;
+        }
+        candidate.schedule.log_interval_minutes =
+            parse_required_u32(&form.log_interval_minutes, "log_interval_minutes")?;
+        if let Some(v) = parse_optional_u32(form.log_offset_minute.as_deref(), "log_offset_minute")?
+        {
+            candidate.schedule.log_offset_minute = v;
+        }
+        if let Some(v) =
+            parse_optional_u32(form.restore_test_weekday.as_deref(), "restore_test_weekday")?
+        {
+            candidate.schedule.restore_test_weekday = v;
+        }
+        if let Some(v) = parse_optional_u32(
+            form.restore_test_hour_utc.as_deref(),
+            "restore_test_hour_utc",
+        )? {
+            candidate.schedule.restore_test_hour_utc = v;
+        }
+        if let Some(v) = parse_optional_u32(
+            form.restore_test_minute_utc.as_deref(),
+            "restore_test_minute_utc",
+        )? {
+            candidate.schedule.restore_test_minute_utc = v;
+        }
+        Ok(())
+    })();
+    if let Err(err) = parsed_numbers {
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            format!("Rejected: {err} (op={op_id})"),
+            true,
+        )
+        .into_response();
     }
     candidate.recovery_key_confirmed = form
         .recovery_key_confirmed
@@ -1970,6 +2133,7 @@ async fn add_database_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let engine = if form.engine.eq_ignore_ascii_case("postgresql")
@@ -1987,12 +2151,23 @@ async fn add_database_handler(
         .and_then(|s| s.parse::<u16>().ok());
     let clean_opt =
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let name_trimmed = form.name.trim().to_string();
+    let host_trimmed = form.host.trim().to_string();
+    let inst_clean = clean_opt(form.instance_name);
+    // Preserve hidden TOML-only fields when updating an existing DB entry (#101).
+    let prev = current.databases.iter().find(|d| {
+        d.name.eq_ignore_ascii_case(&name_trimmed)
+            && d.engine == engine
+            && d.host.eq_ignore_ascii_case(&host_trimmed)
+            && d.port == port
+            && d.instance_name == inst_clean
+    });
     let target = DatabaseTargetConfig {
-        name: form.name.trim().to_string(),
+        name: name_trimmed,
         engine,
-        host: form.host.trim().to_string(),
+        host: host_trimmed,
         port,
-        instance_name: clean_opt(form.instance_name),
+        instance_name: inst_clean,
         username: clean_opt(form.username),
         password_env: clean_opt(form.password_env),
         windows_auth: engine == DatabaseEngine::MsSql
@@ -2005,12 +2180,12 @@ async fn add_database_handler(
                 .trust_server_certificate
                 .as_deref()
                 .is_some_and(|v| v == "true" || v == "on" || v == "1"),
-        ca_cert_path: None,
-        sql_server_staging_dir: None,
-        msdb_cleanup_retention_days: None,
-        require_pg_globals: false,
-        sql_compress: false,
-        enabled: true,
+        ca_cert_path: prev.and_then(|p| p.ca_cert_path.clone()),
+        sql_server_staging_dir: prev.and_then(|p| p.sql_server_staging_dir.clone()),
+        msdb_cleanup_retention_days: prev.and_then(|p| p.msdb_cleanup_retention_days),
+        require_pg_globals: prev.is_some_and(|p| p.require_pg_globals),
+        sql_compress: prev.is_some_and(|p| p.sql_compress),
+        enabled: prev.is_none_or(|p| p.enabled),
     };
 
     let mut candidate = current.clone();
@@ -2079,6 +2254,7 @@ async fn bulk_add_databases_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let raw_names = extract_all_urlencoded_fields(&body, "names");
@@ -2141,6 +2317,13 @@ async fn bulk_add_databases_handler(
 
     let mut candidate = current.clone();
     for db_name in &names {
+        let prev = current.databases.iter().find(|d| {
+            d.name.eq_ignore_ascii_case(db_name)
+                && d.engine == engine
+                && d.host.eq_ignore_ascii_case(&host)
+                && d.port == port
+                && d.instance_name == instance_name
+        });
         let target = DatabaseTargetConfig {
             name: db_name.clone(),
             engine,
@@ -2151,12 +2334,12 @@ async fn bulk_add_databases_handler(
             password_env: password_env.clone(),
             windows_auth,
             trust_server_certificate,
-            ca_cert_path: None,
-            sql_server_staging_dir: None,
-            msdb_cleanup_retention_days: None,
-            require_pg_globals: false,
-            sql_compress: false,
-            enabled: true,
+            ca_cert_path: prev.and_then(|p| p.ca_cert_path.clone()),
+            sql_server_staging_dir: prev.and_then(|p| p.sql_server_staging_dir.clone()),
+            msdb_cleanup_retention_days: prev.and_then(|p| p.msdb_cleanup_retention_days),
+            require_pg_globals: prev.is_some_and(|p| p.require_pg_globals),
+            sql_compress: prev.is_some_and(|p| p.sql_compress),
+            enabled: prev.is_none_or(|p| p.enabled),
         };
         candidate.databases.retain(|d| {
             !(d.name.eq_ignore_ascii_case(&target.name)
@@ -2484,6 +2667,189 @@ async fn test_storage_connection_handler(
     }
 }
 
+async fn test_smtp_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SmtpTestRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let clean = |opt: &Option<String>| {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let host = match clean(&req.host) {
+        Some(h) => h,
+        None => {
+            return Json(SmtpTestResponse {
+                ok: false,
+                summary: "SMTP host is required.".to_string(),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    };
+    let port = match clean(&req.port) {
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                return Json(SmtpTestResponse {
+                    ok: false,
+                    summary: format!("Invalid SMTP port '{raw}'."),
+                    operation_id: op_id.to_string(),
+                })
+                .into_response();
+            }
+        },
+        None => 587,
+    };
+    let from = clean(&req.from).unwrap_or_default();
+    let to: Vec<String> = clean(&req.to)
+        .map(|raw| {
+            raw.split([',', ';', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if from.is_empty() || to.is_empty() {
+        return Json(SmtpTestResponse {
+            ok: false,
+            summary: "SMTP 'From' and at least one recipient ('To') are required.".to_string(),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    let username = clean(&req.username).unwrap_or_default();
+    let tls_mode = match clean(&req.tls_mode).as_deref() {
+        Some("start_tls") => SmtpTlsMode::StartTls,
+        Some("implicit_tls") => SmtpTlsMode::ImplicitTls,
+        Some("none") => SmtpTlsMode::None,
+        _ => SmtpTlsMode::Auto,
+    };
+    let same_saved_host = cfg
+        .notify
+        .smtp
+        .as_ref()
+        .is_some_and(|s| s.host.eq_ignore_ascii_case(&host) && s.port == port);
+    let pw_once = req
+        .password_once
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new);
+    if !username.is_empty() && pw_once.is_none() && !same_saved_host {
+        return Json(SmtpTestResponse {
+            ok: false,
+            summary: "SMTP host/port differs from saved configuration; save Server & SMTP settings first so DB2WORM_SMTP_PASSWORD is never sent to an unsaved host (#92).".to_string(),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    let smtp_pw = pw_once.or_else(|| {
+        if same_saved_host {
+            std::env::var("DB2WORM_SMTP_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new)
+        } else {
+            None
+        }
+    });
+    let notify_cfg = NotifyConfig {
+        smtp: Some(SmtpConfig {
+            host: host.clone(),
+            port,
+            username,
+            password: smtp_pw.clone(),
+            from,
+            to: to.clone(),
+            tls_mode,
+        }),
+        webhook_urls: Vec::new(),
+        dead_man_switch_url: None,
+        reminder_hours: cfg.notify.reminder_hours,
+        allow_insecure_local_urls: cfg.notify.allow_insecure_local_urls,
+    };
+    let send_res: Result<String, String> = async {
+        let notifier = Notifier::new(notify_cfg).map_err(|e| e.to_string())?;
+        let report = notifier
+            .dispatch_report(&NotificationMessage {
+                operation_id: op_id,
+                severity: "INFO".to_string(),
+                title: format!("DB2WORM SMTP Test ({})", cfg.server.server_name),
+                body: format!(
+                    "This is a test email from DB2WORM on '{}' confirming SMTP delivery to {} (op={op_id}).",
+                    cfg.server.server_name,
+                    to.join(", ")
+                ),
+            })
+            .await;
+        if report.all_succeeded() {
+            Ok(match cfg.locale {
+                Locale::De => format!(
+                    "SMTP-Test-E-Mail erfolgreich über {host}:{port} an {} gesendet.",
+                    to.join(", ")
+                ),
+                Locale::En => format!(
+                    "SMTP test email delivered via {host}:{port} to {}.",
+                    to.join(", ")
+                ),
+            })
+        } else {
+            Err(report
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "))
+        }
+    }
+    .await;
+
+    match send_res {
+        Ok(summary) => {
+            let safe = redact_secret(&summary, smtp_pw.as_ref());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "notify.smtp_test",
+                    safe.clone(),
+                ));
+            }
+            Json(SmtpTestResponse {
+                ok: true,
+                summary: safe,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+        Err(raw_err) => {
+            let safe = redact_secret(&raw_err, smtp_pw.as_ref());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "notify.smtp_test",
+                    "E_SMTP_TEST",
+                    safe.clone(),
+                ));
+            }
+            Json(SmtpTestResponse {
+                ok: false,
+                summary: safe,
+                operation_id: op_id.to_string(),
+            })
+            .into_response()
+        }
+    }
+}
+
 struct ResolvedDbConn {
     engine: DatabaseEngine,
     host: String,
@@ -2493,8 +2859,21 @@ struct ResolvedDbConn {
     password_env: Option<String>,
     password: Option<SecretString>,
     windows_auth: bool,
+    encrypt_connection: bool,
     trust_server_certificate: bool,
+    ca_cert_path: Option<PathBuf>,
     database_name: Option<String>,
+}
+
+fn resolve_db_env_password(password_env: Option<&str>) -> Option<SecretString> {
+    let env_key = password_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("DB2WORM_DB_PASSWORD");
+    std::env::var(env_key)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(SecretString::new)
 }
 
 fn resolve_db_connection_request(
@@ -2519,13 +2898,7 @@ fn resolve_db_connection_request(
             .iter()
             .find(|c| c.id.eq_ignore_ascii_case(&conn_id))
             .ok_or_else(|| format!("DBMS connection '{conn_id}' not found."))?;
-        let pw = once_pw.or_else(|| {
-            conn.password_env
-                .as_deref()
-                .and_then(|k| std::env::var(k).ok())
-                .filter(|v| !v.is_empty())
-                .map(SecretString::new)
-        });
+        let pw = once_pw.or_else(|| resolve_db_env_password(conn.password_env.as_deref()));
         return Ok(ResolvedDbConn {
             engine: conn.engine,
             host: conn.host.clone(),
@@ -2535,7 +2908,9 @@ fn resolve_db_connection_request(
             password_env: conn.password_env.clone(),
             password: pw,
             windows_auth: conn.windows_auth,
+            encrypt_connection: conn.encrypt_connection,
             trust_server_certificate: conn.trust_server_certificate,
+            ca_cert_path: conn.ca_cert_path.clone(),
             database_name: clean_opt(&req.database_name),
         });
     }
@@ -2546,14 +2921,7 @@ fn resolve_db_connection_request(
             .iter()
             .find(|d| d.name.eq_ignore_ascii_case(&conf_name))
             .ok_or_else(|| format!("Configured database '{conf_name}' not found."))?;
-        let pw = once_pw.or_else(|| {
-            target
-                .password_env
-                .as_deref()
-                .and_then(|k| std::env::var(k).ok())
-                .filter(|v| !v.is_empty())
-                .map(SecretString::new)
-        });
+        let pw = once_pw.or_else(|| resolve_db_env_password(target.password_env.as_deref()));
         return Ok(ResolvedDbConn {
             engine: target.engine,
             host: target.host.clone(),
@@ -2563,7 +2931,9 @@ fn resolve_db_connection_request(
             password_env: target.password_env.clone(),
             password: pw,
             windows_auth: target.windows_auth,
+            encrypt_connection: true,
             trust_server_certificate: target.trust_server_certificate,
+            ca_cert_path: target.ca_cert_path.clone(),
             database_name: Some(target.name.clone()),
         });
     }
@@ -2588,23 +2958,26 @@ fn resolve_db_connection_request(
         validate_db_password_env_name(env_name)?;
     }
     let windows_auth = engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false);
+    let encrypt_connection = req.encrypt_connection.unwrap_or(true);
     let trust_server_certificate =
         engine == DatabaseEngine::MsSql && req.trust_server_certificate.unwrap_or(false);
     // Only allow reading a process env var when the target host/port/instance already matches a
     // saved connection/database — preventing arbitrary env-var exfiltration to rogue hosts (#92).
-    let matches_saved_endpoint = cfg.connections.iter().any(|c| {
+    let saved_conn = cfg.connections.iter().find(|c| {
         c.engine == engine
             && c.host.eq_ignore_ascii_case(&host)
             && c.port == port
             && c.instance_name.as_deref().map(str::to_ascii_lowercase)
                 == instance_name.as_deref().map(str::to_ascii_lowercase)
-    }) || cfg.databases.iter().any(|d| {
+    });
+    let saved_db = cfg.databases.iter().find(|d| {
         d.engine == engine
             && d.host.eq_ignore_ascii_case(&host)
             && d.port == port
             && d.instance_name.as_deref().map(str::to_ascii_lowercase)
                 == instance_name.as_deref().map(str::to_ascii_lowercase)
     });
+    let matches_saved_endpoint = saved_conn.is_some() || saved_db.is_some();
     if !windows_auth && once_pw.is_none() && password_env.is_some() && !matches_saved_endpoint {
         return Err(
             "Testing an unsaved database host requires a one-time password (or save the connection first) so daemon env secrets are never sent to arbitrary hosts (#92)."
@@ -2613,15 +2986,14 @@ fn resolve_db_connection_request(
     }
     let pw = once_pw.or_else(|| {
         if matches_saved_endpoint {
-            password_env
-                .as_deref()
-                .and_then(|k| std::env::var(k).ok())
-                .filter(|v| !v.is_empty())
-                .map(SecretString::new)
+            resolve_db_env_password(password_env.as_deref())
         } else {
             None
         }
     });
+    let ca_cert_path = saved_conn
+        .and_then(|c| c.ca_cert_path.clone())
+        .or_else(|| saved_db.and_then(|d| d.ca_cert_path.clone()));
     Ok(ResolvedDbConn {
         engine,
         host,
@@ -2631,7 +3003,9 @@ fn resolve_db_connection_request(
         password_env,
         password: pw,
         windows_auth,
+        encrypt_connection,
         trust_server_certificate,
+        ca_cert_path,
         database_name: clean_opt(&req.database_name),
     })
 }
@@ -2662,9 +3036,9 @@ fn build_mssql_ui_config(conn: &ResolvedDbConn) -> Result<MsSqlConfig, String> {
         port: conn.port,
         instance_name: conn.instance_name.clone(),
         auth,
-        encrypt_connection: true,
+        encrypt_connection: conn.encrypt_connection,
         trust_server_certificate: conn.trust_server_certificate,
-        ca_cert_path: None,
+        ca_cert_path: conn.ca_cert_path.clone(),
         hostname_in_certificate: None,
         connect_timeout_secs: 5,
         metadata_timeout_secs: 10,
@@ -2764,7 +3138,7 @@ async fn test_database_connection_handler(
         .await,
         DatabaseEngine::PostgreSql => async {
             let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-            let pg_cfg = PgConfig::new(
+            let mut pg_cfg = PgConfig::new(
                 conn.host.clone(),
                 port,
                 conn.username
@@ -2773,6 +3147,10 @@ async fn test_database_connection_handler(
                 conn.password.clone(),
             )
             .with_command_timeout_secs(10);
+            if !conn.encrypt_connection {
+                pg_cfg.ssl_mode = "disable".to_string();
+            }
+            pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
             let mut details = Vec::new();
             match check_pg_tool_version(&pg_cfg, "pg_dump").await {
                 Ok(v) => details.push(format!("Client: {v}")),
@@ -2947,7 +3325,7 @@ async fn discover_databases_handler(
         DatabaseEngine::PostgreSql => {
             async {
                 let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-                let pg_cfg = PgConfig::new(
+                let mut pg_cfg = PgConfig::new(
                     conn.host.clone(),
                     port,
                     conn.username
@@ -2956,6 +3334,10 @@ async fn discover_databases_handler(
                     conn.password.clone(),
                 )
                 .with_command_timeout_secs(10);
+                if !conn.encrypt_connection {
+                    pg_cfg.ssl_mode = "disable".to_string();
+                }
+                pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
                 let ver = check_pg_tool_version(&pg_cfg, "psql")
                     .await
                     .unwrap_or_else(|_| format!("PostgreSQL {}:{port}", conn.host));
@@ -3038,8 +3420,10 @@ async fn remove_database_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, form.csrf_token.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
-    let mut candidate = state.config_snapshot();
+    let current = state.config_snapshot();
+    let mut candidate = current.clone();
     let name = form.name.trim().to_string();
     let before = candidate.databases.len();
     candidate
@@ -3070,11 +3454,11 @@ async fn remove_database_handler(
             .into_response()
         }
         Err(err) => render_settings_page(
-            &candidate,
+            &current,
             &state.config_path,
             &state.csrf_token,
-            candidate.locale,
-            candidate.theme,
+            current.locale,
+            current.theme,
             format!("Failed to update config: {err} (op={op_id})"),
             true,
         )
@@ -3163,6 +3547,29 @@ async fn cutover_action_handler(
     }
     let op_id = OperationId::new();
     let current = state.config_snapshot();
+    let minutes_since_foreign = match form
+        .minutes_since_foreign
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return render_settings_page(
+                    &current,
+                    &state.config_path,
+                    &state.csrf_token,
+                    current.locale,
+                    current.theme,
+                    format!("Cutover blocked: invalid minutes_since_foreign '{raw}' (op={op_id})"),
+                    true,
+                )
+                .into_response();
+            }
+        },
+        None => None,
+    };
     let pre = CutoverPreconditions {
         nas_restore_verified: form
             .nas_restore_verified
@@ -3172,7 +3579,7 @@ async fn cutover_action_handler(
             .foreign_tool_disabled
             .as_deref()
             .is_some_and(|v| v == "true" || v == "on" || v == "1"),
-        minutes_since_last_foreign_backup: form.minutes_since_foreign,
+        minutes_since_last_foreign_backup: minutes_since_foreign,
     };
 
     let mut sm = CutoverStateMachine::default();
@@ -3248,6 +3655,10 @@ async fn cutover_action_handler(
         )
         .into_response();
     }
+
+    // Serialize cutover backups against background scheduler/manual jobs (#99).
+    let exec_lock = state.coordinator.execution_lock();
+    let _exec_guard = exec_lock.lock().await;
 
     // Step 2 (#7): Execute a real regular (non-COPY_ONLY) FULL backup for every enabled source BEFORE activating Production!
     let full_summary = execute_scheduled_action_with_options(
@@ -3348,10 +3759,13 @@ async fn cutover_action_handler(
         .into_response();
     }
 
-    candidate.mode = sm.operating_mode();
-    match candidate.save(&state.config_path) {
+    // Re-read fresh config under `config_write_lock` so concurrent settings edits are never overwritten (#99).
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let mut fresh_candidate = state.config_snapshot();
+    fresh_candidate.mode = sm.operating_mode();
+    match fresh_candidate.save(&state.config_path) {
         Ok(()) => {
-            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh_candidate.clone();
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -3361,11 +3775,11 @@ async fn cutover_action_handler(
                 ));
             }
             render_settings_page(
-                &candidate,
+                &fresh_candidate,
                 &state.config_path,
                 &state.csrf_token,
-                candidate.locale,
-                candidate.theme,
+                fresh_candidate.locale,
+                fresh_candidate.theme,
                 format!("Production mode activated cleanly (op={op_id})."),
                 false,
             )
@@ -3381,12 +3795,13 @@ async fn cutover_action_handler(
                     err.to_string(),
                 ));
             }
+            let latest = state.config_snapshot();
             render_settings_page(
-                &current,
+                &latest,
                 &state.config_path,
                 &state.csrf_token,
-                current.locale,
-                current.theme,
+                latest.locale,
+                latest.theme,
                 format!("Cutover blocked: {err} (op={op_id})"),
                 true,
             )
@@ -3821,14 +4236,16 @@ fn render_settings_page(
             };
             let secret_ready = if d.windows_auth {
                 true
-            } else if let Some(env_name) =
-                d.password_env.as_deref().filter(|s| !s.trim().is_empty())
-            {
+            } else {
+                let env_name = d
+                    .password_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("DB2WORM_DB_PASSWORD");
                 std::env::var(env_name)
                     .ok()
                     .is_some_and(|v| !v.trim().is_empty())
-            } else {
-                true
             };
             let auth = if d.windows_auth {
                 "Windows Integrated (SSPI)".to_string()
@@ -4191,14 +4608,16 @@ fn build_connection_views(cfg: &DaemonConfig) -> Vec<DbmsConnectionView> {
             };
             let secret_ready = if c.windows_auth {
                 true
-            } else if let Some(env_name) =
-                c.password_env.as_deref().filter(|s| !s.trim().is_empty())
-            {
+            } else {
+                let env_name = c
+                    .password_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("DB2WORM_DB_PASSWORD");
                 std::env::var(env_name)
                     .ok()
                     .is_some_and(|v| !v.trim().is_empty())
-            } else {
-                true
             };
             let auth = if c.windows_auth {
                 "Windows SSPI".to_string()
@@ -4313,6 +4732,7 @@ fn build_job_summary_views(cfg: &DaemonConfig, locale: Locale) -> Vec<BackupJobS
                 flags.push("COPY_ONLY");
             }
             BackupJobSummaryView {
+                id_url: percent_encode_query_value(&j.id),
                 id: j.id.clone(),
                 name: j.name.clone(),
                 enabled: j.enabled,
@@ -4488,12 +4908,39 @@ fn render_backup_jobs_page(
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
+    render_backup_jobs_page_with_draft(
+        cfg,
+        csrf_token,
+        locale,
+        theme,
+        edit_id,
+        force_new,
+        None,
+        status_message,
+        status_is_error,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_backup_jobs_page_with_draft(
+    cfg: &DaemonConfig,
+    csrf_token: &str,
+    locale: Locale,
+    theme: Theme,
+    edit_id: Option<&str>,
+    force_new: bool,
+    draft_job: Option<BackupJobConfig>,
+    status_message: String,
+    status_is_error: bool,
+) -> Html<String> {
     let chrome = UiChrome::build(locale, theme, cfg.mode);
     let mut default_job = BackupJobConfig::default();
     if let Some(first_conn) = cfg.connections.first() {
         default_job.connection_id = first_conn.id.clone();
     }
-    let (editing_job, show_editor) = if let Some(id) = edit_id {
+    let (editing_job, show_editor) = if let Some(draft) = draft_job {
+        (draft, true)
+    } else if let Some(id) = edit_id {
         if let Some(found) = cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(id)) {
             (found.clone(), true)
         } else {
@@ -4567,6 +5014,7 @@ async fn save_backup_job_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let get_s = |k: &str| {
@@ -4591,7 +5039,9 @@ async fn save_backup_job_handler(
     };
 
     let name = get_s("name").unwrap_or_else(|| "Backup Job".to_string());
-    let id = get_s("id").unwrap_or_else(|| slugify_id(&name));
+    let editing_id = get_s("editing_id").or_else(|| get_s("id"));
+    let is_creating = editing_id.is_none();
+    let id = editing_id.unwrap_or_else(|| slugify_id(&name));
     let connection_id = get_s("connection_id").unwrap_or_default();
 
     // Collect selected databases from BOTH checkboxes (`selected_db`) and comma/newline text box (`selected_databases_csv`)
@@ -4624,44 +5074,25 @@ async fn save_backup_job_handler(
         })
         .unwrap_or_default();
 
-    let first_full_start_utc = match get_s("first_full_start_iso") {
+    let (first_full_start_utc, first_full_err) = match get_s("first_full_start_iso") {
         Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
-            Ok(dt) => Some(dt.with_timezone(&Utc)),
-            Err(e) => {
-                return render_backup_jobs_page(
-                    &current,
-                    &state.csrf_token,
-                    current.locale,
-                    current.theme,
-                    Some(&id),
-                    false,
-                    format!("Invalid First Full Start timestamp (use RFC3339 UTC, e.g. 2026-12-20T01:05:00Z): {e}"),
-                    true,
-                )
-                .into_response();
-            }
+            Ok(dt) => (Some(dt.with_timezone(&Utc)), None),
+            Err(e) => (
+                None,
+                Some(format!(
+                    "Invalid First Full Start timestamp (use RFC3339 UTC, e.g. 2026-12-20T01:05:00Z): {e}"
+                )),
+            ),
         },
-        None => None,
+        None => (None, None),
     };
 
-    let custom_7z_switches = match get_s("custom_7z_switches") {
+    let (custom_7z_switches, switches_err) = match get_s("custom_7z_switches") {
         Some(raw) => match parse_and_validate_7z_switches(&raw) {
-            Ok(v) => v,
-            Err(e) => {
-                return render_backup_jobs_page(
-                    &current,
-                    &state.csrf_token,
-                    current.locale,
-                    current.theme,
-                    Some(&id),
-                    false,
-                    format!("Rejected 7-Zip switches: {e}"),
-                    true,
-                )
-                .into_response();
-            }
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(format!("Rejected 7-Zip switches: {e}"))),
         },
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
 
     let job = BackupJobConfig {
@@ -4754,6 +5185,50 @@ async fn save_backup_job_handler(
         },
     };
 
+    let draft_for_retry = |mut j: BackupJobConfig| {
+        if is_creating {
+            j.id = String::new();
+        }
+        j
+    };
+
+    if is_creating
+        && current
+            .jobs
+            .iter()
+            .any(|existing| existing.id.eq_ignore_ascii_case(&id))
+    {
+        return render_backup_jobs_page_with_draft(
+            &current,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            None,
+            true,
+            Some(draft_for_retry(job)),
+            format!(
+                "Rejected backup job: a job with id '{id}' already exists. Edit the existing job or choose a distinct name (op={op_id})."
+            ),
+            true,
+        )
+        .into_response();
+    }
+
+    if let Some(err) = first_full_err.or(switches_err) {
+        return render_backup_jobs_page_with_draft(
+            &current,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            Some(&id),
+            false,
+            Some(draft_for_retry(job)),
+            err,
+            true,
+        )
+        .into_response();
+    }
+
     // Enforce daemon-level DB2WORM_SCRIPTS_DIR confinement before enabling OS scripts via Web UI (#93).
     if job.scripts.enabled {
         let os_scripts = [
@@ -4775,13 +5250,14 @@ async fn save_backup_job_handler(
                     .find_map(|p| validate_script_path_in_root(p, &root).err()),
             };
             if let Some(reason) = script_err {
-                return render_backup_jobs_page(
+                return render_backup_jobs_page_with_draft(
                     &current,
                     &state.csrf_token,
                     current.locale,
                     current.theme,
                     Some(&id),
                     false,
+                    Some(draft_for_retry(job)),
                     format!("Rejected custom OS script: {reason} (op={op_id})"),
                     true,
                 )
@@ -4792,7 +5268,7 @@ async fn save_backup_job_handler(
 
     let mut candidate = current.clone();
     candidate.jobs.retain(|j| !j.id.eq_ignore_ascii_case(&id));
-    candidate.jobs.push(job);
+    candidate.jobs.push(job.clone());
 
     match candidate.save(&state.config_path) {
         Ok(()) => {
@@ -4821,13 +5297,14 @@ async fn save_backup_job_handler(
             )
             .into_response()
         }
-        Err(err) => render_backup_jobs_page(
+        Err(err) => render_backup_jobs_page_with_draft(
             &current,
             &state.csrf_token,
             current.locale,
             current.theme,
             Some(&id),
             false,
+            Some(draft_for_retry(job)),
             format!("Rejected backup job: {err} (op={op_id})"),
             true,
         )
@@ -4844,6 +5321,7 @@ async fn delete_backup_job_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let mut candidate = state.config_snapshot();
@@ -4958,6 +5436,7 @@ async fn save_server_and_smtp_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let mut candidate = current.clone();
@@ -5068,6 +5547,7 @@ async fn save_connection_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let get_s = |k: &str| {
@@ -5085,7 +5565,32 @@ async fn save_connection_handler(
         _ => DatabaseEngine::MsSql,
     };
     let name = get_s("name").unwrap_or_else(|| "DBMS Server".to_string());
-    let id = get_s("id").unwrap_or_else(|| slugify_id(&name));
+    let explicit_id = get_s("editing_id").or_else(|| get_s("id"));
+    let is_creating = explicit_id.is_none();
+    let id = explicit_id.unwrap_or_else(|| slugify_id(&name));
+    if is_creating
+        && current
+            .connections
+            .iter()
+            .any(|c| c.id.eq_ignore_ascii_case(&id))
+    {
+        return render_settings_page(
+            &current,
+            &state.config_path,
+            &state.csrf_token,
+            current.locale,
+            current.theme,
+            format!(
+                "Rejected DBMS connection: a connection with id '{id}' already exists. Choose a distinct name or remove the existing connection first (op={op_id})."
+            ),
+            true,
+        )
+        .into_response();
+    }
+    let prev = current
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&id));
     let conn = DbmsConnectionConfig {
         id: id.clone(),
         name: name.clone(),
@@ -5099,9 +5604,13 @@ async fn save_connection_handler(
         encrypt_connection: get_b("encrypt_connection"),
         trust_server_certificate: engine == DatabaseEngine::MsSql
             && get_b("trust_server_certificate"),
-        ca_cert_path: get_s("ca_cert_path").map(PathBuf::from),
-        sql_server_staging_dir: get_s("sql_server_staging_dir").map(PathBuf::from),
-        enabled: true,
+        ca_cert_path: get_s("ca_cert_path")
+            .map(PathBuf::from)
+            .or_else(|| prev.and_then(|p| p.ca_cert_path.clone())),
+        sql_server_staging_dir: get_s("sql_server_staging_dir")
+            .map(PathBuf::from)
+            .or_else(|| prev.and_then(|p| p.sql_server_staging_dir.clone())),
+        enabled: prev.is_none_or(|p| p.enabled),
     };
     let mut candidate = current.clone();
     candidate
@@ -5157,6 +5666,7 @@ async fn remove_connection_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let current = state.config_snapshot();
@@ -5208,6 +5718,7 @@ async fn save_restore_task_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let get_s = |k: &str| {
@@ -5221,7 +5732,26 @@ async fn save_restore_task_handler(
             .is_some_and(|v| v == "true" || v == "on" || v == "1")
     };
     let name = get_s("name").unwrap_or_else(|| "Standby Mirror Task".to_string());
-    let id = get_s("id").unwrap_or_else(|| slugify_id(&name));
+    let explicit_id = get_s("editing_id").or_else(|| get_s("id"));
+    let is_creating = explicit_id.is_none();
+    let id = explicit_id.unwrap_or_else(|| slugify_id(&name));
+    if is_creating
+        && current
+            .restore_tasks
+            .iter()
+            .any(|t| t.id.eq_ignore_ascii_case(&id))
+    {
+        return render_restore_page(
+            &state,
+            &current,
+            &UiParams::default(),
+            format!(
+                "Rejected restore task: a task with id '{id}' already exists. Delete it first or choose a distinct name (op={op_id})."
+            ),
+            true,
+        )
+        .into_response();
+    }
     let task = RestoreMirrorTaskConfig {
         id: id.clone(),
         name: name.clone(),
@@ -5267,11 +5797,14 @@ async fn save_restore_task_handler(
             )
                 .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
+        Err(err) => render_restore_page(
+            &state,
+            &current,
+            &UiParams::default(),
             format!("Rejected restore task: {err} (op={op_id})"),
+            true,
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -5284,26 +5817,38 @@ async fn delete_restore_task_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
         return err.into_response();
     }
+    let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
-    let mut candidate = state.config_snapshot();
+    let current = state.config_snapshot();
+    let mut candidate = current.clone();
     candidate
         .restore_tasks
         .retain(|t| !t.id.eq_ignore_ascii_case(id.trim()));
-    if candidate.save(&state.config_path).is_ok() {
-        *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate;
-        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = cat.record_audit_event(&AuditEvent::success(
-            op_id,
-            "restore_tasks.delete",
-            format!("Deleted standby restore task '{id}'"),
-        ));
+    match candidate.save(&state.config_path) {
+        Ok(()) => {
+            *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate;
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "restore_tasks.delete",
+                format!("Deleted standby restore task '{id}'"),
+            ));
+            (
+                StatusCode::SEE_OTHER,
+                [(header::LOCATION, "/restore#section-standby")],
+            )
+                .into_response()
+        }
+        Err(err) => render_restore_page(
+            &state,
+            &current,
+            &UiParams::default(),
+            format!("Failed to delete restore task '{id}': {err} (op={op_id})"),
+            true,
+        )
+        .into_response(),
     }
-    (
-        StatusCode::SEE_OTHER,
-        [(header::LOCATION, "/restore#section-standby")],
-    )
-        .into_response()
 }
 
 async fn preview_restore_task_handler(
@@ -5349,7 +5894,7 @@ async fn preview_restore_task_handler(
         .catalog
         .lock()
         .map(|c| {
-            c.list_backups(None, 5_000)
+            c.list_backups(None, usize::MAX)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|r| r.manifest)

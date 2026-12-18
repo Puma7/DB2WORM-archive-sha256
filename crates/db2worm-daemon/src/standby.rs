@@ -1,13 +1,15 @@
+use std::collections::BTreeMap;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use db2worm_core::{
-    BackupManifest, DatabaseEngine, GIB, available_space_bytes, sanitize_identifier,
+    BackupManifest, DatabaseEngine, GIB, PgGlobalsStatus, available_space_bytes,
+    sanitize_identifier,
 };
 use db2worm_restore::{
-    MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
+    MsSqlRecoveryClause, MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script,
     select_latest_postgres_manifest,
 };
@@ -348,154 +350,235 @@ pub struct StandbyRestorePlan {
 }
 
 /// Computes a verified Restore / Warm-Standby Mirror plan from WORM manifests for `task` targeting `target_conn`.
+/// Supports wildcard `*` across all matching databases for the target engine, native `MsSqlRecoveryClause`
+/// rendering with safe path quoting, Linux/Windows separator handling, and honest PostgreSQL globals/mode notes (#96).
 pub fn build_standby_restore_plan(
     task: &RestoreMirrorTaskConfig,
     target_conn: &DbmsConnectionConfig,
     manifests: &[BackupManifest],
 ) -> Result<StandbyRestorePlan, String> {
-    let source_db = if task.source_database.trim() == "*" || task.source_database.trim().is_empty()
-    {
-        manifests
-            .first()
-            .map(|m| m.database_name.clone())
-            .ok_or_else(|| {
-                "No backup manifests available in catalog for standby task.".to_string()
-            })?
-    } else {
-        task.source_database.trim().to_string()
+    let relocate_str = match task.relocate_data_dir.as_ref() {
+        Some(p) => {
+            let s = p.display().to_string();
+            if s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                return Err("relocate_data_dir must not contain newlines or NUL bytes".to_string());
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
     };
 
-    let filtered: Vec<BackupManifest> = manifests
-        .iter()
-        .filter(|m| m.database_name.eq_ignore_ascii_case(&source_db))
-        .cloned()
-        .collect();
-    if filtered.is_empty() {
-        return Err(format!(
-            "No active backups found for source database '{source_db}'."
-        ));
+    let wildcard = task.source_database.trim() == "*" || task.source_database.trim().is_empty();
+    let mut grouped: BTreeMap<String, Vec<BackupManifest>> = BTreeMap::new();
+    for m in manifests {
+        if m.engine != target_conn.engine {
+            continue;
+        }
+        if !wildcard
+            && !m
+                .database_name
+                .eq_ignore_ascii_case(task.source_database.trim())
+        {
+            continue;
+        }
+        let key = m
+            .source_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&m.database_name)
+            .to_ascii_lowercase();
+        grouped.entry(key).or_default().push(m.clone());
     }
 
-    let target_db = task
+    if grouped.is_empty() {
+        return Err(if wildcard {
+            format!(
+                "No active {:?} backup manifests available in catalog for standby task.",
+                target_conn.engine
+            )
+        } else {
+            format!(
+                "No active {:?} backups found for source database '{}'.",
+                target_conn.engine,
+                task.source_database.trim()
+            )
+        });
+    }
+
+    let custom_target = task
         .target_database_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| source_db.clone(), str::to_string);
+        .filter(|s| !s.is_empty());
+    let multi_db = grouped.len() > 1;
+    let is_linux_target = relocate_str.as_deref().is_some_and(|s| s.starts_with('/'));
 
-    match target_conn.engine {
-        DatabaseEngine::MsSql => {
-            let plan = build_mssql_plan_from_manifests(&filtered, None)
-                .map_err(|e| format!("Failed to resolve MS SQL restore chain: {e}"))?;
-            let mut native_steps = Vec::with_capacity(plan.steps.len());
-            for (idx, step) in plan.steps.iter().enumerate() {
-                let matched = filtered
-                    .iter()
-                    .find(|m| m.archive_file_name == step.file_path);
-                let native_path = if let Some(m) = matched {
-                    format!(
-                        r"C:\DB2WORM-Standby\step_{idx:03}_{}\{}",
-                        m.backup_id, m.original_file_name
-                    )
-                } else {
-                    format!(r"C:\DB2WORM-Standby\step_{idx:03}\{}", step.file_path)
+    let mut source_dbs = Vec::with_capacity(grouped.len());
+    let mut target_dbs = Vec::with_capacity(grouped.len());
+    let mut total_steps = 0usize;
+    let mut earliest_covered: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut script_blocks = Vec::with_capacity(grouped.len());
+
+    for (_, filtered) in grouped {
+        let source_db = filtered[0].database_name.clone();
+        let target_db = match (multi_db, custom_target) {
+            (false, Some(t)) => t.to_string(),
+            (true, Some(prefix)) => format!("{prefix}_{source_db}"),
+            (_, None) => source_db.clone(),
+        };
+
+        let (step_count, covered_utc, block) = match target_conn.engine {
+            DatabaseEngine::MsSql => {
+                let plan = build_mssql_plan_from_manifests(&filtered, None).map_err(|e| {
+                    format!("Failed to resolve MS SQL restore chain for '{source_db}': {e}")
+                })?;
+                let mut native_steps = Vec::with_capacity(plan.steps.len());
+                for (idx, step) in plan.steps.iter().enumerate() {
+                    let matched = filtered
+                        .iter()
+                        .find(|m| m.archive_file_name == step.file_path);
+                    let native_path = if is_linux_target {
+                        if let Some(m) = matched {
+                            format!(
+                                "/var/tmp/db2worm-standby/step_{idx:03}_{}/{}",
+                                m.backup_id, m.original_file_name
+                            )
+                        } else {
+                            format!("/var/tmp/db2worm-standby/step_{idx:03}/{}", step.file_path)
+                        }
+                    } else if let Some(m) = matched {
+                        format!(
+                            r"C:\DB2WORM-Standby\step_{idx:03}_{}\{}",
+                            m.backup_id, m.original_file_name
+                        )
+                    } else {
+                        format!(r"C:\DB2WORM-Standby\step_{idx:03}\{}", step.file_path)
+                    };
+                    native_steps.push((step.backup_kind, native_path));
+                }
+                let first_full = plan.steps.first();
+                let recovery_clause = match task.restore_mode {
+                    RestoreMirrorMode::Recovery => MsSqlRecoveryClause::Recovery,
+                    RestoreMirrorMode::NoRecovery => MsSqlRecoveryClause::NoRecovery,
+                    RestoreMirrorMode::Standby => {
+                        let base_dir = relocate_str
+                            .as_deref()
+                            .unwrap_or(r"C:\DB2WORM-Standby")
+                            .trim_end_matches(['\\', '/']);
+                        let sep = if base_dir.starts_with('/') { '/' } else { '\\' };
+                        MsSqlRecoveryClause::Standby {
+                            undo_file_path: format!(
+                                "{base_dir}{sep}{}_standby.undo",
+                                sanitize_identifier(&target_db)
+                            ),
+                        }
+                    }
                 };
-                native_steps.push((step.backup_kind, native_path));
+                let script = generate_mssql_restore_script_with_options(
+                    &target_db,
+                    &native_steps,
+                    &MsSqlRestoreScriptOptions {
+                        allow_overwrite: task.overwrite_existing,
+                        stop_at_utc: None,
+                        server_utc_offset_minutes: first_full
+                            .and_then(|s| s.server_utc_offset_minutes),
+                        logical_files: first_full
+                            .map(|s| s.logical_files.as_slice())
+                            .unwrap_or(&[]),
+                        relocate_data_dir: relocate_str.as_deref(),
+                        recovery_clause,
+                    },
+                )
+                .map_err(|e| {
+                    format!("Failed to render MS SQL standby script for '{source_db}': {e}")
+                })?;
+                (plan.steps.len(), plan.covered_until_utc, script)
             }
-            let first_full = plan.steps.first();
-            let relocate_str = task
-                .relocate_data_dir
-                .as_ref()
-                .map(|p| p.display().to_string());
-            let mut script = generate_mssql_restore_script_with_options(
-                &target_db,
-                &native_steps,
-                &MsSqlRestoreScriptOptions {
-                    allow_overwrite: task.overwrite_existing,
-                    stop_at_utc: None,
-                    server_utc_offset_minutes: first_full.and_then(|s| s.server_utc_offset_minutes),
-                    logical_files: first_full
-                        .map(|s| s.logical_files.as_slice())
-                        .unwrap_or(&[]),
-                    relocate_data_dir: relocate_str.as_deref(),
-                },
-            )
-            .map_err(|e| format!("Failed to render MS SQL standby script: {e}"))?;
-
-            // Adjust final recovery clause for warm-standby log-shipping mirrors!
-            match task.restore_mode {
-                RestoreMirrorMode::Recovery => {}
-                RestoreMirrorMode::NoRecovery => {
-                    if let Some(pos) = script.rfind(", RECOVERY,") {
-                        script.replace_range(pos..pos + ", RECOVERY,".len(), ", NORECOVERY,");
-                    } else if let Some(pos) = script.rfind("WITH RECOVERY") {
-                        script.replace_range(pos..pos + "WITH RECOVERY".len(), "WITH NORECOVERY");
-                    }
-                }
-                RestoreMirrorMode::Standby => {
-                    let undo_dir = relocate_str.as_deref().unwrap_or(r"C:\DB2WORM-Standby");
-                    let undo_file = format!(
-                        r"{undo_dir}\{}_standby.undo",
-                        sanitize_identifier(&target_db)
+            DatabaseEngine::PostgreSql => {
+                let manifest = select_latest_postgres_manifest(&filtered, None).map_err(|e| {
+                    format!("Failed to select PostgreSQL backup for '{source_db}': {e}")
+                })?;
+                let safe_db = sanitize_identifier(&manifest.database_name);
+                let globals_name = format!("{safe_db}_globals.sql");
+                let has_globals = matches!(
+                    manifest.pg_globals_status,
+                    Some(PgGlobalsStatus::Included | PgGlobalsStatus::IncludedNoRolePasswords)
+                );
+                let mut script = generate_postgres_restore_script(
+                    &target_db,
+                    task.overwrite_existing,
+                    &manifest.original_file_name,
+                    has_globals.then_some(globals_name.as_str()),
+                )
+                .map_err(|e| {
+                    format!("Failed to render PostgreSQL standby script for '{source_db}': {e}")
+                })?;
+                if task.restore_mode != RestoreMirrorMode::Recovery {
+                    script = format!(
+                        "# NOTE: PostgreSQL logical pg_dump restores always finish online (RECOVERY); {:?} applies to SQL Server log shipping.\n{script}",
+                        task.restore_mode
                     );
-                    let clause = format!("STANDBY = N'{undo_file}'");
-                    if let Some(pos) = script.rfind(", RECOVERY,") {
-                        script
-                            .replace_range(pos..pos + ", RECOVERY,".len(), &format!(", {clause},"));
-                    } else if let Some(pos) = script.rfind("WITH RECOVERY") {
-                        script.replace_range(
-                            pos..pos + "WITH RECOVERY".len(),
-                            &format!("WITH {clause}"),
-                        );
-                    }
                 }
+                (1, manifest.created_at_utc, script)
             }
+        };
 
-            Ok(StandbyRestorePlan {
-                task_id: task.id.clone(),
-                task_name: task.name.clone(),
-                source_database: source_db,
-                target_database: target_db,
-                target_connection_name: target_conn.name.clone(),
-                engine: "MsSql".to_string(),
-                restore_mode: task.restore_mode,
-                step_count: plan.steps.len(),
-                covered_until_utc: plan.covered_until_utc.to_rfc3339(),
-                script_preview: format!(
-                    "-- Standby Mirror Target: {} ({})\n-- Source WORM Subdir: {}\n-- Mode: {:?}\n\n{script}",
-                    target_conn.name, target_conn.host, task.source_worm_subdir, task.restore_mode
-                ),
-            })
-        }
-        DatabaseEngine::PostgreSql => {
-            let manifest = select_latest_postgres_manifest(&filtered, None)
-                .map_err(|e| format!("Failed to select PostgreSQL backup: {e}"))?;
-            let safe_db = sanitize_identifier(&manifest.database_name);
-            let globals = format!("{safe_db}_globals.sql");
-            let script = generate_postgres_restore_script(
-                &target_db,
-                task.overwrite_existing,
-                &manifest.original_file_name,
-                Some(&globals),
-            )
-            .map_err(|e| format!("Failed to render PostgreSQL standby script: {e}"))?;
-            Ok(StandbyRestorePlan {
-                task_id: task.id.clone(),
-                task_name: task.name.clone(),
-                source_database: source_db,
-                target_database: target_db,
-                target_connection_name: target_conn.name.clone(),
-                engine: "PostgreSql".to_string(),
-                restore_mode: task.restore_mode,
-                step_count: 1,
-                covered_until_utc: manifest.created_at_utc.to_rfc3339(),
-                script_preview: format!(
-                    "# Standby Mirror Target: {} ({})\n# Source WORM Subdir: {}\n\n{script}",
-                    target_conn.name, target_conn.host, task.source_worm_subdir
-                ),
-            })
-        }
+        source_dbs.push(source_db);
+        target_dbs.push(target_db);
+        total_steps += step_count;
+        earliest_covered = Some(match earliest_covered {
+            Some(prev) => prev.min(covered_utc),
+            None => covered_utc,
+        });
+        script_blocks.push(block);
     }
+
+    let covered = earliest_covered
+        .map(|ts| ts.to_rfc3339())
+        .unwrap_or_default();
+    let (engine_label, header) = match target_conn.engine {
+        DatabaseEngine::MsSql => (
+            "MsSql".to_string(),
+            format!(
+                "-- Standby Mirror Target: {} ({})\n-- Source WORM Subdir: {}\n-- Mode: {:?}\n-- Databases ({}): {}\n\n",
+                target_conn.name,
+                target_conn.host,
+                task.source_worm_subdir,
+                task.restore_mode,
+                source_dbs.len(),
+                source_dbs.join(", ")
+            ),
+        ),
+        DatabaseEngine::PostgreSql => (
+            "PostgreSql".to_string(),
+            format!(
+                "# Standby Mirror Target: {} ({})\n# Source WORM Subdir: {}\n# Databases ({}): {}\n\n",
+                target_conn.name,
+                target_conn.host,
+                task.source_worm_subdir,
+                source_dbs.len(),
+                source_dbs.join(", ")
+            ),
+        ),
+    };
+
+    Ok(StandbyRestorePlan {
+        task_id: task.id.clone(),
+        task_name: task.name.clone(),
+        source_database: source_dbs.join(", "),
+        target_database: target_dbs.join(", "),
+        target_connection_name: target_conn.name.clone(),
+        engine: engine_label,
+        restore_mode: task.restore_mode,
+        step_count: total_steps,
+        covered_until_utc: covered,
+        script_preview: format!("{header}{}", script_blocks.join("\n\n")),
+    })
 }
 
 #[cfg(test)]
@@ -693,24 +776,86 @@ mod tests {
         let norec = build_standby_restore_plan(&task, &mssql_conn, std::slice::from_ref(&manifest))
             .unwrap();
         assert!(norec.script_preview.contains("NORECOVERY"));
+        assert!(!norec.script_preview.contains("DBCC CHECKDB"));
         assert!(norec.script_preview.contains("eazybusiness_Mirror"));
 
+        // Standby with single-quote in relocate_data_dir escapes safely & rejects newlines (#96)
         task.restore_mode = RestoreMirrorMode::Standby;
+        task.relocate_data_dir = Some(PathBuf::from(r"D:\SQL'Data\"));
         let standby =
             build_standby_restore_plan(&task, &mssql_conn, std::slice::from_ref(&manifest))
                 .unwrap();
-        assert!(standby.script_preview.contains("STANDBY = N'"));
+        assert!(
+            standby
+                .script_preview
+                .contains(r"STANDBY = N'D:\SQL''Data\eazybusiness_Mirror_standby.undo'")
+        );
+
+        let mut bad_reloc = task.clone();
+        bad_reloc.relocate_data_dir = Some(PathBuf::from("D:\\SQL\n!!whoami"));
+        assert!(
+            build_standby_restore_plan(&bad_reloc, &mssql_conn, std::slice::from_ref(&manifest))
+                .is_err()
+        );
+
+        // Wildcard `*` plans ALL matching databases + Linux `/` paths work cleanly (#96)
+        let mut second_manifest = manifest.clone();
+        second_manifest.backup_id = BackupId::new();
+        second_manifest.database_name = "mandant2".to_string();
+        second_manifest.archive_file_name = "mandant2_full.7z".to_string();
+        second_manifest.original_file_name = "mandant2.bak".to_string();
+        let mut linux_multi = task.clone();
+        linux_multi.restore_mode = RestoreMirrorMode::Standby;
+        linux_multi.relocate_data_dir = Some(PathBuf::from("/var/opt/mssql/standby/"));
+        linux_multi.target_database_name = Some("Mirror".to_string());
+        let multi_plan = build_standby_restore_plan(
+            &linux_multi,
+            &mssql_conn,
+            &[manifest.clone(), second_manifest],
+        )
+        .unwrap();
+        assert_eq!(multi_plan.step_count, 2);
+        assert!(multi_plan.source_database.contains("eazybusiness"));
+        assert!(multi_plan.source_database.contains("mandant2"));
+        assert!(
+            multi_plan
+                .script_preview
+                .contains("/var/opt/mssql/standby/Mirror_eazybusiness_standby.undo")
+        );
+        assert!(
+            multi_plan
+                .script_preview
+                .contains("/var/tmp/db2worm-standby/")
+        );
+
+        // Empty / mismatched manifests return clean errors
+        assert!(build_standby_restore_plan(&task, &mssql_conn, &[]).is_err());
+        let mut missing_db_task = task.clone();
+        missing_db_task.source_database = "nonexistent".to_string();
+        assert!(
+            build_standby_restore_plan(
+                &missing_db_task,
+                &mssql_conn,
+                std::slice::from_ref(&manifest)
+            )
+            .is_err()
+        );
 
         task.restore_mode = RestoreMirrorMode::Recovery;
+        task.relocate_data_dir = Some(PathBuf::from("  "));
         let rec = build_standby_restore_plan(&task, &mssql_conn, std::slice::from_ref(&manifest))
             .unwrap();
         assert!(rec.script_preview.contains("RECOVERY"));
+        assert!(rec.script_preview.contains("DBCC CHECKDB"));
 
         let mut pg_manifest = manifest;
         pg_manifest.engine = DatabaseEngine::PostgreSql;
         pg_manifest.database_name = "shopdb".to_string();
         pg_manifest.original_file_name = "shopdb_FULL.dump".to_string();
         pg_manifest.mssql_lsn = None;
+        pg_manifest.pg_globals_status = Some(PgGlobalsStatus::Missing {
+            reason: "permission denied".to_string(),
+        });
         let pg_conn = DbmsConnectionConfig {
             id: "mirror-pg".to_string(),
             name: "Standby PG".to_string(),
@@ -729,8 +874,22 @@ mod tests {
         };
         task.source_database = "shopdb".to_string();
         task.target_database_name = None;
-        let pg_plan = build_standby_restore_plan(&task, &pg_conn, &[pg_manifest]).unwrap();
+        task.restore_mode = RestoreMirrorMode::NoRecovery;
+        let pg_plan =
+            build_standby_restore_plan(&task, &pg_conn, std::slice::from_ref(&pg_manifest))
+                .unwrap();
         assert!(pg_plan.script_preview.contains("pg_restore"));
+        assert!(!pg_plan.script_preview.contains("shopdb_globals.sql"));
+        assert!(pg_plan.script_preview.contains("always finish online"));
         assert_eq!(pg_plan.target_database, "shopdb");
+
+        pg_manifest.pg_globals_status = Some(PgGlobalsStatus::Included);
+        task.restore_mode = RestoreMirrorMode::Recovery;
+        let pg_with_globals = build_standby_restore_plan(&task, &pg_conn, &[pg_manifest]).unwrap();
+        assert!(
+            pg_with_globals
+                .script_preview
+                .contains("shopdb_globals.sql")
+        );
     }
 }

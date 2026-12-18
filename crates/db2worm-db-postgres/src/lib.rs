@@ -301,6 +301,11 @@ mod tests {
 
         let psql_args = build_psql_discover_args(&cfg);
         assert!(psql_args.contains(&"--tuples-only".to_string()));
+        assert!(
+            psql_args
+                .iter()
+                .any(|a| a.contains("has_database_privilege(datname, 'CONNECT')"))
+        );
         assert!(!psql_args.iter().any(|a| a.contains("super-secret-pg")));
         let parsed = parse_psql_discover_output("\npostgres|8540219\nshop_prod|104857600\n|0\n");
         assert_eq!(parsed.len(), 2);

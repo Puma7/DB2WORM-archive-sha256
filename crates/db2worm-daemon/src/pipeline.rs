@@ -421,13 +421,7 @@ fn save_pending_record(data_dir: &Path, rec: &PendingUploadRecord) -> Result<(),
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
     }
-    #[cfg(unix)]
-    std::fs::rename(&tmp, &path)?;
-    #[cfg(not(unix))]
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&path);
-        std::fs::rename(&tmp, &path)?;
-    }
+    db2worm_core::atomic_replace_file(&tmp, &path)?;
     Ok(())
 }
 
@@ -435,6 +429,15 @@ fn save_pending_record(data_dir: &Path, rec: &PendingUploadRecord) -> Result<(),
 pub fn list_pending_uploads(
     data_dir: &Path,
     database_name: Option<&str>,
+) -> Vec<PendingUploadRecord> {
+    list_pending_uploads_for_source(data_dir, database_name, None)
+}
+
+/// Lists persisted pending uploads filtered by database name and optional `source_id` (#20, #103).
+pub fn list_pending_uploads_for_source(
+    data_dir: &Path,
+    database_name: Option<&str>,
+    source_id: Option<&str>,
 ) -> Vec<PendingUploadRecord> {
     let dir = pending_uploads_dir(data_dir);
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -449,6 +452,11 @@ pub fn list_pending_uploads(
         if let Ok(raw) = std::fs::read_to_string(&path)
             && let Ok(rec) = serde_json::from_str::<PendingUploadRecord>(&raw)
             && database_name.is_none_or(|db| rec.database_name.eq_ignore_ascii_case(db))
+            && source_id.is_none_or(|sid| {
+                rec.source_id
+                    .as_deref()
+                    .is_none_or(|rs| rs.eq_ignore_ascii_case(sid))
+            })
         {
             records.push(rec);
         }
@@ -468,7 +476,32 @@ pub async fn replay_pending_uploads(
     archive_password: Option<&SecretString>,
     observed_worm_level: WormProtectionLevel,
 ) -> Result<usize, PipelineError> {
-    let pending = list_pending_uploads(&cfg.data_dir, database_name);
+    replay_pending_uploads_for_source(
+        cfg,
+        archiver,
+        backend,
+        catalog,
+        database_name,
+        None,
+        archive_password,
+        observed_worm_level,
+    )
+    .await
+}
+
+/// Replays pending uploads scoped to an optional `source_id`, enforcing encryption and atomic manifest publication (#20, #98, #103).
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_pending_uploads_for_source(
+    cfg: &DaemonConfig,
+    archiver: &SevenZipArchiver,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: Option<&str>,
+    source_id: Option<&str>,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+) -> Result<usize, PipelineError> {
+    let pending = list_pending_uploads_for_source(&cfg.data_dir, database_name, source_id);
     if pending.is_empty() {
         return Ok(0);
     }
@@ -481,13 +514,29 @@ pub async fn replay_pending_uploads(
 
     for mut rec in pending {
         let op_id = OperationId::new();
-        // 1) Ensure encrypted/compressed archive + manifest exist locally.
-        let (local_archive_path, manifest) = match (
-            rec.local_archive_path.clone(),
-            rec.manifest.clone(),
-        ) {
-            (Some(arch), Some(m)) if arch.is_file() => (arch, m),
-            _ => {
+        // 1) Ensure encrypted/compressed archive + manifest exist locally (never reuse plaintext cache when encryption is on, #98).
+        let cached_valid = match (&rec.local_archive_path, &rec.manifest) {
+            (Some(arch), Some(m)) if arch.is_file() => {
+                if cfg.encrypt_archives && !m.encrypted {
+                    if !rec.local_native_path.is_file() {
+                        return Err(PipelineError::UnencryptedArchiveRejected);
+                    }
+                    warn!(
+                        operation_id = %op_id,
+                        backup_id = %rec.backup_id,
+                        "Cached pending archive is unencrypted while encrypt_archives = true; re-compressing encrypted (#98)"
+                    );
+                    let _ = std::fs::remove_file(arch);
+                    None
+                } else {
+                    Some((arch.clone(), m.clone()))
+                }
+            }
+            _ => None,
+        };
+        let (local_archive_path, manifest) = match cached_valid {
+            Some(pair) => pair,
+            None => {
                 if !rec.local_native_path.is_file() {
                     return Err(PipelineError::Producer(format!(
                         "Pending {} segment '{}' is missing its native file '{}' on disk — manual investigation required before continuing log chain",
@@ -570,12 +619,37 @@ pub async fn replay_pending_uploads(
             }
             if backend.file_size(&manifest_rel).await?.unwrap_or(0) == 0 {
                 let manifest_json = manifest.to_pretty_json()?;
-                match backend
-                    .write_bytes(&manifest_rel, manifest_json.as_bytes())
-                    .await
-                {
-                    Ok(()) | Err(StorageError::AlreadyExists(_)) => {}
-                    Err(err) => return Err(PipelineError::Storage(err)),
+                if backend.supports_atomic_direct_put() {
+                    match backend
+                        .write_bytes(&manifest_rel, manifest_json.as_bytes())
+                        .await
+                    {
+                        Ok(()) | Err(StorageError::AlreadyExists(_)) => {}
+                        Err(err) => return Err(PipelineError::Storage(err)),
+                    }
+                } else {
+                    // Atomic `.part` -> `rename_no_replace` manifest publish on SMB/local shares (#98).
+                    let manifest_part = format!("{manifest_rel}.part");
+                    if let Err(err) = backend
+                        .write_bytes(&manifest_part, manifest_json.as_bytes())
+                        .await
+                    {
+                        let _ = backend.delete_file(&manifest_part).await;
+                        return Err(PipelineError::Storage(err));
+                    }
+                    match backend
+                        .rename_no_replace(&manifest_part, &manifest_rel)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(StorageError::AlreadyExists(_)) => {
+                            let _ = backend.delete_file(&manifest_part).await;
+                        }
+                        Err(err) => {
+                            let _ = backend.delete_file(&manifest_part).await;
+                            return Err(PipelineError::Storage(err));
+                        }
+                    }
                 }
             }
         } else {
@@ -1050,8 +1124,35 @@ pub async fn execute_backup_pipeline_with_options(
         }
     }
 
-    // Reconcile any previously partial `pending_delete` rows + newly eligible `ret_plan.deletable` rows.
-    let mut to_purge: Vec<db2worm_catalog::CatalogBackupRow> = pending_rows;
+    // Reconcile previously partial `pending_delete` rows + newly eligible `ret_plan.deletable` rows.
+    // When `aborted_no_fresh_full` is set, only finish removing manifests whose archive is ALREADY gone;
+    // restore any still-present archive back to `LIFECYCLE_ACTIVE` so no intact anchor is deleted (#98).
+    let mut to_purge: Vec<db2worm_catalog::CatalogBackupRow> = Vec::new();
+    for row in pending_rows {
+        if ret_plan.aborted_no_fresh_full {
+            match backend.file_size(&row.rel_path).await {
+                Ok(None) => to_purge.push(row),
+                Ok(Some(_)) => {
+                    warn!(
+                        path = %row.rel_path,
+                        "Retention aborted (no fresh FULL); restoring still-present pending_delete row to active (#98)"
+                    );
+                    if let Ok(cat) = catalog.lock() {
+                        let _ = cat.mark_backup_lifecycle(
+                            row.manifest.backup_id,
+                            &row.target_id,
+                            LIFECYCLE_ACTIVE,
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(path = %row.rel_path, error = %err, "Unable to inspect pending_delete row while retention aborted");
+                }
+            }
+        } else {
+            to_purge.push(row);
+        }
+    }
     for candidate in &ret_plan.deletable {
         if let Some(row) = existing
             .iter()
@@ -1088,7 +1189,16 @@ pub async fn execute_backup_pipeline_with_options(
                 false
             }
             Err(err) => {
-                warn!(path = %row.rel_path, error = %err, "Retention archive delete deferred");
+                // Any non-NotFound delete failure means the archive may still exist on storage:
+                // restore `LIFECYCLE_ACTIVE` so catalogs/restores and fresh-full guards remain honest (#98).
+                warn!(path = %row.rel_path, error = %err, "Retention archive delete failed; restoring lifecycle to active (#98)");
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.mark_backup_lifecycle(
+                        row.manifest.backup_id,
+                        &row.target_id,
+                        LIFECYCLE_ACTIVE,
+                    );
+                }
                 false
             }
         };
@@ -1376,28 +1486,54 @@ pub async fn execute_automated_restore_test(
     database_name: &str,
     archive_password: Option<&SecretString>,
 ) -> Result<RestoreTestRecord, PipelineError> {
-    execute_automated_restore_test_with_verifier(
+    execute_automated_restore_test_for_source(
         cfg,
         backend,
         archiver,
         catalog,
         database_name,
+        None,
         archive_password,
         None,
     )
     .await
 }
 
-/// Automated Restore-Test runner with optional `LiveRestoreVerifier` (#4, #65):
-/// - Extracts under `<data_dir>/restore_tests/<op_id>` (never system `/tmp`, with DiskGuard pre-check & auto-cleanup).
-/// - Persists failed AND unverified runs into `CatalogStore` so an older passing test never masks a newer failure.
-/// - Sets `checkdb_passed = true` and `passed = true` ONLY when a live verifier actually executes an isolated restore & check!
+/// Automated Restore-Test runner with optional `LiveRestoreVerifier` (#4, #65).
 pub async fn execute_automated_restore_test_with_verifier(
     cfg: &DaemonConfig,
     backend: &dyn StorageBackend,
     archiver: &SevenZipArchiver,
     catalog: &Mutex<CatalogStore>,
     database_name: &str,
+    archive_password: Option<&SecretString>,
+    verifier: Option<&dyn LiveRestoreVerifier>,
+) -> Result<RestoreTestRecord, PipelineError> {
+    execute_automated_restore_test_for_source(
+        cfg,
+        backend,
+        archiver,
+        catalog,
+        database_name,
+        None,
+        archive_password,
+        verifier,
+    )
+    .await
+}
+
+/// Automated Restore-Test runner with optional `source_id` disambiguation and `LiveRestoreVerifier` (#4, #65, #95, #103):
+/// - Extracts under `<data_dir>/restore_tests/<op_id>` (never system `/tmp`, with DiskGuard pre-check & auto-cleanup).
+/// - Persists failed AND unverified runs into `CatalogStore` so an older passing test never masks a newer failure.
+/// - Sets `checkdb_passed = true` and `passed = true` ONLY when a live verifier actually executes an isolated restore & check!
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_automated_restore_test_for_source(
+    cfg: &DaemonConfig,
+    backend: &dyn StorageBackend,
+    archiver: &SevenZipArchiver,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    source_id: Option<&str>,
     archive_password: Option<&SecretString>,
     verifier: Option<&dyn LiveRestoreVerifier>,
 ) -> Result<RestoreTestRecord, PipelineError> {
@@ -1410,8 +1546,21 @@ pub async fn execute_automated_restore_test_with_verifier(
         check_network_gate(cfg).await?;
         let timelines = reconstruct_all_timelines(backend, &cfg.storage.subdir).await?;
         let timeline = timelines
-            .into_iter()
-            .find(|t| t.database_name.eq_ignore_ascii_case(database_name))
+            .iter()
+            .find(|t| {
+                t.database_name.eq_ignore_ascii_case(database_name)
+                    && source_id.is_some_and(|sid| {
+                        t.source_id
+                            .as_deref()
+                            .is_some_and(|ts| ts.eq_ignore_ascii_case(sid))
+                    })
+            })
+            .or_else(|| {
+                timelines
+                    .iter()
+                    .find(|t| t.database_name.eq_ignore_ascii_case(database_name))
+            })
+            .cloned()
             .ok_or_else(|| {
                 PipelineError::Restore(db2worm_restore::RestoreError::NoManifestsFound(
                     database_name.to_string(),
@@ -1439,9 +1588,19 @@ pub async fn execute_automated_restore_test_with_verifier(
                 &dump_path,
                 globals_path.as_deref(),
             )?;
-            // Validate PostgreSQL Custom-format magic header (`PGDMP`) before claiming archive is valid (#4).
-            let raw_head = std::fs::read(&dump_path)?;
-            if !raw_head.starts_with(b"PGDMP") {
+            // Validate PostgreSQL Custom-format 5-byte magic header (`PGDMP`) without reading full dump into RAM (#4, #95).
+            let mut magic = [0u8; 5];
+            {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&dump_path)?;
+                f.read_exact(&mut magic).map_err(|err| {
+                    PipelineError::Producer(format!(
+                        "Extracted PostgreSQL payload '{}' is too short or unreadable for PGDMP header check: {err}",
+                        dump_path
+                    ))
+                })?;
+            }
+            if &magic != b"PGDMP" {
                 return Err(PipelineError::Producer(format!(
                     "Extracted PostgreSQL payload '{}' lacks valid PGDMP custom-format header",
                     dump_path
@@ -1522,6 +1681,7 @@ pub async fn execute_automated_restore_test_with_verifier(
                         .map(|s| s.logical_files.as_slice())
                         .unwrap_or(&[]),
                     relocate_data_dir: None,
+                    ..Default::default()
                 },
             )?;
             let (passed, checkdb_passed, summary) = if let Some(live) = verifier {

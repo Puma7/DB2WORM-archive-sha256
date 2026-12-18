@@ -70,11 +70,11 @@
         </span>
       </div>
       <div class="timeline-track">
-        <a class="tl-node {% if stop_at.is_empty() %}selected{% endif %}" href="/restore?db={{ selected_db }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Neuesten vollständig wiederherstellbaren Stand wählen{% else %}Select latest intact recovery point{% endif %}">
+        <a class="tl-node {% if stop_at.is_empty() %}selected{% endif %}" href="/restore?db={{ selected_db_url }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Neuesten vollständig wiederherstellbaren Stand wählen{% else %}Select latest intact recovery point{% endif %}">
           {% if is_de %}★ Neuester Stand{% else %}★ Latest{% endif %}
         </a>
         {% for pt in timeline_points %}
-        <a class="tl-node {{ pt.kind_class }} {% if pt.selected %}selected{% endif %}" href="/restore?db={{ selected_db }}&stop_at={{ pt.timestamp_rfc3339 }}&lang={{ lang }}&theme={{ theme }}" data-tip="{{ pt.display_label }}">
+        <a class="tl-node {{ pt.kind_class }} {% if pt.selected %}selected{% endif %}" href="/restore?db={{ selected_db_url }}&stop_at={{ pt.timestamp_url_encoded }}&lang={{ lang }}&theme={{ theme }}" data-tip="{{ pt.display_label }}">
           <span class="tl-dot"></span>
           <span>{{ pt.kind }}</span>
           <span class="small">{{ pt.short_time }}</span>
@@ -166,9 +166,9 @@
 <div class="card" id="section-standby">
   <div class="card-header">
     <div>
-      <h2>{% if is_de %}Automatisierte Restore- &amp; Warm-Standby-Mirror-Tasks{% else %}Automated Restore &amp; Warm-Standby Mirror Tasks{% endif %}</h2>
+      <h2>{% if is_de %}Restore- &amp; Warm-Standby-Mirror-Pläne (Skript-Generator){% else %}Restore &amp; Warm-Standby Mirror Plans (Script Generator){% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Stellt neue Backups direkt aus dem WORM-Speicher auf einer anderen Datenbank oder einem Standby-/Mirror-Server wieder her — für sofortige Ausfallsicherheit (<code>NORECOVERY</code>, <code>STANDBY</code> oder <code>RECOVERY</code>).{% else %}Automatically restores newly created WORM backups onto a secondary database or mirror DBMS server so your failover target stays permanently warm (<code>NORECOVERY</code>, <code>STANDBY</code>, or <code>RECOVERY</code>).{% endif %}
+        {% if is_de %}Konfiguriert und generiert geprüfte Wiederherstellungspläne und SQL-/Shell-Skripte (<code>NORECOVERY</code>, <code>STANDBY</code> oder <code>RECOVERY</code>) auf Basis des lokalen WORM-Katalogs — zur Ausführung über <code>db2worm-restore</code> oder auf dem Ziel-Server.{% else %}Configures and generates verified restore plans and SQL/shell scripts (<code>NORECOVERY</code>, <code>STANDBY</code>, or <code>RECOVERY</code>) from your catalog — ready to execute via <code>db2worm-restore</code> or on your standby server.{% endif %}
       </div>
     </div>
     <span class="badge badge-info">{{ restore_tasks.len() }} {% if is_de %}Tasks{% else %}tasks{% endif %}</span>
@@ -315,6 +315,18 @@
 </div>
 
 <script>
+  async function parseJsonResponse(resp) {
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error('HTTP ' + resp.status + ': ' + (text.trim() || resp.statusText));
+    }
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      throw new Error('Invalid JSON response (HTTP ' + resp.status + ')');
+    }
+  }
+
   async function previewStandbyTask(btn) {
     const taskId = btn.dataset.taskId || '';
     btn.disabled = true;
@@ -328,7 +340,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': '{{ csrf_token }}' },
         body: JSON.stringify({ csrf_token: '{{ csrf_token }}', task_id: taskId })
       });
-      const data = await resp.json();
+      const data = await parseJsonResponse(resp);
       if (!data.ok || !data.plan) {
         box.className = 'inline-result show err';
         box.textContent = data.error || 'Preview failed';

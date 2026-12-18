@@ -290,18 +290,7 @@ impl DaemonConfig {
             f.write_all(body.as_bytes())?;
             f.sync_all()?;
         }
-        #[cfg(unix)]
-        std::fs::rename(&tmp_path, path)?;
-        #[cfg(not(unix))]
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                std::fs::rename(&tmp_path, path)?;
-            } else {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(ConfigError::Io(err));
-            }
-        }
+        db2worm_core::atomic_replace_file(&tmp_path, path)?;
         Ok(())
     }
 

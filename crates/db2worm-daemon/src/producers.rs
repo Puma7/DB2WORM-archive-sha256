@@ -65,9 +65,19 @@ pub fn build_source_id(target: &DatabaseTargetConfig, database_name: &str) -> St
     format!("{eng}:{}:{port}:{inst}:{database_name}", target.host.trim())
 }
 
-/// Resolves both daemon-side and SQL-Server-side absolute staging paths (#24).
-/// When `sql_server_staging_dir` is configured (e.g., remote host or Docker SQL container),
-/// the per-operation leaf directory is appended cleanly under the server-side root.
+fn join_remote_server_path(base: &Path, child: &str) -> PathBuf {
+    let base_str = base.to_string_lossy();
+    if base_str.starts_with('/') {
+        let trimmed = base_str.trim_end_matches('/');
+        PathBuf::from(format!("{trimmed}/{child}"))
+    } else {
+        base.join(child)
+    }
+}
+
+/// Resolves both daemon-side and SQL-Server-side absolute staging paths (#24, #103).
+/// When `sql_server_staging_dir` is configured (e.g., remote host or Linux SQL container),
+/// the per-operation leaf directory is appended using the target OS path separator.
 pub fn resolve_mssql_staging_paths(
     target: &DatabaseTargetConfig,
     daemon_staging_dir: &Path,
@@ -85,8 +95,9 @@ pub fn resolve_mssql_staging_paths(
     if let Some(ref server_root) = target.sql_server_staging_dir {
         let op_leaf = abs_daemon
             .file_name()
+            .and_then(|n| n.to_str())
             .ok_or_else(|| PipelineError::Producer("staging_dir missing leaf".to_string()))?;
-        let server_op_dir = server_root.join(op_leaf);
+        let server_op_dir = join_remote_server_path(server_root, op_leaf);
         Ok((abs_daemon, server_op_dir, server_root.clone()))
     } else {
         Ok((abs_daemon.clone(), abs_daemon, daemon_root))
@@ -264,7 +275,7 @@ impl BackupProducer for MsSqlBackupProducer {
             sanitize_identifier(database_name),
             effective_kind.as_str()
         );
-        let server_file_path = server_dir.join(&file_name);
+        let server_file_path = join_remote_server_path(&server_dir, &file_name);
         let daemon_file_path = daemon_dir.join(&file_name);
         let server_out_str = server_file_path.to_string_lossy().into_owned();
 
@@ -353,12 +364,28 @@ impl PostgresBackupProducer {
                 self.target.name
             ))
         })?;
-        let pw = self
+        let pw = if let Some(key) = self
             .target
             .password_env
             .as_deref()
-            .and_then(|key| std::env::var(key).ok())
-            .map(SecretString::new);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match std::env::var(key) {
+                Ok(val) if !val.trim().is_empty() => Some(SecretString::new(val)),
+                _ => {
+                    return Err(PipelineError::Producer(format!(
+                        "PostgreSQL password env var '{key}' is not set or blank for '{}'",
+                        self.target.name
+                    )));
+                }
+            }
+        } else {
+            std::env::var("DB2WORM_DB_PASSWORD")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(SecretString::new)
+        };
         let mut pg_cfg = PgConfig::new(
             self.target.host.clone(),
             self.target.port.unwrap_or(DEFAULT_POSTGRES_PORT),

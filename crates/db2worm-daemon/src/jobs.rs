@@ -748,6 +748,12 @@ pub fn validate_multi_server_config(
         if !job_ids.insert(job.id.trim().to_ascii_lowercase()) {
             return Err(format!("duplicate backup job id '{}'", job.id));
         }
+        if job.enabled && job.connection_id.trim().is_empty() {
+            return Err(format!(
+                "Enabled backup job '{}' must select a DBMS connection",
+                job.name
+            ));
+        }
         if !job.connection_id.trim().is_empty()
             && !conn_ids.contains(&job.connection_id.trim().to_ascii_lowercase())
         {
@@ -775,6 +781,19 @@ pub fn validate_multi_server_config(
                 job.name
             ));
         }
+        if job.enabled && job.compression.encrypt && job.compression.password_env.trim().is_empty()
+        {
+            return Err(format!(
+                "Enabled backup job '{}' with encryption enabled requires a non-empty password_env",
+                job.name
+            ));
+        }
+        if job.scripts.enabled && job.scripts.timeout_secs == 0 {
+            return Err(format!(
+                "Backup job '{}': scripts.timeout_secs must be >= 1",
+                job.name
+            ));
+        }
         if !job.compression.custom_7z_switches.is_empty() {
             parse_and_validate_7z_switches(&job.compression.custom_7z_switches.join(" "))?;
         }
@@ -788,12 +807,27 @@ pub fn validate_multi_server_config(
         if !rt_ids.insert(task.id.trim().to_ascii_lowercase()) {
             return Err(format!("duplicate restore task id '{}'", task.id));
         }
+        if task.enabled && task.target_connection_id.trim().is_empty() {
+            return Err(format!(
+                "Enabled restore task '{}' must select a target_connection_id",
+                task.name
+            ));
+        }
         if !task.target_connection_id.trim().is_empty()
             && !conn_ids.contains(&task.target_connection_id.trim().to_ascii_lowercase())
         {
             return Err(format!(
                 "Restore task '{}' references unknown target_connection_id '{}'",
                 task.name, task.target_connection_id
+            ));
+        }
+        if let Some(ref sj) = task.source_job_id
+            && !sj.trim().is_empty()
+            && !job_ids.contains(&sj.trim().to_ascii_lowercase())
+        {
+            return Err(format!(
+                "Restore task '{}' references unknown source_job_id '{}'",
+                task.name, sj
             ));
         }
     }
@@ -1173,8 +1207,79 @@ mod tests {
         let mut bad_rt = rt.clone();
         bad_rt.target_connection_id = "nope".to_string();
         assert!(
-            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[job], &[bad_rt])
-                .is_err()
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&job),
+                &[bad_rt]
+            )
+            .is_err()
+        );
+
+        // Tightened validation checks (#96, #101, #103)
+        let mut enabled_no_conn = job.clone();
+        enabled_no_conn.enabled = true;
+        enabled_no_conn.connection_id.clear();
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[enabled_no_conn],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut blank_pw_env = job.clone();
+        blank_pw_env.enabled = true;
+        blank_pw_env.compression.encrypt = true;
+        blank_pw_env.compression.password_env = "   ".to_string();
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[blank_pw_env],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut zero_timeout = job.clone();
+        zero_timeout.scripts.enabled = true;
+        zero_timeout.scripts.timeout_secs = 0;
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[zero_timeout],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut enabled_rt_no_conn = rt.clone();
+        enabled_rt_no_conn.enabled = true;
+        enabled_rt_no_conn.target_connection_id.clear();
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&job),
+                &[enabled_rt_no_conn]
+            )
+            .is_err()
+        );
+
+        let mut dangling_rt_job = rt.clone();
+        dangling_rt_job.source_job_id = Some("deleted-job".to_string());
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[job],
+                &[dangling_rt_job]
+            )
+            .is_err()
         );
 
         // validate_db_password_env_name rejects reserved daemon/cloud secrets & bad identifiers (#92)

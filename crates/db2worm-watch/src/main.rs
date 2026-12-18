@@ -879,5 +879,67 @@ mod tests {
         assert_eq!(smtp_cfg.host, "mail.example.com");
         assert_eq!(smtp_cfg.port, 465);
         assert_eq!(smtp_cfg.to.len(), 2);
+
+        // Multi-server source_id isolation & case-insensitive required_databases matching (#103)
+        let multi_nas = tmp.path().join("multi_nas");
+        for (srv, guid_suffix) in [("srv-a", "a"), ("srv-b", "b")] {
+            let dir = multi_nas.join(format!("eazy_{srv}")).join("FULL");
+            std::fs::create_dir_all(&dir).unwrap();
+            let arch = dir.join(format!("full_{srv}.7z"));
+            std::fs::write(&arch, b"archive-bytes").unwrap();
+            let (sha, len) = sha256_file(&arch).unwrap();
+            let now = Utc::now();
+            let m = BackupManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                backup_id: BackupId::new(),
+                engine: DatabaseEngine::MsSql,
+                database_name: "eazybusiness".to_string(),
+                backup_kind: BackupKind::Full,
+                is_copy_only: false,
+                created_at_utc: now,
+                created_at_epoch: now.timestamp(),
+                archive_file_name: format!("full_{srv}.7z"),
+                archive_size_bytes: len,
+                archive_sha256: sha,
+                original_file_name: "eazy.bak".to_string(),
+                original_size_bytes: len,
+                encrypted: true,
+                header_encrypted: true,
+                compression_level: 3,
+                server_free_bytes: 200 * GIB,
+                worm_level_at_upload: WormProtectionLevel::Configured,
+                mssql_lsn: Some(MsSqlLsnMetadata {
+                    first_lsn: "100".to_string(),
+                    last_lsn: "150".to_string(),
+                    checkpoint_lsn: "120".to_string(),
+                    database_backup_lsn: "100".to_string(),
+                    backup_set_guid: format!("guid-{guid_suffix}"),
+                    differential_base_guid: None,
+                    recovery_fork_id: format!("fork-{guid_suffix}"),
+                    is_damaged: false,
+                    ..Default::default()
+                }),
+                tool_version: "1.0.0-rc.4".to_string(),
+                source_id: Some(format!("mssql:{srv}:1433:-:eazybusiness")),
+                pg_globals_status: None,
+            };
+            std::fs::write(
+                dir.join(m.manifest_file_name()),
+                m.to_pretty_json().unwrap(),
+            )
+            .unwrap();
+        }
+        let multi_cfg = WatchConfig {
+            backup_root: multi_nas,
+            state_dir: tmp.path().join("state_multi"),
+            required_databases: vec!["EazyBusiness".to_string()],
+            ..Default::default()
+        };
+        let multi_report = run_nas_audit(&multi_cfg, Utc::now()).unwrap();
+        assert!(
+            multi_report.healthy,
+            "multi-server isolated chains must stay healthy: {:?}",
+            multi_report.problems
+        );
     }
 }
