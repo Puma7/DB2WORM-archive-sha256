@@ -18,11 +18,11 @@ pub struct StorageForecast {
     pub recommended_extra_bytes: u64,
 }
 
-/// Computes storage capacity exhaustion forecast from real manifest sizes.
-/// Especially important for WORM storage where locked backups cannot be freed early.
+/// Computes storage capacity exhaustion forecast from lightweight `(created_at_epoch, archive_size_bytes)`
+/// SQL samples without deserializing full manifest JSON (#104).
 #[must_use]
-pub fn compute_storage_forecast(
-    manifests: &[BackupManifest],
+pub fn compute_storage_forecast_from_samples(
+    samples: &[(i64, u64)],
     used_bytes: u64,
     quota_bytes: u64,
     retention_days: u32,
@@ -34,10 +34,12 @@ pub fn compute_storage_forecast(
         .checked_div(quota_bytes)
         .map_or(100, |pct| u8::try_from(pct.min(100)).unwrap_or(100));
 
-    let window_start = now_utc - Duration::days(FORECAST_WINDOW_DAYS);
-    let recent: Vec<&BackupManifest> = manifests
+    let now_epoch = now_utc.timestamp();
+    let window_start_epoch = (now_utc - Duration::days(FORECAST_WINDOW_DAYS)).timestamp();
+    let recent: Vec<(i64, u64)> = samples
         .iter()
-        .filter(|m| m.created_at_utc >= window_start && m.created_at_utc <= now_utc)
+        .copied()
+        .filter(|&(ts, _)| ts >= window_start_epoch && ts <= now_epoch)
         .collect();
 
     let avg_daily_bytes = if recent.is_empty() {
@@ -45,13 +47,13 @@ pub fn compute_storage_forecast(
     } else {
         let total_recent: u64 = recent
             .iter()
-            .fold(0u64, |acc, m| acc.saturating_add(m.archive_size_bytes));
-        let earliest = recent
+            .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz));
+        let earliest_epoch = recent
             .iter()
-            .map(|m| m.created_at_utc)
+            .map(|&(ts, _)| ts)
             .min()
-            .unwrap_or(window_start);
-        let span_secs = (now_utc - earliest).num_seconds().max(86_400);
+            .unwrap_or(window_start_epoch);
+        let span_secs = (now_epoch - earliest_epoch).max(86_400);
         let span_days = (span_secs as f64) / 86_400.0;
         ((total_recent as f64) / span_days).round() as u64
     };
@@ -72,4 +74,27 @@ pub fn compute_storage_forecast(
         projected_retention_bytes,
         recommended_extra_bytes,
     }
+}
+
+/// Computes storage capacity exhaustion forecast from real manifest sizes.
+/// Especially important for WORM storage where locked backups cannot be freed early.
+#[must_use]
+pub fn compute_storage_forecast(
+    manifests: &[BackupManifest],
+    used_bytes: u64,
+    quota_bytes: u64,
+    retention_days: u32,
+    now_utc: DateTime<Utc>,
+) -> StorageForecast {
+    let samples: Vec<(i64, u64)> = manifests
+        .iter()
+        .map(|m| (m.created_at_utc.timestamp(), m.archive_size_bytes))
+        .collect();
+    compute_storage_forecast_from_samples(
+        &samples,
+        used_bytes,
+        quota_bytes,
+        retention_days,
+        now_utc,
+    )
 }

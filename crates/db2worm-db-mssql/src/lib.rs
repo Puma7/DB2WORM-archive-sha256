@@ -1,22 +1,26 @@
 pub mod chain;
+#[cfg(feature = "client")]
 pub mod client;
 pub mod config;
 pub mod error;
 pub mod maintenance;
+pub mod sql;
 
 pub use chain::{
     BackupHeaderInfo, BestReachablePlan, RestorePlan, resolve_best_reachable_chain,
     resolve_restore_chain,
 };
-pub use client::{
-    DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions, MsSqlClient, SqlCompressionArg,
-    SqlServiceInfo, build_sql_like_prefix_pattern, decode_backup_type_code,
-    naive_server_local_to_utc, quote_ident, quote_literal,
-};
+#[cfg(feature = "client")]
+pub use client::MsSqlClient;
 pub use config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 pub use error::MsSqlError;
 pub use maintenance::{
     MSDB_SLICE_DAYS, MsSqlReadinessIssue, evaluate_database_readiness, plan_msdb_weekly_slices,
+};
+pub use sql::{
+    DatabaseInfo, ForeignBackupRecord, MsSqlBackupOptions, SqlCompressionArg, SqlServiceInfo,
+    build_sql_like_prefix_pattern, decode_backup_type_code, naive_server_local_to_utc, quote_ident,
+    quote_literal,
 };
 
 #[cfg(test)]
@@ -104,8 +108,41 @@ mod tests {
             build_sql_like_prefix_pattern("/var/opt/mssql/staging"),
             "/var/opt/mssql/staging/%"
         );
+
+        // SqlServiceInfo::account_class & MsSqlBackupOptions::default coverage (#104)
+        let make_svc = |acct: &str| SqlServiceInfo {
+            service_name: "MSSQLSERVER".to_string(),
+            service_account: acct.to_string(),
+            status: "Running".to_string(),
+            startup_type: "Automatic".to_string(),
+        };
+        assert_eq!(
+            make_svc(r"NT Service\MSSQLSERVER").account_class(),
+            "NT Service (virtual account)"
+        );
+        assert_eq!(make_svc("LocalSystem").account_class(), "LocalSystem");
+        assert_eq!(make_svc("SYSTEM").account_class(), "LocalSystem");
+        assert_eq!(
+            make_svc(r"NT AUTHORITY\NetworkService").account_class(),
+            "NetworkService"
+        );
+        assert_eq!(
+            make_svc(r"NT AUTHORITY\Local Service").account_class(),
+            "LocalService"
+        );
+        assert_eq!(make_svc("").account_class(), "unspecified");
+        assert_eq!(
+            make_svc(r"CORP\svc_sql").account_class(),
+            "custom domain/local account"
+        );
+        let def_opts = MsSqlBackupOptions::default();
+        assert!(!def_opts.copy_only);
+        assert_eq!(def_opts.compression, SqlCompressionArg::DoNotCompress);
+        assert!(def_opts.checksum);
+        assert!(def_opts.verify_after_backup);
     }
 
+    #[cfg(feature = "client")]
     #[tokio::test]
     async fn silent_tcp_listener_times_out_instead_of_hanging_scheduler() {
         // Regression test for #60: unresponsive SQL Server TCP peer MUST time out cleanly!

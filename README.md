@@ -239,7 +239,7 @@ db2worm-restore --local-dir /mnt/worm-nas prepare \
 ## Packaging, Docker & Quality Gates
 
 - **Automated Releases (`.github/workflows/release.yml`):** Push a version tag (`v1.0.0-rc.x` -> automatic **Pre-release**; `v1.0.0` -> automatic **Latest** stable release) to publish:
-  - **Windows Server & Desktop (`x64`):** WiX v4 MSI installer (`installer/wix/db2worm.wxs`, registering & starting the `DB2WORM` service with language-independent SDDL `C:\ProgramData\DB2WORM` ACLs and persistent service logs at `C:\ProgramData\DB2WORM\db2worm-service.log`) & portable `.zip` (including `Start-DB2WORM.cmd`) bundling SHA-256-verified official **7-Zip `26.06`**
+  - **Windows Server & Desktop (`x64`):** WiX v4 MSI installer (`installer/wix/db2worm.wxs`, registering & starting the `DB2WORM` service with `DelayedAutoStart`, in-place upgrades preserving custom service accounts & `db2worm.toml`, Start Menu shortcuts for Web UI & `db2worm-service.log`, and an opt-out Finish checkbox opening `http://127.0.0.1:8742` on interactive installs while staying completely silent under `/qn`) & portable `.zip` (including `Start-DB2WORM.cmd`) bundling SHA-256-verified official **7-Zip `26.06`**
   - **Linux (`x64`):** `.tar.gz` with `db2wormd`, `db2worm-watch`, `db2worm-restore`, SHA-256-verified **`7zz` `26.06`**, and hardened `systemd` installer (`packaging/linux/install.sh`)
   - **`SHA256SUMS.txt`** covering every artifact
 - **Multi-System Docker Test Environment:** Run real local **MS SQL Server 2022**, **PostgreSQL 17**, **Samba SMB3**, and **`db2worm-watch`** via [docker/docker-compose.test.yml](docker/docker-compose.test.yml) (see [docker/README.md](docker/README.md)).
@@ -250,7 +250,7 @@ db2worm-restore --local-dir /mnt/worm-nas prepare \
 
 ---
 
-## Roadmap Status (`1.0.0-rc.4`)
+## Roadmap Status (`1.0.0-rc.7`)
 
 All 7 roadmap phases from [docs/MASTERPLAN.md](docs/MASTERPLAN.md) are fully implemented and CI-verified:
 

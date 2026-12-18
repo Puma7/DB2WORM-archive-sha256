@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/Puma7/DB2WORM"
@@ -47,11 +47,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 smb = "0.13"
-sysinfo = "0.33"
+sysinfo = { version = "0.33", default-features = false, features = ["disk"] }
 tempfile = "3"
 thiserror = "2"
 tiberius = { package = "tiberius-ng", version = "0.13", default-features = false, features = ["rustls", "chrono", "tds73", "winauth", "sql-browser-tokio"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "fs", "io-util", "sync", "signal"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = "0.8"
 tracing = "0.1"
@@ -71,3 +71,9 @@ db2worm-catalog = { path = "crates/db2worm-catalog" }
 db2worm-notify = { path = "crates/db2worm-notify" }
 db2worm-watch = { path = "crates/db2worm-watch" }
 db2worm-restore = { path = "crates/db2worm-restore" }
+
+# Lightweight production release binaries (#104)
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

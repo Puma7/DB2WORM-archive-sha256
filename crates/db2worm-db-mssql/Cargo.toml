@@ -9,14 +9,20 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Live TDS network client (`tiberius-ng`). Only `db2worm-daemon` enables this so
+# `db2worm-watch`, `db2worm-restore`, and `db2worm-catalog` stay lightweight (#104).
+client = ["dep:tiberius", "dep:tokio", "dep:tokio-util", "dep:tracing", "dep:uuid"]
+
 [dependencies]
 chrono.workspace = true
 db2worm-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tiberius.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
-tracing.workspace = true
-uuid.workspace = true
+tiberius = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 zeroize.workspace = true

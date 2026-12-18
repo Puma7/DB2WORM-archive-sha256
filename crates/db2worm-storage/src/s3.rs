@@ -547,12 +547,13 @@ impl S3ObjectLockBackend {
             let mut part_number: usize = 0;
             let mut total_bytes: u64 = 0;
             let mut completed_parts: Vec<(usize, String, String)> = Vec::new();
-            let mut buf = vec![0u8; self.part_size];
 
             loop {
+                // Allocate one buffer per part and move it directly into the HTTP body without an extra 8 MiB memcpy (#105).
+                let mut part_bytes = vec![0u8; self.part_size];
                 let mut filled = 0usize;
-                while filled < buf.len() {
-                    let n = reader.read(&mut buf[filled..]).await?;
+                while filled < part_bytes.len() {
+                    let n = reader.read(&mut part_bytes[filled..]).await?;
                     if n == 0 {
                         break;
                     }
@@ -561,8 +562,8 @@ impl S3ObjectLockBackend {
                 if filled == 0 {
                     break;
                 }
+                part_bytes.truncate(filled);
                 part_number += 1;
-                let part_bytes = buf[..filled].to_vec();
                 total_bytes = total_bytes.saturating_add(filled as u64);
 
                 let (part_hex, part_b64) = sha256_hex_and_base64(&part_bytes);
@@ -641,11 +642,47 @@ impl S3ObjectLockBackend {
                 .http
                 .post(&complete_url)
                 .headers(complete_headers)
-                .body(body_bytes)
+                .body(body_bytes.clone())
                 .send()
                 .await
                 .map_err(|e| StorageError::Smb(format!("S3 CompleteMultipartUpload failed: {e}")))?;
-            map_put_status(rel_dest, complete_resp.status())?;
+            // Older S3-compatible servers (older MinIO/Ceph/B2) may reject `If-None-Match: *` on
+            // CompleteMultipartUpload with 400/501; verify key absence via HEAD and retry once (#105).
+            let final_status = if matches!(
+                complete_resp.status(),
+                reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_IMPLEMENTED
+            ) {
+                if self.file_size(rel_dest).await?.is_some() {
+                    return Err(StorageError::AlreadyExists(rel_dest.to_string()));
+                }
+                let retry_headers = build_sigv4_headers(
+                    "POST",
+                    &uri,
+                    &complete_query,
+                    &self.endpoint.host_header,
+                    &self.config.region,
+                    &self.config.access_key_id,
+                    self.config.secret_access_key.expose(),
+                    &body_hash,
+                    &[],
+                    Utc::now(),
+                )?;
+                self.http
+                    .post(&complete_url)
+                    .headers(retry_headers)
+                    .body(body_bytes)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        StorageError::Smb(format!(
+                            "S3 CompleteMultipartUpload fallback retry failed: {e}"
+                        ))
+                    })?
+                    .status()
+            } else {
+                complete_resp.status()
+            };
+            map_put_status(rel_dest, final_status)?;
             Ok(total_bytes)
         }
         .await;
@@ -1081,14 +1118,19 @@ impl StorageBackend for S3ObjectLockBackend {
                 }
                 Ok(removed)
             }
-            _ => {
+            Ok(_) | Err(StorageError::NotFound(_)) => {
                 self.delete_file(rel_path).await?;
                 Ok(1)
             }
+            Err(err) => Err(err),
         }
     }
 
     fn supports_atomic_direct_put(&self) -> bool {
+        true
+    }
+
+    fn supports_server_side_sha256(&self) -> bool {
         true
     }
 

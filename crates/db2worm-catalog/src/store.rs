@@ -13,7 +13,9 @@ use tracing::{info, warn};
 
 use crate::error::CatalogError;
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
+/// Maximum allowed `.manifest.json` size (4 MiB) to prevent OOM on corrupt/rogue files (#105).
+pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Lifecycle state of a cataloged backup archive (#30).
 pub const LIFECYCLE_ACTIVE: &str = "active";
@@ -171,6 +173,21 @@ impl CatalogStore {
                 )?;
                 self.conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
+                    params![2i64, Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current < 3 {
+                // Schema v3 (#104): cover active-only totals/list queries & restore-test recency,
+                // and drop redundant `idx_audit_time` (duplicates `id INTEGER PRIMARY KEY`).
+                self.conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_backups_lifecycle_time
+                         ON backups (lifecycle_state, created_at_epoch DESC);
+                     CREATE INDEX IF NOT EXISTS idx_restore_tests_time
+                         ON restore_tests (tested_at_utc DESC);
+                     DROP INDEX IF EXISTS idx_audit_time;",
+                )?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
                     params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
                 )?;
             }
@@ -234,6 +251,109 @@ impl CatalogStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Inserts or updates a batch of backup manifests inside a single SQLite `BEGIN IMMEDIATE`
+    /// transaction, turning N WAL fsyncs during NAS reconstruction into 1 (#104).
+    pub fn record_backups_batch(
+        &self,
+        items: &[(&str, &str, &BackupManifest)],
+    ) -> Result<usize, CatalogError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        retry_on_sqlite_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))?;
+        let batch_res: Result<usize, CatalogError> = (|| {
+            let mut stmt = self.conn.prepare(
+                "INSERT INTO backups (
+                     backup_id, target_id, database_name, engine, backup_kind, is_copy_only,
+                     created_at_epoch, archive_size_bytes, archive_sha256, rel_path,
+                     verified_worm_level, manifest_json, lifecycle_state
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active')
+                 ON CONFLICT(backup_id, target_id) DO UPDATE SET
+                     rel_path = excluded.rel_path,
+                     manifest_json = excluded.manifest_json,
+                     lifecycle_state = 'active'",
+            )?;
+            for (target_id, rel_path, manifest) in items {
+                manifest.validate()?;
+                let manifest_json = manifest.to_pretty_json()?;
+                let engine_json = serde_json::to_string(&manifest.engine)?;
+                let worm_json = serde_json::to_string(&manifest.worm_level_at_upload)?;
+                stmt.execute(params![
+                    manifest.backup_id.to_string(),
+                    *target_id,
+                    manifest.database_name,
+                    engine_json,
+                    manifest.backup_kind.as_str(),
+                    i32::from(manifest.is_copy_only),
+                    manifest.created_at_epoch,
+                    manifest.archive_size_bytes.cast_signed(),
+                    manifest.archive_sha256,
+                    *rel_path,
+                    worm_json,
+                    manifest_json,
+                ])?;
+            }
+            Ok(items.len())
+        })();
+
+        match batch_res {
+            Ok(count) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(count)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    /// Queries lightweight `(created_at_epoch, archive_size_bytes)` tuples for active backups since
+    /// `since_epoch` via `idx_backups_lifecycle_time`, avoiding JSON deserialization and row caps (#104).
+    pub fn list_forecast_samples_since(
+        &self,
+        since_epoch: i64,
+    ) -> Result<Vec<(i64, u64)>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT created_at_epoch, archive_size_bytes
+             FROM backups
+             WHERE lifecycle_state = 'active'
+               AND created_at_epoch >= ?1
+             ORDER BY created_at_epoch DESC",
+        )?;
+        let rows = stmt.query_map(params![since_epoch], |row| {
+            let epoch: i64 = row.get(0)?;
+            let bytes: i64 = row.get(1)?;
+            Ok((epoch, bytes.max(0).cast_unsigned()))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Prunes old `audit_events` and already-`'deleted'` backup rows to keep `catalog.db` bounded (#104).
+    pub fn prune_old_records(
+        &self,
+        audit_keep_days: i64,
+        deleted_keep_days: i64,
+        now_utc: DateTime<Utc>,
+    ) -> Result<(usize, usize), CatalogError> {
+        let audit_cutoff = (now_utc - chrono::Duration::days(audit_keep_days.max(1))).to_rfc3339();
+        let deleted_cutoff_epoch =
+            (now_utc - chrono::Duration::days(deleted_keep_days.max(1))).timestamp();
+        let audit_pruned = self.conn.execute(
+            "DELETE FROM audit_events WHERE timestamp_utc < ?1",
+            params![audit_cutoff],
+        )?;
+        let deleted_pruned = self.conn.execute(
+            "DELETE FROM backups WHERE lifecycle_state = 'deleted' AND created_at_epoch < ?1",
+            params![deleted_cutoff_epoch],
+        )?;
+        Ok((audit_pruned, deleted_pruned))
     }
 
     /// Updates a catalog row's lifecycle (`active` -> `pending_delete` -> `deleted`) so pruned
@@ -628,7 +748,7 @@ impl CatalogStore {
     ) -> Result<usize, CatalogError> {
         let root = normalize_rel_path(base_subdir)?;
         let db_dirs = backend.list_dir(&root).await?;
-        let mut imported = 0usize;
+        let mut collected: Vec<(String, BackupManifest)> = Vec::new();
 
         for db_entry in db_dirs {
             if !db_entry.is_dir || is_internal_storage_dir(&db_entry.name) {
@@ -648,9 +768,17 @@ impl CatalogStore {
                     if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
                         continue;
                     }
+                    if file.size_bytes > MAX_MANIFEST_BYTES as u64 {
+                        warn!(path = %file.name, bytes = file.size_bytes, "Skipping oversized manifest during catalog reconstruction (#105)");
+                        continue;
+                    }
                     let manifest_rel = join_rel(&tier_rel, &file.name);
                     let raw = match backend.read_bytes(&manifest_rel).await {
-                        Ok(b) => b,
+                        Ok(b) if b.len() <= MAX_MANIFEST_BYTES => b,
+                        Ok(b) => {
+                            warn!(path = %manifest_rel, bytes = b.len(), "Skipping oversized manifest payload during catalog reconstruction (#105)");
+                            continue;
+                        }
                         Err(err) => {
                             warn!(path = %manifest_rel, error = %err, "Skipping unreadable manifest during catalog reconstruction");
                             continue;
@@ -665,11 +793,16 @@ impl CatalogStore {
                         }
                     };
                     let archive_rel = join_rel(&tier_rel, &manifest.archive_file_name);
-                    self.record_backup(target_id, &archive_rel, &manifest)?;
-                    imported += 1;
+                    collected.push((archive_rel, manifest));
                 }
             }
         }
+
+        let batch: Vec<(&str, &str, &BackupManifest)> = collected
+            .iter()
+            .map(|(rel, m)| (target_id, rel.as_str(), m))
+            .collect();
+        let imported = self.record_backups_batch(&batch)?;
 
         info!(
             target_id,

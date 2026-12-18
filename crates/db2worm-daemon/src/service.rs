@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 
 pub const WINDOWS_SERVICE_NAME: &str = "DB2WORM";
+/// Rotate `db2worm-service.log` once it reaches 5 MiB, keeping one `.log.old` archive (#102).
+pub const MAX_SERVICE_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Maps daemon startup/runtime error messages to meaningful Win32 exit codes so Windows SCM
 /// and Event Viewer show the real failure class instead of misleading `ServiceSpecific(1)`
@@ -53,29 +55,94 @@ pub fn service_log_path_for_config(config_path: &Path) -> PathBuf {
         )
 }
 
-/// Appends a timestamped diagnostic line to `<config_dir>/db2worm-service.log` (falling back to `%TEMP%`).
-pub fn append_service_log(config_path: &Path, level: &str, message: &str) {
-    let ts = Utc::now().to_rfc3339();
-    let line = format!("{ts} [{level}] {message}\n");
+/// Rotates `log_path` to `<log_path>.old` when its byte length reaches `max_bytes` (#102).
+pub fn rotate_service_log_if_needed(log_path: &Path, max_bytes: u64) {
+    if max_bytes == 0 {
+        return;
+    }
+    let Ok(meta) = std::fs::metadata(log_path) else {
+        return;
+    };
+    if meta.len() < max_bytes {
+        return;
+    }
+    let mut old_name = log_path.as_os_str().to_os_string();
+    old_name.push(".old");
+    let old_path = PathBuf::from(old_name);
+    let _ = std::fs::remove_file(&old_path);
+    let _ = std::fs::rename(log_path, &old_path);
+}
+
+fn open_service_log_append(config_path: &Path) -> Option<std::fs::File> {
     let primary = service_log_path_for_config(config_path);
     if let Some(parent) = primary.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    rotate_service_log_if_needed(&primary, MAX_SERVICE_LOG_BYTES);
+    if let Ok(f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&primary)
-        && f.write_all(line.as_bytes()).is_ok()
     {
-        return;
+        return Some(f);
     }
     let fallback = std::env::temp_dir().join("db2worm-service.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    rotate_service_log_if_needed(&fallback, MAX_SERVICE_LOG_BYTES);
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(fallback)
-    {
+        .ok()
+}
+
+/// Appends a timestamped diagnostic line to `<config_dir>/db2worm-service.log` (rotating at 5 MiB, #102).
+pub fn append_service_log(config_path: &Path, level: &str, message: &str) {
+    let ts = Utc::now().to_rfc3339();
+    let line = format!("{ts} [{level}] {message}\n");
+    if let Some(mut f) = open_service_log_append(config_path) {
         let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// `tracing_subscriber` writer that routes runtime logs into the rotating Windows Service log file
+/// when running headless under SCM (where stdout/stderr are discarded, #102).
+#[derive(Debug, Clone)]
+pub struct ServiceLogMakeWriter {
+    config_path: PathBuf,
+}
+
+impl ServiceLogMakeWriter {
+    #[must_use]
+    pub const fn new(config_path: PathBuf) -> Self {
+        Self { config_path }
+    }
+}
+
+pub struct ServiceLogGuard(Option<std::fs::File>);
+
+impl Write for ServiceLogGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(ref mut f) = self.0 {
+            f.write(buf)
+        } else {
+            Ok(buf.len())
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(ref mut f) = self.0 {
+            f.flush()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ServiceLogMakeWriter {
+    type Writer = ServiceLogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ServiceLogGuard(open_service_log_append(&self.config_path))
     }
 }
 
@@ -200,10 +267,32 @@ mod windows_scm {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let stop_cfg_path = cfg_path.clone();
+        let stop_status_handle: std::sync::Arc<
+            std::sync::Mutex<Option<service_control_handler::ServiceStatusHandle>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stop_handle_cb = std::sync::Arc::clone(&stop_status_handle);
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
             match control_event {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
-                    append_service_log(&stop_cfg_path, "INFO", "SCM stop/shutdown signal received");
+                    append_service_log(
+                        &stop_cfg_path,
+                        "INFO",
+                        "SCM stop/shutdown signal received; reporting StopPending (35s drain hint)",
+                    );
+                    // Report StopPending immediately so SCM grants time for in-flight job drain (#102).
+                    if let Ok(guard) = stop_handle_cb.lock()
+                        && let Some(handle) = *guard
+                    {
+                        let _ = handle.set_service_status(ServiceStatus {
+                            service_type: ServiceType::OWN_PROCESS,
+                            current_state: ServiceState::StopPending,
+                            controls_accepted: ServiceControlAccept::empty(),
+                            exit_code: ServiceExitCode::Win32(0),
+                            checkpoint: 1,
+                            wait_hint: Duration::from_secs(35),
+                            process_id: None,
+                        });
+                    }
                     let _ = shutdown_tx.send(true);
                     ServiceControlHandlerResult::NoError
                 }
@@ -213,6 +302,9 @@ mod windows_scm {
         };
 
         let status_handle = service_control_handler::register(WINDOWS_SERVICE_NAME, event_handler)?;
+        if let Ok(mut guard) = stop_status_handle.lock() {
+            *guard = Some(status_handle);
+        }
 
         // Report StartPending while loading config, opening SQLite, and binding Web UI port.
         status_handle.set_service_status(ServiceStatus {
@@ -366,6 +458,26 @@ mod tests {
         // Bare filename without parent falls back to system temp dir.
         let bare_log = service_log_path_for_config(Path::new("db2worm.toml"));
         assert_eq!(bare_log, std::env::temp_dir().join("db2worm-service.log"));
+
+        // Log rotation moves oversized log to .old and opens fresh active file (#102).
+        rotate_service_log_if_needed(&log_path, 16);
+        let old_path = dir.path().join("db2worm-service.log.old");
+        assert!(old_path.is_file());
+        assert!(!log_path.exists());
+
+        // ServiceLogMakeWriter writes tracing lines cleanly into the active log file (#102).
+        let mw = ServiceLogMakeWriter::new(cfg_path);
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut w = mw.make_writer();
+            w.write_all(b"traced-service-line\n").unwrap();
+            w.flush().unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("traced-service-line")
+        );
     }
 
     #[tokio::test]

@@ -34,7 +34,11 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Build release binaries
-        run: cargo build --release --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p db2worm-daemon
+          cargo build --release --locked -p db2worm-restore
+          cargo build --release --locked -p db2worm-watch
 
       - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }}
         shell: pwsh
@@ -73,16 +77,45 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
-          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$') {
+          if ($tag -notmatch '^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(?:rc|beta|alpha)\.?([0-9]+))?$') {
             throw "Invalid release tag format: '$tag'"
           }
-          $msiVer = ($tag -replace '^v', '' -replace '-.*$', '')
-          if ($msiVer -notmatch '^\d+\.\d+\.\d+$') { $msiVer = "1.0.0" }
+          $tagVersion = $tag -replace '^v', ''
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $workspaceVersion = $Matches[1]
+            if ($env:GITHUB_REF_TYPE -eq "tag" -and $workspaceVersion -ne $tagVersion) {
+              throw "Cargo.toml workspace version '$workspaceVersion' does not match release tag '$tagVersion' (#100)"
+            }
+          }
+          # Encode strictly monotonic 3-part MSI ProductVersion for pre-releases (#100):
+          # e.g. v1.0.0-rc.7 -> 0.99.7 (< 1.0.0), v1.2.0-rc.3 -> 1.1.903 (< 1.2.0).
+          $null = $tag -match '^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(?:rc|beta|alpha)\.?([0-9]+))?$'
+          $maj = [int]$Matches[1]
+          $min = [int]$Matches[2]
+          $pat = [int]$Matches[3]
+          $pre = if ($Matches[4]) { [int]$Matches[4] } else { -1 }
+          if ($pre -ge 0) {
+            if ($min -eq 0 -and $pat -eq 0 -and $maj -gt 0) {
+              $msiVer = "$($maj - 1).99.$pre"
+            } elseif ($pat -eq 0 -and $min -gt 0) {
+              $msiVer = "$maj.$($min - 1).$(900 + $pre)"
+            } elseif ($pat -gt 0) {
+              $msiVer = "$maj.$min.$($pat - 1)"
+            } else {
+              $msiVer = "0.0.$pre"
+            }
+          } else {
+            $msiVer = "$maj.$min.$pat"
+          }
+          Write-Host "Release tag '$tag' -> MSI ProductVersion '$msiVer'"
           dotnet tool update --global wix --version 4.0.5
           wix extension add -g WixToolset.Util.wixext/4.0.5
+          wix extension add -g WixToolset.UI.wixext/4.0.5
           wix build installer\wix\db2worm.wxs `
             -arch x64 `
             -ext WixToolset.Util.wixext `
+            -ext WixToolset.UI.wixext `
             -d ProductVersion=$msiVer `
             -d DistDir=dist-win `
             -o "db2worm-$tag-windows-x64.msi"
@@ -115,7 +148,10 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Build release binaries
-        run: cargo build --release --locked -p db2worm-daemon -p db2worm-restore -p db2worm-watch
+        run: |
+          cargo build --release --locked -p db2worm-daemon
+          cargo build --release --locked -p db2worm-restore
+          cargo build --release --locked -p db2worm-watch
 
       - name: Download & SHA-256 verify official 7-Zip ${{ env.SEVENZIP_VERSION }} Linux binary
         env:
@@ -125,6 +161,12 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then TAG="${INPUT_TAG}"; fi
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
             echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          TAG_VER="${TAG#v}"
+          WS_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${WS_VER}" != "${TAG_VER}" ]]; then
+            echo "Cargo.toml workspace version '${WS_VER}' does not match release tag '${TAG_VER}' (#100)" >&2
             exit 1
           fi
           mkdir -p dist-linux tmp-7z

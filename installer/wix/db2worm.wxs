@@ -1,4 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package
       Name="DB2WORM Immutable Database Backup"
@@ -6,7 +7,10 @@
       Version="$(var.ProductVersion)"
       UpgradeCode="9F38A6C2-7D1E-4C4B-9D8A-1C42F6E71204"
       Scope="perMachine">
+    <!-- Schedule afterInstallExecute so upgrades replace binaries in-place without deleting custom
+         Windows service accounts or wiping C:\ProgramData\DB2WORM\db2worm.toml (#100). -->
     <MajorUpgrade
+        Schedule="afterInstallExecute"
         AllowSameVersionUpgrades="yes"
         DowngradeErrorMessage="A newer version of DB2WORM is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -21,11 +25,16 @@
       </Directory>
     </StandardDirectory>
 
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="DB2WORM" />
+    </StandardDirectory>
+
     <Feature Id="MainFeature" Title="DB2WORM Service &amp; Recovery Tools" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentRef Id="DataDirComponent" />
       <ComponentRef Id="StateDirComponent" />
       <ComponentRef Id="StarterConfigComponent" />
+      <ComponentRef Id="StartMenuShortcutsComponent" />
     </Feature>
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
@@ -40,6 +49,11 @@
             Start="auto"
             ErrorControl="normal"
             Arguments='run-service --config "[DATAFOLDER]db2worm.toml"'>
+          <!-- Delayed auto-start avoids boot races with MSSQLSERVER and Tailscale (#100). -->
+          <ServiceConfig
+              DelayedAutoStart="yes"
+              OnInstall="yes"
+              OnReinstall="yes" />
           <util:ServiceConfig
               FirstFailureActionType="restart"
               SecondFailureActionType="restart"
@@ -47,13 +61,14 @@
               RestartServiceDelayInSeconds="60"
               ResetPeriodInDays="1" />
         </ServiceInstall>
+        <!-- Wait="no" prevents MSI rollback (Error 1920) if port 8742 is occupied by portable mode (#100). -->
         <ServiceControl
             Id="ControlDb2WormService"
             Name="DB2WORM"
             Start="install"
             Stop="both"
             Remove="uninstall"
-            Wait="yes" />
+            Wait="no" />
       </Component>
 
       <Component Id="RestoreBinary" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01002">
@@ -70,22 +85,66 @@
       </Component>
     </ComponentGroup>
 
-    <!-- Restrict C:\ProgramData\DB2WORM exclusively to SYSTEM (SY) and Built-in Administrators (BA) via language-independent SDDL (#46) -->
-    <Component Id="DataDirComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01005">
+    <!-- Restrict C:\ProgramData\DB2WORM exclusively to SYSTEM (SY) and Built-in Administrators (BA) on fresh installs only,
+         preserving any custom service-account ACLs granted by the administrator across upgrades (#46, #100). -->
+    <Component Id="DataDirComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01005" Condition="NOT WIX_UPGRADE_DETECTED">
       <CreateFolder>
         <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
       </CreateFolder>
     </Component>
 
-    <Component Id="StateDirComponent" Directory="STATEDIR" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01006">
+    <Component Id="StateDirComponent" Directory="STATEDIR" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01006" Condition="NOT WIX_UPGRADE_DETECTED">
       <CreateFolder>
         <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
       </CreateFolder>
     </Component>
 
-    <!-- Install starter db2worm.toml anchored to C:\ProgramData\DB2WORM\data without overwriting upgrades (#46) -->
-    <Component Id="StarterConfigComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01007" NeverOverwrite="yes">
+    <!-- Install starter db2worm.toml anchored to C:\ProgramData\DB2WORM\data; Permanent+NeverOverwrite keeps it intact across upgrades & uninstalls (#46, #100). -->
+    <Component Id="StarterConfigComponent" Directory="DATAFOLDER" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01007" NeverOverwrite="yes" Permanent="yes">
       <File Id="StarterDb2WormToml" Source="$(var.DistDir)\db2worm.toml" KeyPath="yes" />
     </Component>
+
+    <!-- Start Menu shortcuts for reopening the Web UI and inspecting the Windows Service log (#106). -->
+    <Component Id="StartMenuShortcutsComponent" Directory="ProgramMenuDir" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01008">
+      <util:InternetShortcut
+          Id="WebUiShortcut"
+          Name="DB2WORM Web UI"
+          Target="http://127.0.0.1:8742"
+          Type="url" />
+      <Shortcut
+          Id="ServiceLogShortcut"
+          Name="DB2WORM Service Log"
+          Description="Open DB2WORM Windows Service log in Notepad"
+          Target="[System64Folder]notepad.exe"
+          Arguments='"[DATAFOLDER]db2worm-service.log"' />
+      <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\DB2WORM"
+          Name="StartMenuShortcuts"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+    </Component>
+
+    <!-- Interactive Full-UI completion dialog with opt-out checkbox to open the Web UI in the user's browser;
+         strictly skipped on silent/unattended (/qn, /qb) installs and uninstalls (#106). -->
+    <UI Id="Db2WormInstallerUI">
+      <ui:WixUI Id="WixUI_Minimal" />
+      <Publish
+          Dialog="ExitDialog"
+          Control="Finish"
+          Event="DoAction"
+          Value="LaunchWebUI"
+          Condition='WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND UILevel &gt;= 5 AND NOT REMOVE="ALL"' />
+    </UI>
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open DB2WORM Web UI (http://127.0.0.1:8742)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="http://127.0.0.1:8742" />
+    <CustomAction
+        Id="LaunchWebUI"
+        BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+        DllEntry="WixShellExec"
+        Impersonate="yes" />
   </Package>
 </Wix>

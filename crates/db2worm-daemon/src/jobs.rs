@@ -520,6 +520,101 @@ pub fn render_backup_filename(
     sanitize_identifier(&rendered)
 }
 
+/// Evaluates whether a single `target` action is due at `now_utc` without allocating a `Vec` (#104).
+fn job_action_matches_at(
+    sched: &JobScheduleConfig,
+    mode: OperatingMode,
+    target: ScheduledAction,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    if let Some(first_start) = sched.first_full_start_utc
+        && now_utc < first_start
+    {
+        return false;
+    }
+    let hour = now_utc.hour();
+    let minute = now_utc.minute();
+    let weekday = now_utc.weekday().number_from_monday();
+
+    if target == ScheduledAction::RestoreTest {
+        return sched.restore_test_enabled
+            && weekday == sched.restore_test_weekday
+            && hour == sched.restore_test_hour_utc
+            && minute == sched.restore_test_minute_utc;
+    }
+
+    let day = now_utc.day();
+    let weekday_allowed = sched.run_weekdays.is_empty() || sched.run_weekdays.contains(&weekday);
+    let dom_allowed = sched.days_of_month.is_empty() || sched.days_of_month.contains(&day);
+    if !weekday_allowed || !dom_allowed {
+        return false;
+    }
+
+    match target {
+        ScheduledAction::FullCopyOnly | ScheduledAction::FullRegular => {
+            let expected_full = match mode {
+                OperatingMode::Test => ScheduledAction::FullCopyOnly,
+                OperatingMode::Production => ScheduledAction::FullRegular,
+            };
+            if target != expected_full {
+                return false;
+            }
+            if sched.full_interval_hours <= 24 {
+                let interval = sched.full_interval_hours.max(1);
+                let hours_since_anchor = (hour + 24 - sched.full_hour_utc) % 24;
+                minute == sched.full_minute_utc && hours_since_anchor.is_multiple_of(interval)
+            } else if sched.first_full_start_utc.is_none()
+                && (!sched.run_weekdays.is_empty() || !sched.days_of_month.is_empty())
+                && (sched.full_interval_hours == 168 || sched.full_interval_hours >= 672)
+            {
+                // Weekly (168h) / Monthly (>=672h) schedules constrained by explicit weekdays or days-of-month
+                // honor those day selectors directly instead of intersecting against Thursday Unix epoch 0 (#88).
+                hour == sched.full_hour_utc && minute == sched.full_minute_utc
+            } else {
+                let interval_days = i64::from(sched.full_interval_hours.div_ceil(24));
+                let epoch_days = now_utc.timestamp().div_euclid(86_400);
+                // Anchor Monday (1970-01-05 = epoch day 4) when no explicit first_full_start_utc is set (#88).
+                let anchor_days = sched
+                    .first_full_start_utc
+                    .map_or(4, |dt| dt.timestamp().div_euclid(86_400));
+                hour == sched.full_hour_utc
+                    && minute == sched.full_minute_utc
+                    && (epoch_days - anchor_days).rem_euclid(interval_days) == 0
+            }
+        }
+        ScheduledAction::Diff => {
+            if mode != OperatingMode::Production
+                || !sched.diff_enabled
+                || sched.diff_interval_hours == 0
+            {
+                return false;
+            }
+            let in_window = if sched.diff_start_hour_utc <= sched.diff_end_hour_utc {
+                hour >= sched.diff_start_hour_utc && hour <= sched.diff_end_hour_utc
+            } else {
+                hour >= sched.diff_start_hour_utc || hour <= sched.diff_end_hour_utc
+            };
+            let hours_since_start = (hour + 24 - sched.diff_start_hour_utc) % 24;
+            in_window
+                && hours_since_start.is_multiple_of(sched.diff_interval_hours)
+                && minute == sched.diff_minute_utc
+        }
+        ScheduledAction::Log => {
+            if mode != OperatingMode::Production
+                || !sched.log_enabled
+                || sched.log_interval_minutes == 0
+            {
+                return false;
+            }
+            let minute_of_day = hour * 60 + minute;
+            minute_of_day >= sched.log_offset_minute
+                && (minute_of_day - sched.log_offset_minute)
+                    .is_multiple_of(sched.log_interval_minutes)
+        }
+        ScheduledAction::RestoreTest => false,
+    }
+}
+
 /// Pure, deterministic UTC evaluator for a rich `JobScheduleConfig` (supports weekdays, days of month,
 /// `first_full_start_utc`, custom `full_interval_hours`, overnight DIFF windows, and minute-of-day LOGs).
 #[must_use]
@@ -528,87 +623,21 @@ pub fn due_job_actions_at(
     mode: OperatingMode,
     now_utc: DateTime<Utc>,
 ) -> Vec<ScheduledAction> {
-    if let Some(first_start) = sched.first_full_start_utc
-        && now_utc < first_start
-    {
-        return Vec::new();
-    }
-
-    let hour = now_utc.hour();
-    let minute = now_utc.minute();
-    let weekday = now_utc.weekday().number_from_monday();
-    let day = now_utc.day();
-
-    let weekday_allowed = sched.run_weekdays.is_empty() || sched.run_weekdays.contains(&weekday);
-    let dom_allowed = sched.days_of_month.is_empty() || sched.days_of_month.contains(&day);
+    let full_action = match mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    };
     let mut actions = Vec::new();
-
-    if weekday_allowed && dom_allowed {
-        let full_due = if sched.full_interval_hours <= 24 {
-            let interval = sched.full_interval_hours.max(1);
-            let hours_since_anchor = (hour + 24 - sched.full_hour_utc) % 24;
-            minute == sched.full_minute_utc && hours_since_anchor.is_multiple_of(interval)
-        } else if sched.first_full_start_utc.is_none()
-            && (!sched.run_weekdays.is_empty() || !sched.days_of_month.is_empty())
-            && (sched.full_interval_hours == 168 || sched.full_interval_hours >= 672)
-        {
-            // Weekly (168h) / Monthly (>=672h) schedules constrained by explicit weekdays or days-of-month
-            // honor those day selectors directly instead of intersecting against Thursday Unix epoch 0 (#88).
-            hour == sched.full_hour_utc && minute == sched.full_minute_utc
-        } else {
-            let interval_days = i64::from(sched.full_interval_hours.div_ceil(24));
-            let epoch_days = now_utc.timestamp().div_euclid(86_400);
-            // Anchor Monday (1970-01-05 = epoch day 4) when no explicit first_full_start_utc is set (#88).
-            let anchor_days = sched
-                .first_full_start_utc
-                .map_or(4, |dt| dt.timestamp().div_euclid(86_400));
-            hour == sched.full_hour_utc
-                && minute == sched.full_minute_utc
-                && (epoch_days - anchor_days).rem_euclid(interval_days) == 0
-        };
-        if full_due {
-            match mode {
-                OperatingMode::Test => actions.push(ScheduledAction::FullCopyOnly),
-                OperatingMode::Production => actions.push(ScheduledAction::FullRegular),
-            }
-        }
-
-        if mode == OperatingMode::Production {
-            if sched.diff_enabled && sched.diff_interval_hours > 0 {
-                let in_window = if sched.diff_start_hour_utc <= sched.diff_end_hour_utc {
-                    hour >= sched.diff_start_hour_utc && hour <= sched.diff_end_hour_utc
-                } else {
-                    hour >= sched.diff_start_hour_utc || hour <= sched.diff_end_hour_utc
-                };
-                let hours_since_start = (hour + 24 - sched.diff_start_hour_utc) % 24;
-                if in_window
-                    && hours_since_start.is_multiple_of(sched.diff_interval_hours)
-                    && minute == sched.diff_minute_utc
-                {
-                    actions.push(ScheduledAction::Diff);
-                }
-            }
-
-            if sched.log_enabled && sched.log_interval_minutes > 0 {
-                let minute_of_day = hour * 60 + minute;
-                if minute_of_day >= sched.log_offset_minute
-                    && (minute_of_day - sched.log_offset_minute)
-                        .is_multiple_of(sched.log_interval_minutes)
-                {
-                    actions.push(ScheduledAction::Log);
-                }
-            }
+    for candidate in [
+        full_action,
+        ScheduledAction::Diff,
+        ScheduledAction::Log,
+        ScheduledAction::RestoreTest,
+    ] {
+        if job_action_matches_at(sched, mode, candidate, now_utc) {
+            actions.push(candidate);
         }
     }
-
-    if sched.restore_test_enabled
-        && weekday == sched.restore_test_weekday
-        && hour == sched.restore_test_hour_utc
-        && minute == sched.restore_test_minute_utc
-    {
-        actions.push(ScheduledAction::RestoreTest);
-    }
-
     actions
 }
 
@@ -648,6 +677,7 @@ pub fn due_job_actions_in_range(
 }
 
 /// Computes the next scheduled UTC timestamp strictly after `after_utc` for `target` (searches up to 32 days).
+/// Skips disallowed days and fixed non-matching minutes in O(1) without heap allocation (#104).
 #[must_use]
 pub fn next_job_action_after(
     sched: &JobScheduleConfig,
@@ -655,17 +685,62 @@ pub fn next_job_action_after(
     target: ScheduledAction,
     after_utc: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
+    // O(1) fast-exit for actions disabled by mode or schedule flags.
+    let impossible = match target {
+        ScheduledAction::FullCopyOnly => mode != OperatingMode::Test,
+        ScheduledAction::FullRegular => mode != OperatingMode::Production,
+        ScheduledAction::Diff => {
+            mode != OperatingMode::Production
+                || !sched.diff_enabled
+                || sched.diff_interval_hours == 0
+        }
+        ScheduledAction::Log => {
+            mode != OperatingMode::Production
+                || !sched.log_enabled
+                || sched.log_interval_minutes == 0
+        }
+        ScheduledAction::RestoreTest => !sched.restore_test_enabled,
+    };
+    if impossible {
+        return None;
+    }
+
     let base = sched
         .first_full_start_utc
         .filter(|t| *t > after_utc)
         .unwrap_or(after_utc);
     let start_min = base.timestamp().div_euclid(60) + 1;
-    for offset in 0..(32 * 1440) {
-        if let Some(ts) = DateTime::<Utc>::from_timestamp((start_min + offset) * 60, 0)
-            && due_job_actions_at(sched, mode, ts).contains(&target)
-        {
+    let end_min = start_min + 32 * 1440;
+    let mut cur_min = start_min;
+
+    while cur_min < end_min {
+        let Some(ts) = DateTime::<Utc>::from_timestamp(cur_min * 60, 0) else {
+            break;
+        };
+        if job_action_matches_at(sched, mode, target, ts) {
             return Some(ts);
         }
+        let weekday = ts.weekday().number_from_monday();
+        let minute_of_day = i64::from(ts.hour() * 60 + ts.minute());
+        if target == ScheduledAction::RestoreTest {
+            let target_mod =
+                i64::from(sched.restore_test_hour_utc * 60 + sched.restore_test_minute_utc);
+            if weekday == sched.restore_test_weekday && minute_of_day < target_mod {
+                cur_min += target_mod - minute_of_day;
+            } else {
+                cur_min += 1440 - minute_of_day;
+            }
+            continue;
+        }
+        let weekday_allowed =
+            sched.run_weekdays.is_empty() || sched.run_weekdays.contains(&weekday);
+        let dom_allowed = sched.days_of_month.is_empty() || sched.days_of_month.contains(&ts.day());
+        if !weekday_allowed || !dom_allowed {
+            // Jump straight to 00:00 UTC of the next day.
+            cur_min += 1440 - minute_of_day;
+            continue;
+        }
+        cur_min += 1;
     }
     None
 }
@@ -1026,6 +1101,63 @@ mod tests {
             utc(2026, 12, 16, 13, 10),
         );
         assert_eq!(next_rt, Some(utc(2026, 12, 20, 6, 5)));
+        // Same-day jump before RestoreTest minute + disabled/impossible action fast-exits (#104)
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Production,
+                ScheduledAction::RestoreTest,
+                utc(2026, 12, 20, 5, 0),
+            ),
+            Some(utc(2026, 12, 20, 6, 5))
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Test,
+                ScheduledAction::FullRegular,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Production,
+                ScheduledAction::FullCopyOnly,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Test,
+                ScheduledAction::Diff,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        assert_eq!(
+            next_job_action_after(
+                &sched,
+                OperatingMode::Test,
+                ScheduledAction::Log,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
+        let mut no_rt = sched.clone();
+        no_rt.restore_test_enabled = false;
+        assert_eq!(
+            next_job_action_after(
+                &no_rt,
+                OperatingMode::Production,
+                ScheduledAction::RestoreTest,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            None
+        );
 
         // Multi-day interval (>24h, e.g. 48h)
         sched.full_interval_hours = 48;

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use askama::Template;
@@ -11,7 +11,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use db2worm_catalog::{CatalogStore, compute_storage_forecast};
+use db2worm_catalog::{CatalogStore, FORECAST_WINDOW_DAYS, compute_storage_forecast_from_samples};
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, GIB, Locale, NetworkProfile, OperationId,
     PgGlobalsStatus, SecretString, WormProtectionLevel, sanitize_identifier,
@@ -53,6 +53,69 @@ use crate::standby::{
 
 const SESSION_COOKIE_NAME: &str = "db2worm_session";
 const MAX_ACTIVE_SESSIONS: usize = 64;
+const HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
+const APP_CSS: &str = include_str!("../templates/app.css");
+
+fn app_css_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| {
+        let digest = db2worm_storage::sha256_hex(APP_CSS.as_bytes());
+        format!("\"{}\"", &digest[..16])
+    })
+}
+
+async fn app_css_handler(headers: HeaderMap) -> Response {
+    let etag = app_css_etag();
+    let matches = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| raw.split(',').any(|t| t.trim() == etag));
+    if matches {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "public, max-age=3600"),
+            ],
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        APP_CSS,
+    )
+        .into_response()
+}
+
+/// Offloads blocking `DaemonConfig::save` (`sync_all()`) off Tokio async worker threads (#104).
+async fn save_config_async(
+    cfg: DaemonConfig,
+    path: PathBuf,
+) -> Result<(), crate::config::ConfigError> {
+    tokio::task::spawn_blocking(move || cfg.save(&path))
+        .await
+        .map_err(|e| crate::config::ConfigError::Io(std::io::Error::other(e.to_string())))?
+}
+
+fn host_health_cache_key(cfg: &DaemonConfig) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        cfg.server.server_name,
+        cfg.server.timezone,
+        cfg.server.health_check_enabled,
+        cfg.server.min_free_disk_gb,
+        cfg.data_dir.display(),
+        cfg.databases.len(),
+        cfg.connections.len(),
+        cfg.jobs.len(),
+        cfg.restore_tasks.len()
+    )
+}
 
 fn generate_random_hex_token() -> String {
     let mut bytes = [0u8; 32];
@@ -78,6 +141,8 @@ pub struct AppState {
     pub csrf_token: String,
     pub admin_token: Option<String>,
     pub session_tokens: Mutex<VecDeque<String>>,
+    /// Short-lived (20s) cache for `collect_host_health_snapshot` (`sysinfo::Disks` + IP probe, #104).
+    host_health_cache: Mutex<Option<(Instant, String, HostHealthSnapshot)>>,
 }
 
 impl AppState {
@@ -103,7 +168,24 @@ impl AppState {
             csrf_token,
             admin_token,
             session_tokens: Mutex::new(VecDeque::new()),
+            host_health_cache: Mutex::new(None),
         }
+    }
+
+    fn cached_host_health_snapshot(&self, cfg: &DaemonConfig) -> HostHealthSnapshot {
+        let key = host_health_cache_key(cfg);
+        if let Ok(guard) = self.host_health_cache.lock()
+            && let Some((captured_at, cached_key, snap)) = guard.as_ref()
+            && *cached_key == key
+            && captured_at.elapsed() < HOST_HEALTH_CACHE_TTL
+        {
+            return snap.clone();
+        }
+        let fresh = collect_host_health_snapshot(cfg);
+        if let Ok(mut guard) = self.host_health_cache.lock() {
+            *guard = Some((Instant::now(), key, fresh.clone()));
+        }
+        fresh
     }
 
     fn issue_session_token(&self) -> String {
@@ -292,8 +374,9 @@ async fn security_and_auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
-    let is_public = path == "/health" || path == "/login" || path == "/logout";
+    let path = req.uri().path().to_string();
+    let is_static_asset = path == "/assets/app.css";
+    let is_public = path == "/health" || path == "/login" || path == "/logout" || is_static_asset;
     let mut resp = if !is_public && state.admin_token.is_some() {
         if let Err((status, msg)) = verify_admin_token(&state, req.headers()) {
             let wants_html = req
@@ -326,7 +409,9 @@ async fn security_and_auth_middleware(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !is_static_asset {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
@@ -955,6 +1040,11 @@ struct RecoveryPointOption {
     selected: bool,
 }
 
+struct JobOptionView {
+    id: String,
+    name: String,
+}
+
 #[derive(Template)]
 #[template(path = "restore.html")]
 struct RestoreTemplate {
@@ -989,7 +1079,7 @@ struct RestoreTemplate {
     has_backups: bool,
     restore_tasks: Vec<RestoreTaskView>,
     connections: Vec<DbmsConnectionView>,
-    jobs: Vec<BackupJobSummaryView>,
+    jobs: Vec<JobOptionView>,
     csrf_token: String,
     status_message: String,
     status_is_error: bool,
@@ -1118,6 +1208,7 @@ struct SettingsTemplate {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/assets/app.css", get(app_css_handler))
         .route("/login", get(login_page_handler).post(login_submit_handler))
         .route("/logout", post(logout_handler))
         .route("/", get(dashboard_handler))
@@ -1224,28 +1315,48 @@ async fn dashboard_handler(
     let (locale, theme) = resolve_ui_prefs(&cfg, &params);
     let chrome = UiChrome::build(locale, theme, cfg.mode);
 
-    let (summaries, all_rows, (_, used_bytes), last_test) = if let Ok(cat) = state.catalog.lock() {
-        (
-            cat.database_summaries().unwrap_or_default(),
-            cat.list_backups(None, 5_000).unwrap_or_default(),
-            cat.active_storage_totals().unwrap_or((0, 0)),
-            cat.list_restore_tests(1)
-                .unwrap_or_default()
-                .into_iter()
-                .next(),
-        )
-    } else {
-        (Vec::new(), Vec::new(), (0, 0), None)
-    };
+    let now_utc = Utc::now();
+    let since_epoch = (now_utc - chrono::Duration::days(FORECAST_WINDOW_DAYS)).timestamp();
+    let st_bg = Arc::clone(&state);
+    let cfg_bg = cfg.clone();
+    // Offload blocking SQLite reads & cached sysinfo disk/IP check off Tokio worker threads (#104).
+    let (summaries, forecast_samples, (_, used_bytes), last_test, host) =
+        tokio::task::spawn_blocking(move || {
+            let (summaries, samples, totals, last_test) = if let Ok(cat) = st_bg.catalog.lock() {
+                (
+                    cat.database_summaries().unwrap_or_default(),
+                    cat.list_forecast_samples_since(since_epoch)
+                        .unwrap_or_default(),
+                    cat.active_storage_totals().unwrap_or((0, 0)),
+                    cat.list_restore_tests(1)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .next(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), (0, 0), None)
+            };
+            let host = st_bg.cached_host_health_snapshot(&cfg_bg);
+            (summaries, samples, totals, last_test, host)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                Vec::new(),
+                Vec::new(),
+                (0, 0),
+                None,
+                state.cached_host_health_snapshot(&cfg),
+            )
+        });
 
-    let manifests: Vec<_> = all_rows.iter().map(|r| r.manifest.clone()).collect();
     let quota_bytes = cfg.storage.quota_gb.saturating_mul(GIB);
-    let forecast = compute_storage_forecast(
-        &manifests,
+    let forecast = compute_storage_forecast_from_samples(
+        &forecast_samples,
         used_bytes,
         quota_bytes,
         cfg.storage.retention_days,
-        Utc::now(),
+        now_utc,
     );
 
     // Include enabled configured databases that have zero backups yet so dashboard never hides uncovered sources (#9, #103).
@@ -1457,7 +1568,7 @@ async fn dashboard_handler(
         zero_db_warning,
         next_runs_summary,
         databases,
-        host: collect_host_health_snapshot(&cfg),
+        host,
         connections: build_connection_views(&cfg),
         jobs: build_job_summary_views(&cfg, locale),
         csrf_token: state.csrf_token.clone(),
@@ -1471,7 +1582,12 @@ async fn restore_handler(
     Query(params): Query<UiParams>,
 ) -> impl IntoResponse {
     let cfg = state.config_snapshot();
-    render_restore_page(&state, &cfg, &params, String::new(), false)
+    let st = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        render_restore_page(&st, &cfg, &params, String::new(), false)
+    })
+    .await
+    .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
 }
 
 fn render_restore_page(
@@ -1770,7 +1886,14 @@ fn render_restore_page(
         has_backups,
         restore_tasks: build_restore_task_views(cfg),
         connections: build_connection_views(cfg),
-        jobs: build_job_summary_views(cfg, locale),
+        jobs: cfg
+            .jobs
+            .iter()
+            .map(|j| JobOptionView {
+                id: j.id.clone(),
+                name: j.name.clone(),
+            })
+            .collect(),
         csrf_token: state.csrf_token.clone(),
         status_message,
         status_is_error,
@@ -2068,7 +2191,7 @@ async fn save_settings_handler(
         candidate.notify.dead_man_switch_url = clean_opt(form.dead_man_switch_url);
     }
 
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -2199,7 +2322,7 @@ async fn add_database_handler(
     });
     candidate.databases.push(target.clone());
 
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -2351,7 +2474,7 @@ async fn bulk_add_databases_handler(
         candidate.databases.push(target);
     }
 
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -2584,16 +2707,16 @@ async fn test_storage_connection_handler(
             let backend = open_configured_storage(&test_cfg, smb_pw.as_ref())
                 .await
                 .map_err(|e| e.to_string())?;
-            match backend.list_dir(&clean_base).await {
-                Ok(entries) => entries.len(),
-                Err(_) => {
-                    backend
-                        .ensure_dir(&clean_base)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    0
-                }
-            }
+            let list_res = match backend.list_dir(&clean_base).await {
+                Ok(entries) => Ok(entries.len()),
+                Err(_) => backend
+                    .ensure_dir(&clean_base)
+                    .await
+                    .map(|()| 0)
+                    .map_err(|e| e.to_string()),
+            };
+            let _ = backend.close().await;
+            list_res?
         };
         let target_label = if let Some(p) = &test_cfg.storage.local_path {
             p.display().to_string()
@@ -3431,7 +3554,7 @@ async fn remove_database_handler(
         .retain(|d| !d.name.eq_ignore_ascii_case(&name));
     let removed = before.saturating_sub(candidate.databases.len());
 
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -3763,7 +3886,7 @@ async fn cutover_action_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let mut fresh_candidate = state.config_snapshot();
     fresh_candidate.mode = sm.operating_mode();
-    match fresh_candidate.save(&state.config_path) {
+    match save_config_async(fresh_candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = fresh_candidate.clone();
             {
@@ -3830,29 +3953,42 @@ async fn reconstruct_action_handler(
         let backend = open_configured_storage(&cfg, smb_pw.as_ref())
             .await
             .map_err(|e| e.to_string())?;
-        let timelines = reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir)
+        let timelines_res = reconstruct_all_timelines(backend.as_ref(), &cfg.storage.subdir)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+        let _ = backend.close().await;
+        let timelines = timelines_res?;
         let root = normalize_rel_path(&cfg.storage.subdir).map_err(|e| e.to_string())?;
-        let mut imported = 0usize;
-        {
-            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-            for tl in timelines {
+        let target_id = cfg.storage.target_id.clone();
+        let st_bg = Arc::clone(&state);
+        // Commit all reconstructed manifests in ONE SQLite transaction off Tokio worker threads (#104).
+        let imported = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+            let mut items = Vec::new();
+            for tl in &timelines {
                 let db_dir = join_rel(&root, &sanitize_identifier(&tl.database_name));
                 for m in &tl.manifests {
                     let tier_dir = join_rel(&db_dir, m.backup_kind.as_str());
                     let rel = join_rel(&tier_dir, &m.archive_file_name);
-                    cat.record_backup(&cfg.storage.target_id, &rel, m)
-                        .map_err(|e| e.to_string())?;
-                    imported += 1;
+                    items.push((rel, m));
                 }
             }
+            let batch: Vec<(&str, &str, &db2worm_core::BackupManifest)> = items
+                .iter()
+                .map(|(rel, m)| (target_id.as_str(), rel.as_str(), *m))
+                .collect();
+            let cat = st_bg.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let count = cat
+                .record_backups_batch(&batch)
+                .map_err(|e| e.to_string())?;
             let _ = cat.record_audit_event(&AuditEvent::success(
                 op_id,
                 "catalog.reconstruct",
-                format!("Reconstructed {imported} backup manifest(s) from NAS"),
+                format!("Reconstructed {count} backup manifest(s) from NAS"),
             ));
-        }
+            Ok(count)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         Ok(imported)
     }
     .await;
@@ -3920,13 +4056,15 @@ async fn worm_probe_action_handler(
         let backend = open_configured_storage(&cfg, smb_pw.as_ref())
             .await
             .map_err(|e| e.to_string())?;
-        let probe = run_worm_probe(
+        let probe_res = run_worm_probe(
             backend.as_ref(),
             &cfg.storage.subdir,
             Duration::from_secs(0),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
+        let _ = backend.close().await;
+        let probe = probe_res?;
         let clamped = cfg.storage.vendor_profile.clamp_level(probe.detected_level);
         // Persist observed WORM level for this target so subsequent backups reflect real probe state (#29).
         save_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id, clamped);
@@ -3947,31 +4085,33 @@ async fn worm_probe_action_handler(
             let bg_state = Arc::clone(&state);
             let bg_pw = smb_pw.clone();
             tokio::spawn(async move {
-                if let Ok(bg_backend) = open_configured_storage(&bg_cfg, bg_pw.as_ref()).await
-                    && let Ok(delayed) = run_worm_probe(
+                if let Ok(bg_backend) = open_configured_storage(&bg_cfg, bg_pw.as_ref()).await {
+                    let delayed_res = run_worm_probe(
                         bg_backend.as_ref(),
                         &bg_cfg.storage.subdir,
                         Duration::from_secs(grace_secs),
                     )
-                    .await
-                {
-                    let delayed_level = bg_cfg
-                        .storage
-                        .vendor_profile
-                        .clamp_level(delayed.detected_level);
-                    save_observed_worm_level(
-                        &bg_cfg.data_dir,
-                        &bg_cfg.storage.target_id,
-                        delayed_level,
-                    );
-                    let cat = bg_state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = cat.record_audit_event(&AuditEvent::success(
-                        OperationId::new(),
-                        "storage.worm_probe_delayed",
-                        format!(
-                            "Delayed WORM probe ({grace_secs}s grace) observed: {delayed_level:?}"
-                        ),
-                    ));
+                    .await;
+                    let _ = bg_backend.close().await;
+                    if let Ok(delayed) = delayed_res {
+                        let delayed_level = bg_cfg
+                            .storage
+                            .vendor_profile
+                            .clamp_level(delayed.detected_level);
+                        save_observed_worm_level(
+                            &bg_cfg.data_dir,
+                            &bg_cfg.storage.target_id,
+                            delayed_level,
+                        );
+                        let cat = bg_state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = cat.record_audit_event(&AuditEvent::success(
+                            OperationId::new(),
+                            "storage.worm_probe_delayed",
+                            format!(
+                                "Delayed WORM probe ({grace_secs}s grace) observed: {delayed_level:?}"
+                            ),
+                        ));
+                    }
                 }
             });
             Some(grace_secs)
@@ -4467,38 +4607,40 @@ async fn export_backups_csv(State(state): State<Arc<AppState>>, headers: HeaderM
     if let Err(err) = verify_admin_token(&state, &headers) {
         return err.into_response();
     }
-    // Export ALL active rows without 10,000-row truncation and return HTTP 500 on catalog errors (#33).
-    let rows = {
-        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-        match cat.list_backups(None, usize::MAX) {
-            Ok(r) => r,
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to export backup inventory: {err}"),
-                )
-                    .into_response();
-            }
+    // Offload full-catalog CSV serialization to Tokio's blocking pool (#33, #104).
+    let st = Arc::clone(&state);
+    let csv_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = cat
+            .list_backups(None, usize::MAX)
+            .map_err(|err| format!("Failed to export backup inventory: {err}"))?;
+        let mut csv = String::with_capacity(80 + rows.len().saturating_mul(160));
+        csv.push_str("backup_id,database,kind,created_utc,size_bytes,sha256,worm_level,rel_path\n");
+        for row in rows {
+            let m = &row.manifest;
+            let worm = format!("{:?}", row.verified_worm_level);
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{}\n",
+                csv_escape_field(&m.backup_id.to_string()),
+                csv_escape_field(&m.database_name),
+                csv_escape_field(m.backup_kind.as_str()),
+                csv_escape_field(&m.created_at_utc.to_rfc3339()),
+                m.archive_size_bytes,
+                csv_escape_field(&m.archive_sha256),
+                csv_escape_field(&worm),
+                csv_escape_field(&row.rel_path),
+            ));
         }
-    };
+        Ok(csv)
+    })
+    .await
+    .map_err(|e| format!("Failed to export backup inventory: {e}"))
+    .and_then(|r| r);
 
-    let mut csv =
-        String::from("backup_id,database,kind,created_utc,size_bytes,sha256,worm_level,rel_path\n");
-    for row in rows {
-        let m = &row.manifest;
-        let worm = format!("{:?}", row.verified_worm_level);
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
-            csv_escape_field(&m.backup_id.to_string()),
-            csv_escape_field(&m.database_name),
-            csv_escape_field(m.backup_kind.as_str()),
-            csv_escape_field(&m.created_at_utc.to_rfc3339()),
-            m.archive_size_bytes,
-            csv_escape_field(&m.archive_sha256),
-            csv_escape_field(&worm),
-            csv_escape_field(&row.rel_path),
-        ));
-    }
+    let csv = match csv_res {
+        Ok(c) => c,
+        Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+    };
 
     (
         [
@@ -5270,7 +5412,7 @@ async fn save_backup_job_handler(
     candidate.jobs.retain(|j| !j.id.eq_ignore_ascii_case(&id));
     candidate.jobs.push(job.clone());
 
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -5328,7 +5470,7 @@ async fn delete_backup_job_handler(
     candidate
         .jobs
         .retain(|j| !j.id.eq_ignore_ascii_case(id.trim()));
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -5496,7 +5638,7 @@ async fn save_server_and_smtp_handler(
         candidate.notify.smtp = None;
     }
 
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -5618,7 +5760,7 @@ async fn save_connection_handler(
         .retain(|c| !c.id.eq_ignore_ascii_case(&id));
     candidate.connections.push(conn);
 
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -5674,7 +5816,7 @@ async fn remove_connection_handler(
     candidate
         .connections
         .retain(|c| !c.id.eq_ignore_ascii_case(id.trim()));
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -5780,7 +5922,7 @@ async fn save_restore_task_handler(
         .retain(|t| !t.id.eq_ignore_ascii_case(&id));
     candidate.restore_tasks.push(task);
 
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate.clone();
             {
@@ -5825,7 +5967,7 @@ async fn delete_restore_task_handler(
     candidate
         .restore_tasks
         .retain(|t| !t.id.eq_ignore_ascii_case(id.trim()));
-    match candidate.save(&state.config_path) {
+    match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             *state.config.lock().unwrap_or_else(|p| p.into_inner()) = candidate;
             let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());

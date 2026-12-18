@@ -1277,8 +1277,16 @@ pub async fn upload_worm_test_file(
 ) -> Result<StorageTestUploadReport, PipelineError> {
     let preflight = check_network_gate(cfg).await?;
     let backend = open_configured_storage(cfg, smb_password).await?;
-    upload_worm_test_file_to_backend(cfg, backend.as_ref(), custom_file, note, preflight.warnings)
-        .await
+    let res = upload_worm_test_file_to_backend(
+        cfg,
+        backend.as_ref(),
+        custom_file,
+        note,
+        preflight.warnings,
+    )
+    .await;
+    let _ = backend.close().await;
+    res
 }
 
 /// Inner testable upload routine operating on any `StorageBackend`.

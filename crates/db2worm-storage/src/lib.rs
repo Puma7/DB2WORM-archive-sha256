@@ -227,6 +227,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let backend = MinimalBackend(LocalStorageBackend::new(dir.path().join("nas")).unwrap());
         assert!(!backend.supports_atomic_direct_put());
+        assert!(!backend.supports_server_side_sha256());
+        backend.close().await.unwrap();
 
         backend
             .write_bytes("sub/sample.bin", b"hello-world")

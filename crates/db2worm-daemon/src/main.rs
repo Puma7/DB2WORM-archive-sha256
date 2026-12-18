@@ -4,10 +4,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, SecretString, translate};
 use db2worm_daemon::{
-    CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, execute_named_backup_job,
-    execute_scheduled_action, render_systemd_unit, render_windows_service_commands,
-    run_daemon_server, run_doctor, service::start_windows_service, upload_worm_test_file,
-    validate_action_for_mode,
+    CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, ServiceLogMakeWriter,
+    anchor_relative_data_dir, execute_named_backup_job, execute_scheduled_action,
+    render_systemd_unit, render_windows_service_commands, run_daemon_server, run_doctor,
+    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -93,15 +93,21 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
     let op_id = OperationId::new();
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if let Commands::RunService { ref config } = cli.command {
+        // Under Windows SCM there is no attached console; route runtime tracing to the rotating service log (#102).
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(false)
+            .with_writer(ServiceLogMakeWriter::new(config.clone()))
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
 
     let result = match cli.command {
         Commands::RunService { config } => start_windows_service(config),
@@ -158,7 +164,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             action,
             job,
         } => {
-            let cfg = DaemonConfig::load(&cfg_path)?;
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
             let sched_action = match action.trim().to_ascii_lowercase().as_str() {
                 "full" => match cfg.mode {
                     OperatingMode::Test => ScheduledAction::FullCopyOnly,
@@ -206,7 +213,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             lang,
             json,
         } => {
-            let cfg = DaemonConfig::load(&cfg_path)?;
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
             let locale = Locale::parse_or_default(&lang);
             let report = run_doctor(&cfg, locale).await;
             if json {
@@ -236,7 +244,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             file,
             note,
         } => {
-            let cfg = DaemonConfig::load(&cfg_path)?;
+            let mut cfg = DaemonConfig::load(&cfg_path)?;
+            anchor_relative_data_dir(&mut cfg, &cfg_path);
             if let Some(ref f) = file {
                 eprintln!(
                     "WARNING: Uploading '{}' UNENCRYPTED in plaintext into '{}/_worm_probes/'. On a WORM target this file cannot be deleted for {} day(s).",
@@ -2181,6 +2190,37 @@ mod tests {
         );
         assert_eq!(health.headers().get("cache-control").unwrap(), "no-store");
         assert!(health.headers().contains_key("content-security-policy"));
+
+        // 1b. /assets/app.css is publicly cacheable with ETag & 304 Not Modified (#104)
+        let css = client
+            .get(format!("{base}/assets/app.css"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(css.status(), reqwest::StatusCode::OK);
+        assert!(
+            css.headers()
+                .get("cache-control")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("max-age=3600")
+        );
+        let etag = css
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(css.text().await.unwrap().contains("--bg:"));
+        let css_304 = client
+            .get(format!("{base}/assets/app.css"))
+            .header(reqwest::header::IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(css_304.status(), reqwest::StatusCode::NOT_MODIFIED);
 
         // 2. ALL HTML GET routes require auth when DB2WORM_ADMIN_TOKEN is set (#91)
         for path in ["/", "/settings", "/backup-jobs", "/restore", "/history"] {

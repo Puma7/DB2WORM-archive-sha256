@@ -47,13 +47,23 @@ pub struct HostHealthSnapshot {
 }
 
 /// Detects the primary outbound IPv4 address via OS routing table lookup (sends zero packets).
+/// Probes public and RFC 1918 / RFC 5737 routes so air-gapped `OfflineLan` hosts still detect their LAN IP (#104).
 #[must_use]
 pub fn detect_local_ip() -> String {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-        && sock.connect("8.8.8.8:80").is_ok()
-        && let Ok(addr) = sock.local_addr()
-    {
-        return addr.ip().to_string();
+    for probe in [
+        "8.8.8.8:80",
+        "192.0.2.1:80",
+        "10.255.255.1:80",
+        "192.168.0.1:80",
+    ] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe).is_ok()
+            && let Ok(addr) = sock.local_addr()
+            && !addr.ip().is_loopback()
+            && !addr.ip().is_unspecified()
+        {
+            return addr.ip().to_string();
+        }
     }
     "127.0.0.1".to_string()
 }

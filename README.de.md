@@ -156,7 +156,7 @@ db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --outp
 ## Paketierung, Docker & Qualitäts-Gates
 
 - **Automatisierte Releases (`.github/workflows/release.yml`):** Ein gepushtes Tag (`v1.0.0-rc.x` -> automatisch **Pre-release**; `v1.0.0` -> automatisch **Latest**) baut und veröffentlicht:
-  - **Windows Server & Desktop (`x64`):** WiX-v4-MSI-Installer (`installer/wix/db2worm.wxs`, registriert & startet `DB2WORM` mit sprachunabhängigen SDDL-ACLs auf `C:\ProgramData\DB2WORM` und Dienst-Protokoll unter `C:\ProgramData\DB2WORM\db2worm-service.log`) & portables `.zip` (inkl. `Start-DB2WORM.cmd`) mit SHA-256-verifiziertem offiziellem **7-Zip `26.06`**
+  - **Windows Server & Desktop (`x64`):** WiX-v4-MSI-Installer (`installer/wix/db2worm.wxs`, registriert & startet `DB2WORM` mit `DelayedAutoStart`, In-Place-Upgrades unter Erhalt benutzerdefinierter Dienstkonten & `db2worm.toml`, Startmenü-Verknüpfungen für Web-UI & `db2worm-service.log` sowie standardmäßig aktivierter Finish-Checkbox zum direkten Öffnen von `http://127.0.0.1:8742` bei interaktiven Installationen — voll still bei `/qn`) & portables `.zip` (inkl. `Start-DB2WORM.cmd`) mit SHA-256-verifiziertem offiziellem **7-Zip `26.06`**
   - **Linux (`x64`):** `.tar.gz` mit `db2wormd`, `db2worm-watch`, `db2worm-restore`, SHA-256-verifiziertem **`7zz` `26.06`** und gehärtetem `systemd`-Installer (`packaging/linux/install.sh`)
   - **`SHA256SUMS.txt`** für alle veröffentlichten Dateien
 - **Multi-System-Docker-Testumgebung:** Echtes **MS SQL Server 2022**, **PostgreSQL 17**, **Samba SMB3** und **`db2worm-watch`** via [docker/docker-compose.test.yml](docker/docker-compose.test.yml) (Anleitung in [docker/README.md](docker/README.md)).
@@ -167,7 +167,7 @@ db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --outp
 
 ---
 
-## Masterplan-Status (`1.0.0-rc.4`)
+## Masterplan-Status (`1.0.0-rc.7`)
 
 Alle 7 Phasen aus [docs/MASTERPLAN.md](docs/MASTERPLAN.md) sind vollständig umgesetzt und durch CI verifiziert:
 

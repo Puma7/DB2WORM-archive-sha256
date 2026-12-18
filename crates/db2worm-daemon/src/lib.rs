@@ -60,8 +60,9 @@ pub use scheduler::{
     next_due_action_after, validate_action_for_mode,
 };
 pub use service::{
-    WINDOWS_SERVICE_NAME, append_service_log, classify_service_error_win32, render_systemd_unit,
-    render_windows_service_commands, service_log_path_for_config,
+    MAX_SERVICE_LOG_BYTES, ServiceLogMakeWriter, WINDOWS_SERVICE_NAME, append_service_log,
+    classify_service_error_win32, render_systemd_unit, render_windows_service_commands,
+    rotate_service_log_if_needed, service_log_path_for_config,
 };
 pub use standby::{
     HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan, build_standby_restore_plan,
@@ -358,6 +359,17 @@ pub async fn run_daemon_server(
     run_daemon_server_with_ready(cfg_path, op_id, shutdown_rx, None).await
 }
 
+/// Anchors a relative `cfg.data_dir` against the parent directory of `cfg_path` so CLI subcommands
+/// (`run-once`, `doctor`, `test-storage`) and Windows Services never read/write relative to `System32`
+/// or an arbitrary process working directory (#102).
+pub fn anchor_relative_data_dir(cfg: &mut DaemonConfig, cfg_path: &std::path::Path) {
+    if cfg.data_dir.is_relative()
+        && let Some(parent) = config::non_empty_parent(cfg_path)
+    {
+        cfg.data_dir = parent.join(&cfg.data_dir);
+    }
+}
+
 /// Same as `run_daemon_server`, invoking `on_ready` only AFTER config validation, SQLite catalog
 /// open, and `TcpListener::bind` succeed (used by the Windows SCM `StartPending -> Running` transition).
 pub async fn run_daemon_server_with_ready(
@@ -375,12 +387,7 @@ pub async fn run_daemon_server_with_ready(
         .into());
     }
     let mut cfg = DaemonConfig::load(&cfg_path)?;
-    // Anchor relative data_dir against the config directory so Windows Services never write into System32.
-    if cfg.data_dir.is_relative()
-        && let Some(parent) = config::non_empty_parent(&cfg_path)
-    {
-        cfg.data_dir = parent.join(&cfg.data_dir);
-    }
+    anchor_relative_data_dir(&mut cfg, &cfg_path);
 
     // Require an explicit admin token before exposing the Web UI on any non-loopback address (#47).
     let admin_token = std::env::var("DB2WORM_ADMIN_TOKEN")
@@ -395,9 +402,7 @@ pub async fn run_daemon_server_with_ready(
         .into());
     }
 
-    // Clean up any leftover restore-test extraction directories from prior interrupted runs (#65).
-    cleanup_stale_restore_test_dirs(&cfg.data_dir);
-
+    let cleanup_data_dir = cfg.data_dir.clone();
     let db_path = cfg.data_dir.join("catalog.db");
     let store = CatalogStore::open(&db_path)?;
     let _ = store.record_audit_event(&AuditEvent::success(
@@ -475,6 +480,15 @@ pub async fn run_daemon_server_with_ready(
     if let Some(ready_cb) = on_ready {
         ready_cb();
     }
+    // Run stale restore-test cleanup & old catalog pruning off the startup path so multi-GB leftovers
+    // never cause SCM StartPending timeouts and catalog.db stays bounded (#102, #104).
+    let prune_state = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        cleanup_stale_restore_test_dirs(&cleanup_data_dir);
+        if let Ok(cat) = prune_state.catalog.lock() {
+            let _ = cat.prune_old_records(90, 90, Utc::now());
+        }
+    });
     info!(operation_id = %op_id, addr = %bind_addr, "DB2WORM local Web UI listening");
     println!("DB2WORM Web UI listening at http://{bind_addr}");
 

@@ -641,31 +641,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-deque"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
-dependencies = [
- "crossbeam-epoch",
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-utils"
-version = "0.8.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
-
-[[package]]
 name = "crypto-bigint"
 version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -772,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-archiver"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "db2worm-core",
  "tempfile",
@@ -784,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-catalog"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -801,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-core"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "chrono",
  "hex",
@@ -817,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-daemon"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "askama",
  "async-trait",
@@ -850,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-db-mssql"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -866,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-db-postgres"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -879,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-notify"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -897,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-restore"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "chrono",
  "clap",
@@ -916,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-storage"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -940,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-tailscale"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "chrono",
  "db2worm-core",
@@ -952,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "db2worm-watch"
-version = "1.0.0-rc.4"
+version = "1.0.0-rc.7"
 dependencies = [
  "chrono",
  "clap",
@@ -1855,15 +1830,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
-name = "lock_api"
-version = "0.4.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
-dependencies = [
- "scopeguard",
-]
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1986,15 +1952,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ntapi"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
-dependencies = [
- "winapi",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2101,29 +2058,6 @@ dependencies = [
  "primefield",
  "primeorder",
  "sha2 0.11.0",
-]
-
-[[package]]
-name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api",
- "parking_lot_core",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
-dependencies = [
- "cfg-if",
- "libc",
- "redox_syscall",
- "smallvec",
- "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2593,35 +2527,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rayon"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
-dependencies = [
- "either",
- "rayon-core",
-]
-
-[[package]]
-name = "rayon-core"
-version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
-dependencies = [
- "crossbeam-deque",
- "crossbeam-utils",
-]
-
-[[package]]
-name = "redox_syscall"
-version = "0.5.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
-dependencies = [
- "bitflags 2.13.2",
-]
-
-[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2830,12 +2735,6 @@ name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
-
-[[package]]
-name = "scopeguard"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sec1"
@@ -3361,9 +3260,6 @@ checksum = "4fc858248ea01b66f19d8e8a6d55f41deaf91e9d495246fd01368d99935c6c01"
 dependencies = [
  "core-foundation-sys",
  "libc",
- "memchr",
- "ntapi",
- "rayon",
  "windows 0.57.0",
 ]
 
@@ -3508,7 +3404,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

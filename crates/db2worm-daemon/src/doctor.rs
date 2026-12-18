@@ -8,12 +8,15 @@ use db2worm_core::{
     BackupKind, DatabaseEngine, DiskGuardConfig, GIB, Locale, OperationId, SecretString,
     check_available_space, required_staging_bytes,
 };
-use db2worm_db_mssql::{MsSqlClient, evaluate_database_readiness};
-use db2worm_db_postgres::{DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version};
+use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
+use db2worm_db_postgres::{
+    DEFAULT_POSTGRES_PORT, PgConfig, PgError, check_pg_tool_version, discover_postgres_databases,
+};
 use db2worm_storage::{join_rel, normalize_rel_path};
 use serde::Serialize;
 
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
+use crate::jobs::{DbmsConnectionConfig, next_job_action_after};
 use crate::pipeline::{check_network_gate, open_configured_storage};
 use crate::producers::MsSqlBackupProducer;
 use crate::scheduler::{ScheduledAction, next_due_action_after};
@@ -48,22 +51,26 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     let now = Utc::now();
     let mut checks = Vec::new();
 
-    // 1. Config & database targets
+    // 1. Config, legacy databases & multi-server jobs (#102)
+    let enabled_legacy_dbs = cfg.databases.iter().filter(|d| d.enabled).count();
+    let enabled_jobs = cfg.jobs.iter().filter(|j| j.enabled).count();
     match cfg.validate() {
-        Ok(()) if cfg.databases.iter().any(|d| d.enabled) => checks.push(DoctorCheck {
+        Ok(()) if enabled_legacy_dbs > 0 || enabled_jobs > 0 => checks.push(DoctorCheck {
             name: "config".to_string(),
             status: CheckStatus::Ok,
             detail: format!(
-                "Valid ({:?} mode, {} enabled database(s))",
+                "Valid ({:?} mode, {} enabled database(s), {} enabled job(s), {} connection(s))",
                 cfg.mode,
-                cfg.databases.iter().filter(|d| d.enabled).count()
+                enabled_legacy_dbs,
+                enabled_jobs,
+                cfg.connections.iter().filter(|c| c.enabled).count()
             ),
         }),
         Ok(()) => checks.push(DoctorCheck {
             name: "config".to_string(),
             status: CheckStatus::Warn,
             detail: format!(
-                "Valid ({:?} mode), but 0 enabled databases configured under [[databases]]",
+                "Valid ({:?} mode), but 0 enabled databases under [[databases]] and 0 enabled jobs under [[jobs]]",
                 cfg.mode
             ),
         }),
@@ -74,7 +81,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }),
     }
 
-    // 1b. Schedule preview showing next planned run per tier (#68)
+    // 1b. Schedule preview showing next planned run per tier (#68, #102)
     let full_action = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
@@ -103,44 +110,93 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         ),
     });
 
-    // 2. Hash-verified official 7-Zip binary + CVE version check (#73)
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        let fmt_job_next = |act: ScheduledAction| -> String {
+            next_job_action_after(&job.schedule, cfg.mode, act, now).map_or_else(
+                || "none".to_string(),
+                |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+            )
+        };
+        let jf = fmt_job_next(full_action);
+        let jd = fmt_job_next(ScheduledAction::Diff);
+        let jl = fmt_job_next(ScheduledAction::Log);
+        let conn_enabled = cfg
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id))
+            .is_some_and(|c| c.enabled);
+        let status = if !conn_enabled
+            || jf == "none"
+            || (cfg.mode == OperatingMode::Production && job.schedule.log_enabled && jl == "none")
+        {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Ok
+        };
+        let conn_note = if conn_enabled {
+            String::new()
+        } else {
+            format!(" [connection '{}' missing or disabled]", job.connection_id)
+        };
+        checks.push(DoctorCheck {
+            name: format!("job:{}", job.id),
+            status,
+            detail: format!("Next runs — FULL: {jf}, DIFF: {jd}, LOG: {jl}{conn_note}"),
+        });
+    }
+
+    // 2. Hash-verified official 7-Zip binary + CVE version check offloaded from Tokio runtime (#73, #102)
     match SevenZipConfig::discover().and_then(SevenZipArchiver::new) {
-        Ok(archiver) => match archiver.verify_binary() {
-            Ok(sha) => {
-                let bin = archiver.config().binary_path.clone();
-                let ver = archiver.detect_version().await.ok().flatten();
-                if let Some((maj, min)) = ver
-                    && is_known_vulnerable_version((maj, min))
-                {
-                    checks.push(DoctorCheck {
-                        name: "seven_zip".to_string(),
-                        status: CheckStatus::Warn,
-                        detail: format!(
-                            "{} v{maj}.{min:02} (sha256={}) is older than {}.{:02} (affected by 7-Zip CVEs; upgrade recommended)",
-                            bin.display(),
-                            &sha[..16],
-                            MIN_SAFE_SEVEN_ZIP_VERSION.0,
-                            MIN_SAFE_SEVEN_ZIP_VERSION.1,
-                        ),
-                    });
-                } else {
-                    let ver_label = ver.map_or_else(
-                        || "version unknown".to_string(),
-                        |(maj, min)| format!("v{maj}.{min:02}"),
-                    );
-                    checks.push(DoctorCheck {
-                        name: "seven_zip".to_string(),
-                        status: CheckStatus::Ok,
-                        detail: format!("{} ({ver_label}, sha256={})", bin.display(), &sha[..16]),
-                    });
+        Ok(archiver) => {
+            let bin = archiver.config().binary_path.clone();
+            let verify_archiver = archiver.clone();
+            let verify_res =
+                tokio::task::spawn_blocking(move || verify_archiver.verify_binary()).await;
+            match verify_res {
+                Ok(Ok(sha)) => {
+                    let ver = archiver.detect_version().await.ok().flatten();
+                    if let Some((maj, min)) = ver
+                        && is_known_vulnerable_version((maj, min))
+                    {
+                        checks.push(DoctorCheck {
+                            name: "seven_zip".to_string(),
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "{} v{maj}.{min:02} (sha256={}) is older than {}.{:02} (affected by 7-Zip CVEs; upgrade recommended)",
+                                bin.display(),
+                                &sha[..16],
+                                MIN_SAFE_SEVEN_ZIP_VERSION.0,
+                                MIN_SAFE_SEVEN_ZIP_VERSION.1,
+                            ),
+                        });
+                    } else {
+                        let ver_label = ver.map_or_else(
+                            || "version unknown".to_string(),
+                            |(maj, min)| format!("v{maj}.{min:02}"),
+                        );
+                        checks.push(DoctorCheck {
+                            name: "seven_zip".to_string(),
+                            status: CheckStatus::Ok,
+                            detail: format!(
+                                "{} ({ver_label}, sha256={})",
+                                bin.display(),
+                                &sha[..16]
+                            ),
+                        });
+                    }
                 }
+                Ok(Err(err)) => checks.push(DoctorCheck {
+                    name: "seven_zip".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: err.to_string(),
+                }),
+                Err(err) => checks.push(DoctorCheck {
+                    name: "seven_zip".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("7-Zip verification task failed: {err}"),
+                }),
             }
-            Err(err) => checks.push(DoctorCheck {
-                name: "seven_zip".to_string(),
-                status: CheckStatus::Fail,
-                detail: err.to_string(),
-            }),
-        },
+        }
         Err(err) => checks.push(DoctorCheck {
             name: "seven_zip".to_string(),
             status: CheckStatus::Fail,
@@ -204,16 +260,30 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                     ),
                 });
             } else {
-                checks.push(DoctorCheck {
-                    name: "disk_guard".to_string(),
-                    status: CheckStatus::Ok,
-                    detail: format!(
-                        "Mount {} writable with {} GiB free (min LOG floor {} GiB)",
-                        res.mount_point.display(),
-                        res.available_bytes / GIB,
-                        res.required_bytes / GIB
-                    ),
-                });
+                let free_gb = res.available_bytes / GIB;
+                if cfg.server.health_check_enabled && free_gb < cfg.server.min_free_disk_gb {
+                    checks.push(DoctorCheck {
+                        name: "disk_guard".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "Mount {} writable with {} GiB free, below configured server.min_free_disk_gb ({} GiB)",
+                            res.mount_point.display(),
+                            free_gb,
+                            cfg.server.min_free_disk_gb
+                        ),
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "disk_guard".to_string(),
+                        status: CheckStatus::Ok,
+                        detail: format!(
+                            "Mount {} writable with {} GiB free (min LOG floor {} GiB)",
+                            res.mount_point.display(),
+                            free_gb,
+                            res.required_bytes / GIB
+                        ),
+                    });
+                }
             }
         }
         Err(err) => checks.push(DoctorCheck {
@@ -245,7 +315,8 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                         .ensure_dir(&probe_dir)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let probe_rel = join_rel(&probe_dir, &format!("doctor_{op_id}.txt"));
+                    // Use `.part` suffix so S3 Object Lock Compliance buckets skip lock headers and allow clean deletion (#102).
+                    let probe_rel = join_rel(&probe_dir, &format!("doctor_{op_id}.txt.part"));
                     let payload = b"db2worm-doctor-probe";
                     backend
                         .write_bytes(&probe_rel, payload)
@@ -262,6 +333,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                     Ok(())
                 }
                 .await;
+                let _ = backend.close().await;
                 match probe_res {
                     Ok(()) => checks.push(DoctorCheck {
                         name: "storage".to_string(),
@@ -288,14 +360,30 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         }
     }
 
-    // 6. Secret presence check — ALL missing required secrets MUST report Fail, never Warn (#58, #64)!
+    // 6. Secret presence check — ALL missing required secrets MUST report Fail, never Warn (#58, #64, #102)!
     let mut missing_required_secrets = Vec::new();
-    if cfg.encrypt_archives
-        && std::env::var("DB2WORM_7Z_PASSWORD")
-            .ok()
-            .is_none_or(|v| v.trim().is_empty())
-    {
-        missing_required_secrets.push("DB2WORM_7Z_PASSWORD".to_string());
+    let check_env_missing = |env_name: &str, missing: &mut Vec<String>| {
+        let trimmed = env_name.trim();
+        if !trimmed.is_empty()
+            && std::env::var(trimmed)
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            missing.push(trimmed.to_string());
+        }
+    };
+    if cfg.encrypt_archives && (enabled_legacy_dbs > 0 || enabled_jobs == 0) {
+        check_env_missing("DB2WORM_7Z_PASSWORD", &mut missing_required_secrets);
+    }
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        if job.compression.encrypt {
+            let env_name = if job.compression.password_env.trim().is_empty() {
+                "DB2WORM_7Z_PASSWORD"
+            } else {
+                job.compression.password_env.trim()
+            };
+            check_env_missing(env_name, &mut missing_required_secrets);
+        }
     }
     if cfg.storage.local_path.is_none() {
         if cfg
@@ -316,37 +404,34 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("DB2WORM_S3_SECRET_KEY");
-            if std::env::var(ak_env)
-                .ok()
-                .is_none_or(|v| v.trim().is_empty())
-            {
-                missing_required_secrets.push(ak_env.to_string());
-            }
-            if std::env::var(sk_env)
-                .ok()
-                .is_none_or(|v| v.trim().is_empty())
-            {
-                missing_required_secrets.push(sk_env.to_string());
-            }
-        } else if cfg.storage.smb_unc.is_some()
-            && std::env::var("DB2WORM_SMB_PASSWORD")
-                .ok()
-                .is_none_or(|v| v.trim().is_empty())
-        {
-            missing_required_secrets.push("DB2WORM_SMB_PASSWORD".to_string());
+            check_env_missing(ak_env, &mut missing_required_secrets);
+            check_env_missing(sk_env, &mut missing_required_secrets);
+        } else if cfg.storage.smb_unc.is_some() {
+            check_env_missing("DB2WORM_SMB_PASSWORD", &mut missing_required_secrets);
         }
+    }
+    if let Some(ref smtp) = cfg.notify.smtp
+        && !smtp.username.trim().is_empty()
+        && smtp.password.is_none()
+    {
+        check_env_missing("DB2WORM_SMTP_PASSWORD", &mut missing_required_secrets);
     }
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         if !db.windows_auth
             && let Some(env_name) = &db.password_env
-            && !env_name.trim().is_empty()
-            && std::env::var(env_name)
-                .ok()
-                .is_none_or(|v| v.trim().is_empty())
         {
-            missing_required_secrets.push(env_name.clone());
+            check_env_missing(env_name, &mut missing_required_secrets);
         }
     }
+    for conn in cfg.connections.iter().filter(|c| c.enabled) {
+        if !conn.windows_auth
+            && let Some(env_name) = &conn.password_env
+        {
+            check_env_missing(env_name, &mut missing_required_secrets);
+        }
+    }
+    missing_required_secrets.sort();
+    missing_required_secrets.dedup();
     if !missing_required_secrets.is_empty() {
         checks.push(DoctorCheck {
             name: "secrets".to_string(),
@@ -365,9 +450,38 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         });
     }
 
-    // 7. Live per-database reachability, recovery model & permissions checks (#64)
+    // 7. Live per-database, multi-server connection & standby restore-task checks (#64, #102)
     for db in cfg.databases.iter().filter(|d| d.enabled) {
         checks.push(check_database_target(db, cfg.mode).await);
+    }
+    for conn in cfg.connections.iter().filter(|c| c.enabled) {
+        checks.push(check_connection_target(conn).await);
+    }
+    for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+        let target_ok = cfg
+            .connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+            .is_some_and(|c| c.enabled);
+        checks.push(DoctorCheck {
+            name: format!("restore_task:{}", task.id),
+            status: if target_ok {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Fail
+            },
+            detail: if target_ok {
+                format!(
+                    "Target connection '{}' enabled (source='{}', mode={:?})",
+                    task.target_connection_id, task.source_database, task.restore_mode
+                )
+            } else {
+                format!(
+                    "Target connection '{}' missing or disabled",
+                    task.target_connection_id
+                )
+            },
+        });
     }
 
     let passed = checks.iter().all(|c| c.status != CheckStatus::Fail);
@@ -480,14 +594,40 @@ async fn check_database_target(db: &DatabaseTargetConfig, mode: OperatingMode) -
         }
         DatabaseEngine::PostgreSql => {
             let port = db.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-            let pg_cfg = PgConfig::new(
+            let password = match db
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(env_name) => match std::env::var(env_name) {
+                    Ok(raw) if !raw.is_empty() => Some(SecretString::new(raw)),
+                    _ => {
+                        return DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: format!("Missing PostgreSQL password env var '{env_name}'"),
+                        };
+                    }
+                },
+                None => std::env::var("DB2WORM_DB_PASSWORD")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(SecretString::new),
+            };
+            let mut pg_cfg = PgConfig::new(
                 db.host.clone(),
                 port,
                 db.username
                     .clone()
                     .unwrap_or_else(|| "postgres".to_string()),
-                None,
+                password,
             );
+            pg_cfg.command_timeout_secs = 10;
+            pg_cfg.ca_cert_path = db.ca_cert_path.clone();
+            if pg_cfg.ca_cert_path.is_some() {
+                pg_cfg.ssl_mode = "verify-ca".to_string();
+            }
             let ver = match check_pg_tool_version(&pg_cfg, "pg_dump").await {
                 Ok(v) => v,
                 Err(err) => {
@@ -498,27 +638,210 @@ async fn check_database_target(db: &DatabaseTargetConfig, mode: OperatingMode) -
                     };
                 }
             };
-            let addr = format!("{}:{port}", db.host.trim());
-            match tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::TcpStream::connect(&addr),
-            )
-            .await
+            // Verify real authentication + database presence via `psql` when available (#102).
+            match discover_postgres_databases(&pg_cfg).await {
+                Ok(dbs) => {
+                    if let Some(found) = dbs.iter().find(|d| d.name.eq_ignore_ascii_case(&db.name))
+                    {
+                        DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Ok,
+                            detail: format!(
+                                "PostgreSQL authenticated & database '{}' online ({} MiB, {ver})",
+                                found.name,
+                                found.size_bytes / (1024 * 1024)
+                            ),
+                        }
+                    } else {
+                        DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "PostgreSQL authenticated, but database '{}' was not found ({ver})",
+                                db.name
+                            ),
+                        }
+                    }
+                }
+                Err(PgError::ToolNotFound(_)) => {
+                    let addr = format!("{}:{port}", db.host.trim());
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect(&addr),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "PostgreSQL TCP reachable at {addr} ({ver}), but `psql` is not installed to verify credentials"
+                            ),
+                        },
+                        Ok(Err(err)) => DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: format!("Cannot reach PostgreSQL at {addr}: {err}"),
+                        },
+                        Err(_) => DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "Timed out connecting to PostgreSQL at {addr} after 5s"
+                            ),
+                        },
+                    }
+                }
+                Err(err) => DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Fail,
+                    detail: format!("PostgreSQL authentication/discovery failed: {err}"),
+                },
+            }
+        }
+    }
+}
+
+async fn check_connection_target(conn: &DbmsConnectionConfig) -> DoctorCheck {
+    let check_name = format!("conn:{}", conn.id);
+    match conn.engine {
+        DatabaseEngine::MsSql => {
+            let auth = if conn.windows_auth {
+                MsSqlAuth::WindowsIntegrated
+            } else {
+                let user = conn.username.as_deref().unwrap_or("").trim().to_string();
+                if user.is_empty() {
+                    return DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: "SQL Login selected but username is empty".to_string(),
+                    };
+                }
+                let pw_raw = match conn
+                    .password_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(env_name) => match std::env::var(env_name) {
+                        Ok(raw) if !raw.is_empty() => raw,
+                        _ => {
+                            return DoctorCheck {
+                                name: check_name,
+                                status: CheckStatus::Fail,
+                                detail: format!("Missing MS SQL password env var '{env_name}'"),
+                            };
+                        }
+                    },
+                    None => match std::env::var("DB2WORM_DB_PASSWORD") {
+                        Ok(raw) if !raw.is_empty() => raw,
+                        _ => {
+                            return DoctorCheck {
+                                name: check_name,
+                                status: CheckStatus::Fail,
+                                detail: "Missing password_env (and DB2WORM_DB_PASSWORD is unset)"
+                                    .to_string(),
+                            };
+                        }
+                    },
+                };
+                MsSqlAuth::SqlLogin {
+                    username: user,
+                    password: SecretString::new(pw_raw),
+                }
+            };
+            let mut ms_cfg = MsSqlConfig {
+                host: conn.host.clone(),
+                port: conn.port,
+                instance_name: conn.instance_name.clone(),
+                auth,
+                encrypt_connection: conn.encrypt_connection,
+                trust_server_certificate: conn.trust_server_certificate,
+                ca_cert_path: conn.ca_cert_path.clone(),
+                hostname_in_certificate: None,
+                connect_timeout_secs: 5,
+                metadata_timeout_secs: 10,
+                backup_timeout_secs: 30,
+            };
+            if ms_cfg.port.is_none() && ms_cfg.instance_name.is_none() {
+                ms_cfg.port = Some(db2worm_db_mssql::DEFAULT_MSSQL_PORT);
+            }
+            match MsSqlClient::connect(&ms_cfg).await {
+                Ok(mut client) => match client.discover_databases().await {
+                    Ok(dbs) => DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Ok,
+                        detail: format!(
+                            "MS SQL connection '{}' online ({} user database(s))",
+                            conn.name,
+                            dbs.len()
+                        ),
+                    },
+                    Err(err) => DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: format!("MS SQL discovery failed: {err}"),
+                    },
+                },
+                Err(err) => DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Fail,
+                    detail: format!("MS SQL connection/login failed: {err}"),
+                },
+            }
+        }
+        DatabaseEngine::PostgreSql => {
+            let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
+            let password = match conn
+                .password_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                Ok(Ok(_)) => DoctorCheck {
+                Some(env_name) => match std::env::var(env_name) {
+                    Ok(raw) if !raw.is_empty() => Some(SecretString::new(raw)),
+                    _ => {
+                        return DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Fail,
+                            detail: format!("Missing PostgreSQL password env var '{env_name}'"),
+                        };
+                    }
+                },
+                None => std::env::var("DB2WORM_DB_PASSWORD")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(SecretString::new),
+            };
+            let mut pg_cfg = PgConfig::new(
+                conn.host.clone(),
+                port,
+                conn.username
+                    .clone()
+                    .unwrap_or_else(|| "postgres".to_string()),
+                password,
+            );
+            pg_cfg.command_timeout_secs = 10;
+            pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
+            if !conn.encrypt_connection {
+                pg_cfg.ssl_mode = "disable".to_string();
+            } else if pg_cfg.ca_cert_path.is_some() {
+                pg_cfg.ssl_mode = "verify-ca".to_string();
+            }
+            match discover_postgres_databases(&pg_cfg).await {
+                Ok(dbs) => DoctorCheck {
                     name: check_name,
                     status: CheckStatus::Ok,
-                    detail: format!("PostgreSQL reachable at {addr} ({ver})"),
+                    detail: format!(
+                        "PostgreSQL connection '{}' online ({} user database(s))",
+                        conn.name,
+                        dbs.len()
+                    ),
                 },
-                Ok(Err(err)) => DoctorCheck {
+                Err(err) => DoctorCheck {
                     name: check_name,
                     status: CheckStatus::Fail,
-                    detail: format!("Cannot reach PostgreSQL at {addr}: {err}"),
-                },
-                Err(_) => DoctorCheck {
-                    name: check_name,
-                    status: CheckStatus::Fail,
-                    detail: format!("Timed out connecting to PostgreSQL at {addr} after 5s"),
+                    detail: format!("PostgreSQL connection/discovery failed: {err}"),
                 },
             }
         }
@@ -619,5 +942,82 @@ mod tests {
                     .any(|c| c.name == "secrets" && c.status == CheckStatus::Fail)
             );
         }
+
+        // Regression test for #102: doctor audits multi-server connections, jobs, restore_tasks & SMTP secrets!
+        let mut ms_cfg = DaemonConfig {
+            data_dir: dir.path().join("data_ms"),
+            network_profile: NetworkProfile::OfflineLan,
+            tailscale_target_ip: None,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        ms_cfg.storage.local_path = Some(dir.path().join("nas_ms"));
+        ms_cfg.storage.smb_unc = None;
+        ms_cfg.connections.push(DbmsConnectionConfig {
+            id: "sql-primary".to_string(),
+            name: "Primary SQL".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1),
+            instance_name: None,
+            windows_auth: false,
+            username: Some("sa".to_string()),
+            password_env: Some("DB2WORM_MISSING_CONN_PW".to_string()),
+            encrypt_connection: true,
+            trust_server_certificate: false,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            enabled: true,
+        });
+        ms_cfg.jobs.push(crate::jobs::BackupJobConfig {
+            id: "erp-daily".to_string(),
+            name: "ERP Daily".to_string(),
+            enabled: true,
+            connection_id: "sql-primary".to_string(),
+            ..Default::default()
+        });
+        ms_cfg.jobs[0].compression.encrypt = true;
+        ms_cfg.jobs[0].compression.password_env = "DB2WORM_MISSING_JOB_PW".to_string();
+        ms_cfg
+            .restore_tasks
+            .push(crate::jobs::RestoreMirrorTaskConfig {
+                id: "standby-1".to_string(),
+                name: "Standby Mirror".to_string(),
+                enabled: true,
+                target_connection_id: "sql-primary".to_string(),
+                ..Default::default()
+            });
+        ms_cfg.notify.smtp = Some(db2worm_notify::SmtpConfig {
+            host: "smtp.example.test".to_string(),
+            port: 587,
+            username: "alerts@example.test".to_string(),
+            password: None,
+            from: "alerts@example.test".to_string(),
+            to: vec!["ops@example.test".to_string()],
+            tls_mode: db2worm_notify::SmtpTlsMode::Auto,
+        });
+        let ms_rep = run_doctor(&ms_cfg, Locale::En).await;
+        assert!(!ms_rep.passed);
+        assert!(ms_rep.checks.iter().any(|c| c.name == "config"
+            && c.status == CheckStatus::Ok
+            && c.detail.contains("1 enabled job")));
+        assert!(ms_rep.checks.iter().any(|c| c.name == "job:erp-daily"));
+        assert!(
+            ms_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "conn:sql-primary" && c.status == CheckStatus::Fail)
+        );
+        assert!(
+            ms_rep
+                .checks
+                .iter()
+                .any(|c| c.name == "restore_task:standby-1" && c.status == CheckStatus::Ok)
+        );
+        let secrets_chk = ms_rep.checks.iter().find(|c| c.name == "secrets").unwrap();
+        assert_eq!(secrets_chk.status, CheckStatus::Fail);
+        assert!(secrets_chk.detail.contains("DB2WORM_MISSING_CONN_PW"));
+        assert!(secrets_chk.detail.contains("DB2WORM_MISSING_JOB_PW"));
+        assert!(secrets_chk.detail.contains("DB2WORM_SMTP_PASSWORD"));
     }
 }

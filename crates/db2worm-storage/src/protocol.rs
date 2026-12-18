@@ -17,6 +17,18 @@ use crate::error::StorageError;
 pub const DEFAULT_PART_STALE_AGE_SECS: u64 = 3600;
 /// Default capacity cap (10 GiB) for locked `.part` files before halting FULL/DIFF tiers (#59).
 pub const DEFAULT_MAX_STUCK_PART_BYTES: u64 = 10 * GIB;
+/// Maximum allowed `.manifest.json` payload size (4 MiB = 4,194,304 B) to prevent OOM (#105).
+pub const MAX_REMOTE_MANIFEST_BYTES: usize = 4_194_304;
+
+fn validate_manifest_byte_len(len: usize, path: &str) -> Result<(), StorageError> {
+    if len > MAX_REMOTE_MANIFEST_BYTES {
+        return Err(StorageError::RemoteManifestInvalid {
+            path: path.to_string(),
+            detail: format!("manifest exceeds {MAX_REMOTE_MANIFEST_BYTES} byte safety limit"),
+        });
+    }
+    Ok(())
+}
 
 fn active_part_registry() -> &'static Mutex<HashSet<String>> {
     static REGISTRY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -259,16 +271,30 @@ async fn verify_published_backup(
     manifest_rel: &str,
     expected: &BackupManifest,
 ) -> Result<(), StorageError> {
-    let (actual_sha, _) = backend.compute_remote_sha256(archive_rel).await?;
-    if !actual_sha.eq_ignore_ascii_case(&expected.archive_sha256) {
-        return Err(StorageError::RemoteChecksumMismatch {
-            path: archive_rel.to_string(),
-            expected: expected.archive_sha256.clone(),
-            actual: actual_sha,
-        });
+    if backend.supports_server_side_sha256() {
+        // S3 already verified x-amz-checksum-sha256 server-side on PUT/UploadPart; avoid doubling
+        // backup duration & egress fees by confirming HEAD size + remote manifest integrity (#105).
+        let remote_size = backend.file_size(archive_rel).await?.unwrap_or(0);
+        if remote_size != expected.archive_size_bytes {
+            return Err(StorageError::RemoteSizeMismatch {
+                path: archive_rel.to_string(),
+                expected: expected.archive_size_bytes,
+                actual: remote_size,
+            });
+        }
+    } else {
+        let (actual_sha, _) = backend.compute_remote_sha256(archive_rel).await?;
+        if !actual_sha.eq_ignore_ascii_case(&expected.archive_sha256) {
+            return Err(StorageError::RemoteChecksumMismatch {
+                path: archive_rel.to_string(),
+                expected: expected.archive_sha256.clone(),
+                actual: actual_sha,
+            });
+        }
     }
 
     let raw_manifest = backend.read_bytes(manifest_rel).await?;
+    validate_manifest_byte_len(raw_manifest.len(), manifest_rel)?;
     let text =
         String::from_utf8(raw_manifest).map_err(|e| StorageError::RemoteManifestInvalid {
             path: manifest_rel.to_string(),
@@ -418,6 +444,7 @@ pub async fn reconstruct_manifests_in_dir(
         if !entry.is_dir && entry.name.ends_with(MANIFEST_FILE_SUFFIX) {
             let rel = join_rel(&clean, &entry.name);
             let raw = backend.read_bytes(&rel).await?;
+            validate_manifest_byte_len(raw.len(), &rel)?;
             let text = String::from_utf8_lossy(&raw);
             let parsed = BackupManifest::from_json(&text)?;
             manifests.push(parsed);
@@ -439,8 +466,14 @@ mod protocol_tests {
 
     #[tokio::test]
     async fn part_freshness_boundary_constants_and_missing_local_file_cleanup() {
-        // Kills arithmetic mutants on DEFAULT_MAX_STUCK_PART_BYTES (`10 * GIB`).
+        // Kills arithmetic mutants on DEFAULT_MAX_STUCK_PART_BYTES (`10 * GIB`) and manifest size guard (#105).
         assert_eq!(DEFAULT_MAX_STUCK_PART_BYTES, 10 * 1024 * 1024 * 1024);
+        assert_eq!(MAX_REMOTE_MANIFEST_BYTES, 4_194_304);
+        assert!(validate_manifest_byte_len(MAX_REMOTE_MANIFEST_BYTES, "ok.manifest.json").is_ok());
+        assert!(matches!(
+            validate_manifest_byte_len(MAX_REMOTE_MANIFEST_BYTES + 1, "big.manifest.json"),
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
 
         let mtime = Utc.with_ymd_and_hms(2026, 12, 17, 10, 0, 0).unwrap();
         let grace = Duration::from_secs(60);
@@ -500,5 +533,111 @@ mod protocol_tests {
                 .await
                 .is_err()
         );
+
+        // Server-side SHA-256 fast-path skips re-downloading the archive while still enforcing size & manifest checks (#105).
+        struct ServerSideShaBackend {
+            inner: LocalStorageBackend,
+            force_wrong_size: bool,
+        }
+        #[async_trait::async_trait]
+        impl StorageBackend for ServerSideShaBackend {
+            async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
+                self.inner.ensure_dir(rel_dir).await
+            }
+            async fn list_dir(
+                &self,
+                rel_dir: &str,
+            ) -> Result<Vec<crate::backend::RemoteEntry>, StorageError> {
+                self.inner.list_dir(rel_dir).await
+            }
+            async fn write_file_from_local(
+                &self,
+                local_path: &Path,
+                rel_dest: &str,
+            ) -> Result<u64, StorageError> {
+                self.inner.write_file_from_local(local_path, rel_dest).await
+            }
+            async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
+                self.inner.write_bytes(rel_dest, data).await
+            }
+            async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_bytes(rel_path).await
+            }
+            async fn compute_remote_sha256(
+                &self,
+                _rel_path: &str,
+            ) -> Result<(String, u64), StorageError> {
+                panic!(
+                    "compute_remote_sha256 must NOT be called when supports_server_side_sha256() is true"
+                )
+            }
+            async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
+                if self.force_wrong_size {
+                    return Ok(Some(999_999));
+                }
+                self.inner.file_size(rel_path).await
+            }
+            async fn rename_no_replace(
+                &self,
+                from_rel: &str,
+                to_rel: &str,
+            ) -> Result<(), StorageError> {
+                self.inner.rename_no_replace(from_rel, to_rel).await
+            }
+            async fn overwrite_existing(
+                &self,
+                rel_path: &str,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                self.inner.overwrite_existing(rel_path, data).await
+            }
+            async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(rel_path).await
+            }
+            fn supports_atomic_direct_put(&self) -> bool {
+                true
+            }
+            fn supports_server_side_sha256(&self) -> bool {
+                true
+            }
+        }
+
+        let s3_dir = tempdir().unwrap();
+        let src_file = s3_dir.path().join("src.7z");
+        std::fs::write(&src_file, b"server-verified-archive-bytes").unwrap();
+        let (sha, sz) = db2worm_core::sha256_file(&src_file).unwrap();
+        let mut s3_m = m.clone();
+        s3_m.archive_sha256 = sha;
+        s3_m.archive_size_bytes = sz;
+        let ok_s3 = ServerSideShaBackend {
+            inner: LocalStorageBackend::new(s3_dir.path().join("bucket")).unwrap(),
+            force_wrong_size: false,
+        };
+        let outcome = upload_backup_atomic(&ok_s3, "DB2WORM", &src_file, &s3_m)
+            .await
+            .unwrap();
+        verify_published_backup(
+            &ok_s3,
+            &outcome.archive_rel_path,
+            &outcome.manifest_rel_path,
+            &s3_m,
+        )
+        .await
+        .unwrap();
+
+        let bad_size_s3 = ServerSideShaBackend {
+            inner: LocalStorageBackend::new(s3_dir.path().join("bucket")).unwrap(),
+            force_wrong_size: true,
+        };
+        assert!(matches!(
+            verify_published_backup(
+                &bad_size_s3,
+                &outcome.archive_rel_path,
+                &outcome.manifest_rel_path,
+                &s3_m
+            )
+            .await,
+            Err(StorageError::RemoteSizeMismatch { .. })
+        ));
     }
 }
