@@ -4067,6 +4067,52 @@ mod tests {
         assert_eq!(pg_fail.results[0].checkdb_passed, Some(false));
         *executor.inject_pg_err.lock().unwrap() = false;
 
+        // PG promoted failover fence refuses automatic overwrite (#113, lines 2106-2126)
+        {
+            let mut st_pg = StandbyStateStore::load(&data_dir);
+            if let Some(entry) = st_pg.get(&pg_task.id, "shopdb").cloned() {
+                let mut fenced = entry;
+                fenced.promoted_at_utc = Some(Utc::now());
+                st_pg.upsert(fenced);
+                st_pg.save(&data_dir).unwrap();
+            }
+        }
+        let pg_fenced = execute_standby_task_with_executor(
+            &pg_task,
+            &pg_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(pg_fenced.results[0].sync_action, "refused_promoted");
+        assert_eq!(pg_fenced.failed_dbs.len(), 1);
+
+        // PG wrong password staging error path (lines 2186-2202)
+        let mut pg_task_wrong_pw = pg_task.clone();
+        pg_task_wrong_pw.id = "rt-pg-badpw".to_string();
+        let bad_pw = SecretString::new("WrongPassphrase!00");
+        let pg_bad_pw = execute_standby_task_with_executor(
+            &pg_task_wrong_pw,
+            &pg_conn,
+            &backend,
+            &archiver,
+            &catalog,
+            &data_dir,
+            Some(&bad_pw),
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert_eq!(pg_bad_pw.results[0].sync_action, "error");
+        assert_eq!(pg_bad_pw.failed_dbs.len(), 1);
+
         // Query-state transport failure & promote-with-empty-state fallbacks
         *executor.fail_query_state.lock().unwrap() = true;
         let fresh_task = RestoreMirrorTaskConfig {
@@ -4311,6 +4357,76 @@ mod tests {
         p_entry.promoted_at_utc = Some(now);
         promoted_store.upsert(p_entry);
         assert!(!standby_task_is_due(&task, &promoted_store, None, now));
+
+        // Pinned checkdb_hour_utc & disabled task scheduling paths
+        let mut disabled_task = task.clone();
+        disabled_task.enabled = false;
+        assert!(!standby_task_is_due(
+            &disabled_task,
+            &StandbyStateStore::default(),
+            None,
+            now
+        ));
+        let mut pinned_task = task.clone();
+        pinned_task.poll_interval_minutes = 0;
+        pinned_task.verify_checkdb = true;
+        pinned_task.checkdb_hour_utc = Some(3);
+        let t_0310 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 16, 3, 10, 0).unwrap();
+        let empty_store = StandbyStateStore::default();
+        assert!(standby_task_is_due(
+            &pinned_task,
+            &empty_store,
+            None,
+            t_0310
+        ));
+        assert!(!standby_task_is_due(
+            &pinned_task,
+            &empty_store,
+            Some(t_0310 - chrono::Duration::minutes(5)),
+            t_0310
+        ));
+        let mut checked_today_store = StandbyStateStore::default();
+        let mut checked_entry = StandbyDbState::empty(
+            &pinned_task.id,
+            "db_alpha",
+            "db_alpha",
+            "db_alpha",
+            DatabaseEngine::MsSql,
+        );
+        checked_entry.last_checkdb_utc = Some(t_0310 - chrono::Duration::minutes(5));
+        checked_today_store.upsert(checked_entry);
+        assert!(!standby_task_is_due(
+            &pinned_task,
+            &checked_today_store,
+            None,
+            t_0310
+        ));
+
+        // validate_mssql_relocated_moves happy path (distinct target paths)
+        let ok_lf = vec![
+            MsSqlLogicalFile {
+                logical_name: "prod_Data".to_string(),
+                physical_name: r"C:\OldData\prod.mdf".to_string(),
+                file_type: "D".to_string(),
+            },
+            MsSqlLogicalFile {
+                logical_name: "prod_Log".to_string(),
+                physical_name: r"C:\OldLog\prod_log.ldf".to_string(),
+                file_type: "L".to_string(),
+            },
+        ];
+        assert!(
+            validate_mssql_relocated_moves("db_check", &ok_lf, r"D:\NewData", r"E:\NewLog").is_ok()
+        );
+
+        // Explicitly relocated standby task exercises `task.relocate_data_dir = Some(...)`
+        let mut reloc_task = task.clone();
+        reloc_task.relocate_data_dir = Some(PathBuf::from(r"E:\StandbyReloc"));
+        let (rd, rl) = resolve_mssql_relocate_dirs(&reloc_task, &executor)
+            .await
+            .unwrap();
+        assert_eq!(rd, r"E:\StandbyReloc");
+        assert_eq!(rl, r"E:\StandbyReloc");
 
         // Failed CHECKDB cooldown suppresses immediate retry and allows retry after cooldown expires
         let mut cd_entry =
