@@ -522,6 +522,7 @@
   const JOB_CSRF = "{{ csrf_token }}";
   const JOB_IS_DE = {% if is_de %}true{% else %}false{% endif %};
   let JOB_CHECKLIST_LOADED = false;
+  let JOB_DISCOVERED_NAMES = new Set();
 
   async function parseJsonResponse(resp) {
     const text = await resp.text();
@@ -539,11 +540,25 @@
     if (!JOB_CHECKLIST_LOADED) return;
     const csvInput = document.getElementById('selected_databases_csv');
     if (!csvInput) return;
-    const checked = [];
-    document.querySelectorAll('#job-db-checklist input[name="selected_db"]:checked').forEach(function (cb) {
-      checked.push(cb.value);
+    // Preserve manually typed database names that are not part of the discovered checklist (#126).
+    const merged = [];
+    const seen = new Set();
+    (csvInput.value || '').split(/[,\n;]/).forEach(function (raw) {
+      const name = raw.trim();
+      const lower = name.toLowerCase();
+      if (name && !JOB_DISCOVERED_NAMES.has(lower) && !seen.has(lower)) {
+        seen.add(lower);
+        merged.push(name);
+      }
     });
-    csvInput.value = checked.join(', ');
+    document.querySelectorAll('#job-db-checklist input[name="selected_db"]:checked').forEach(function (cb) {
+      const lower = cb.value.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        merged.push(cb.value);
+      }
+    });
+    csvInput.value = merged.join(', ');
   }
 
   function toggleJobDbSelection() {
@@ -556,8 +571,14 @@
     const showSys = document.getElementById('show_system_databases')?.checked;
     document.querySelectorAll('#job-db-checklist .job-db-row').forEach(function (row) {
       const isSys = row.getAttribute('data-system') === '1';
-      row.classList.toggle('hidden', isSys && !showSys);
+      const shouldHide = isSys && !showSys;
+      row.classList.toggle('hidden', shouldHide);
+      if (shouldHide) {
+        const cb = row.querySelector('input[name="selected_db"]');
+        if (cb) cb.checked = false;
+      }
     });
+    syncJobChecklistToCsv();
   }
 
   async function loadJobServerDatabases() {
@@ -588,9 +609,11 @@
       box.className = 'inline-result show ok';
       box.textContent = (JOB_IS_DE ? 'Geladen: ' : 'Loaded: ') + data.databases.length + ' (' + data.server_banner + ')';
       const existing = (document.getElementById('selected_databases_csv')?.value || '')
-        .split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+        .split(/[,\n;]/).map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+      JOB_DISCOVERED_NAMES = new Set();
       list.textContent = '';
       data.databases.forEach(function (db) {
+        JOB_DISCOVERED_NAMES.add(db.name.toLowerCase());
         const label = document.createElement('label');
         label.className = 'check-row job-db-row';
         label.setAttribute('data-system', db.is_system ? '1' : '0');

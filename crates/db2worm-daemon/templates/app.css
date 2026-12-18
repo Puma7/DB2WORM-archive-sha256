@@ -677,7 +677,7 @@ details.card-details summary {
 }
 details.card-details summary::-webkit-details-marker { display: none; }
 details.card-details summary::after {
-  content: "â–¸";
+  content: "\25B8";
   color: var(--muted);
   font-size: 0.9rem;
   transition: transform 0.15s ease;

@@ -1404,6 +1404,16 @@ mod tests {
             .await
             .unwrap();
         assert!(toml_exp.contains("bind_addr"));
+        // #119: /export/config.toml MUST redact webhook URLs & credentials!
+        assert!(
+            !toml_exp.contains("https://hooks.example.com/first")
+                && !toml_exp.contains("https://hooks.example.com/second"),
+            "webhook tokens must be redacted in /export/config.toml: {toml_exp}"
+        );
+        assert!(
+            toml_exp.contains("\"https://hooks.example.com\""),
+            "expected stripped origin in /export/config.toml: {toml_exp}"
+        );
 
         let restore_json = client
             .get(format!("{base}/export/restore-tests.json"))
@@ -1512,6 +1522,7 @@ mod tests {
         );
 
         // POST /actions/reconstruct & /actions/worm-probe run against configured storage with CSRF
+        // #126: reconstruct dispatches as a serialized background job via JobCoordinator
         let recon = client
             .post(format!("{base}/actions/reconstruct"))
             .header("x-db2worm-csrf", &csrf)
@@ -1521,7 +1532,45 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(recon.contains("Catalog reconstructed from NAS"));
+        assert!(
+            recon.contains("started in background") || recon.contains("im Hintergrund gestartet"),
+            "unexpected reconstruct response: {recon}"
+        );
+        // Poll /jobs/{op_id} until background reconstruct finishes cleanly
+        if let Some(op_start) = recon.find("/jobs/") {
+            let tail = &recon[op_start + 6..];
+            let op_id: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let mut finished = false;
+            for _ in 0..40 {
+                let job_json: serde_json::Value = client
+                    .get(format!("{base}/jobs/{op_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if job_json["state"] == serde_json::json!("completed")
+                    || job_json["state"] == serde_json::json!("failed")
+                {
+                    assert_eq!(
+                        job_json["state"],
+                        serde_json::json!("completed"),
+                        "reconstruct job failed: {job_json}"
+                    );
+                    finished = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(
+                finished,
+                "background reconstruct job did not finish in time"
+            );
+        }
 
         let probe = client
             .post(format!("{base}/actions/worm-probe"))
@@ -1636,7 +1685,7 @@ mod tests {
             .await
             .unwrap();
         assert!(backup_now.contains("/jobs/"));
-        assert!(backup_now.contains("No enabled databases configured"));
+        assert!(backup_now.contains("No enabled databases or backup jobs configured"));
 
         let restore_test = client
             .post(format!("{base}/actions/restore-test"))
@@ -2424,10 +2473,19 @@ mod tests {
             assert!(script_resp.contains("Rejected custom OS script"));
         }
 
-        // 7. /logout revokes session cookie cleanly (#91)
+        // 7. /logout requires same-origin + CSRF token and revokes session cookie cleanly (#91, #119)
+        let logout_no_csrf = client
+            .post(format!("{base}/logout"))
+            .header("cookie", &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
         let logout = client
             .post(format!("{base}/logout"))
             .header("cookie", &cookie_pair)
+            .header("x-db2worm-csrf", &csrf)
             .send()
             .await
             .unwrap();
@@ -2439,6 +2497,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_logout.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 8. /login honors locale + dark mode and enforces brute-force rate limit (#119)
+        let login_de_dark = client
+            .get(format!("{base}/login?lang=de&theme=dark"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(login_de_dark.contains(r#"lang="de" data-theme="dark""#));
+        assert!(login_de_dark.contains("Anmelden"));
+
+        let mut saw_429 = false;
+        for _ in 0..12 {
+            let attempt = client
+                .post(format!("{base}/login"))
+                .form(&[("token", "wrong-secret-token")])
+                .send()
+                .await
+                .unwrap();
+            if attempt.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(
+            saw_429,
+            "repeated failed /login attempts must trigger 429 Too Many Requests (#119)"
+        );
 
         server.abort();
     }
@@ -2923,6 +3011,99 @@ mod tests {
             .await
             .unwrap();
         assert!(unconfirmed_promo.contains("Emergency Failover cancelled"));
+
+        // 6) Standby Pause/Resume toggle preserves ?lang=de&theme=dark redirect (#126)
+        let no_redir_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let toggle_resp = no_redir_client
+            .post(format!("{base}/restore/tasks/toggle?lang=de&theme=dark"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(toggle_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        let toggle_loc = toggle_resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            toggle_loc.contains("lang=de") && toggle_loc.contains("theme=dark"),
+            "redirect must preserve locale & theme: {toggle_loc}"
+        );
+        let paused_cfg = DaemonConfig::load(&cfg_path).unwrap();
+        assert!(!paused_cfg.restore_tasks[0].enabled);
+
+        // Toggle again resumes cleanly
+        let resume_resp = no_redir_client
+            .post(format!("{base}/restore/tasks/toggle?lang=de&theme=dark"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resume_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        let resumed_cfg = DaemonConfig::load(&cfg_path).unwrap();
+        assert!(resumed_cfg.restore_tasks[0].enabled);
+
+        // 7) DBMS Connection Edit (`editing_id`) updates existing connection cleanly (#126)
+        let edit_conn_resp = client
+            .post(format!("{base}/settings/connections/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&editing_id=hotspare-sql&name=Hotspare+SQL+Renamed&engine=mssql&host=127.0.0.1&port=1435&windows_auth=true&trust_server_certificate=true&enabled=true"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edit_conn_resp.status(), reqwest::StatusCode::OK);
+        let conn_reloaded = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(conn_reloaded.connections.len(), 1);
+        assert_eq!(conn_reloaded.connections[0].id, "hotspare-sql");
+        assert_eq!(conn_reloaded.connections[0].name, "Hotspare SQL Renamed");
+        assert_eq!(conn_reloaded.connections[0].port, Some(1435));
+
+        // 8) add_database_handler updates host/port on existing DB name without duplicate-name failure (#126)
+        let add1 = client
+            .post(format!("{base}/settings/databases/add"))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "OrderDb"),
+                ("engine", "mssql"),
+                ("host", "127.0.0.1"),
+                ("port", "1433"),
+                ("windows_auth", "true"),
+                ("trust_server_certificate", "true"),
+                ("enabled", "true"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add1.status(), reqwest::StatusCode::OK);
+        let add2 = client
+            .post(format!("{base}/settings/databases/add"))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("name", "OrderDb"),
+                ("engine", "mssql"),
+                ("host", "10.0.0.5"),
+                ("port", "1434"),
+                ("windows_auth", "true"),
+                ("trust_server_certificate", "true"),
+                ("enabled", "true"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add2.status(), reqwest::StatusCode::OK);
+        let db_reloaded = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(db_reloaded.databases.len(), 1);
+        assert_eq!(db_reloaded.databases[0].host, "10.0.0.5");
+        assert_eq!(db_reloaded.databases[0].port, Some(1434));
 
         server.abort();
     }

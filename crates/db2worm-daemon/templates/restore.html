@@ -50,6 +50,9 @@
           <option value=""{% if stop_at.is_empty() %} selected{% endif %}>
             {% if is_de %}Neuester intakter Stand{% else %}Latest intact recovery point{% endif %}{% if !latest_utc.is_empty() %} ({{ latest_utc }}){% endif %}
           </option>
+          {% if has_custom_stop_at %}
+          <option value="{{ stop_at }}" selected>[STOPAT] {{ stop_at }}</option>
+          {% endif %}
           {% for pt in recovery_points %}
           <option value="{{ pt.timestamp_rfc3339 }}"{% if pt.selected %} selected{% endif %}>{{ pt.display_label }}</option>
           {% endfor %}
@@ -85,7 +88,7 @@
     {% endif %}
 
     {% if !is_postgres && has_backups %}
-    <details style="margin-top:12px;">
+    <details style="margin-top:12px;"{% if has_custom_stop_at %} open{% endif %}>
       <summary class="small muted" style="cursor:pointer; font-weight:600;">
         {% if is_de %}Erweitert: Sekundengenauer STOPAT-Zeitpunkt innerhalb des LOG-Fensters (optional){% else %}Advanced: Exact-second STOPAT timestamp within the LOG window (optional){% endif %}
       </summary>
@@ -238,6 +241,30 @@
                   {% if is_de %}Verify + CHECKDB{% else %}Verify + CHECKDB{% endif %}
                 </button>
               </form>
+              <button type="button" class="btn btn-secondary btn-sm"
+                data-task-id="{{ t.id }}"
+                data-task-name="{{ t.name }}"
+                data-task-enabled="{% if t.enabled %}1{% else %}0{% endif %}"
+                data-task-source-job="{{ t.source_job_id }}"
+                data-task-source-db="{{ t.source_database }}"
+                data-task-source-subdir="{{ t.source_worm_subdir }}"
+                data-task-target-conn="{{ t.target_connection_id }}"
+                data-task-target-db="{{ t.target_database_name }}"
+                data-task-mode="{{ t.restore_mode }}"
+                data-task-relocate="{{ t.relocate_data_dir }}"
+                data-task-overwrite="{% if t.overwrite_existing %}1{% else %}0{% endif %}"
+                data-task-run-after="{% if t.run_after_backup %}1{% else %}0{% endif %}"
+                data-task-poll="{{ t.poll_interval_minutes }}"
+                data-task-verify="{% if t.verify_checkdb %}1{% else %}0{% endif %}"
+                data-task-checkdb-hour="{{ t.checkdb_hour_input }}"
+                onclick="editStandbyTask(this)">
+                {% if is_de %}Bearbeiten{% else %}Edit{% endif %}
+              </button>
+              <form method="post" action="/restore/tasks/toggle" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ t.id }}" />
+                <button type="submit" class="btn btn-secondary btn-sm">{% if t.enabled %}{% if is_de %}Pausieren{% else %}Pause{% endif %}{% else %}{% if is_de %}Aktivieren{% else %}Resume{% endif %}{% endif %}</button>
+              </form>
               <button type="button" class="btn btn-secondary btn-sm" data-task-id="{{ t.id }}" onclick="previewStandbyTask(this)" data-tip="{% if is_de %}Berechnet die aktuelle WORM-Kette und zeigt das fertige Mirror-Restore-Skript{% else %}Computes the live WORM chain and previews the exact standby restore script{% endif %}">
                 {% if is_de %}Plan prüfen{% else %}Preview Plan{% endif %}
               </button>
@@ -255,9 +282,13 @@
               <form method="post" action="/restore/tasks/promote" style="margin-top:6px; padding:8px; border:1px solid var(--err); border-radius:6px;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ t.id }}" />
+                <div class="field" style="margin-bottom:6px;">
+                  <label class="field-label small" for="promote_db_{{ t.id }}">{% if is_de %}Einzelne Ziel-DB (optional, leer = alle DBs dieses Tasks){% else %}Specific Target DB (optional, blank = all DBs in task){% endif %}</label>
+                  <input id="promote_db_{{ t.id }}" type="text" name="target_db" value="{{ t.target_database_name }}" placeholder="{% if is_de %}Leer = alle Standby-DBs dieses Tasks{% else %}Blank = all standby DBs in this task{% endif %}" />
+                </div>
                 <label class="check-row small" style="margin-bottom:6px; white-space:normal;">
                   <input type="checkbox" name="confirm_promote" value="true" required />
-                  <span>{% if is_de %}Ja, Standby-DB jetzt per WITH RECOVERY beschreibbar ONLINE schalten (beendet Log-Shipping){% else %}Yes, promote standby DB read-write ONLINE via WITH RECOVERY (stops log shipping){% endif %}</span>
+                  <span>{% if is_de %}Ja, Standby-DB jetzt per WITH RECOVERY beschreibbar ONLINE schalten (pausiert Task &amp; beendet Log-Shipping){% else %}Yes, promote standby DB read-write ONLINE via WITH RECOVERY (pauses task &amp; stops log shipping){% endif %}</span>
                 </label>
                 <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Failover jetzt auslösen{% else %}Promote ONLINE Now{% endif %}</button>
               </form>
@@ -274,9 +305,13 @@
   {% endif %}
 
   <div class="sub-panel">
-    <div class="sub-panel-title"><span>{% if is_de %}Neuen Restore- / Mirror-Task anlegen{% else %}Add Restore / Warm-Standby Mirror Task{% endif %}</span></div>
-    <form method="post" action="/restore/tasks/save">
+    <div class="sub-panel-title">
+      <span id="rt-editor-title">{% if is_de %}Neuen Restore- / Mirror-Task anlegen{% else %}Add Restore / Warm-Standby Mirror Task{% endif %}</span>
+      <span id="rt-editing-badge" class="badge badge-warn hidden"></span>
+    </div>
+    <form id="standby-task-form" method="post" action="/restore/tasks/save" onreset="clearStandbyTaskEditor()">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" id="rt_editing_id" name="editing_id" value="" />
       <div class="field-grid-3">
         <div class="field">
           <label class="field-label" for="rt_name">{% if is_de %}Task-Name{% else %}Task Name{% endif %}</label>
@@ -296,7 +331,7 @@
         </div>
         <div class="field">
           <label class="field-label" for="rt_source_subdir">{% if is_de %}Quell-WORM-Ordner{% else %}Source WORM Subdirectory{% endif %}</label>
-          <input id="rt_source_subdir" type="text" name="source_worm_subdir" value="DB2WORM" placeholder="DB2WORM" />
+          <input id="rt_source_subdir" type="text" name="source_worm_subdir" value="{{ default_worm_subdir }}" placeholder="{{ default_worm_subdir }}" />
         </div>
         <div class="field">
           <label class="field-label" for="rt_source_db">{% if is_de %}Quell-Datenbank (* = alle){% else %}Source Database (* = all){% endif %}</label>
@@ -347,14 +382,15 @@
       </div>
 
       <div style="display:flex; flex-wrap:wrap; gap:18px; margin-top:10px;">
-        <label class="check-row"><input type="checkbox" name="enabled" value="true" checked /> <span>{% if is_de %}Task aktiv{% else %}Task Enabled{% endif %}</span></label>
-        <label class="check-row"><input type="checkbox" name="run_after_backup" value="true" checked /> <span>{% if is_de %}Sofort nach neuem Backup ausführen{% else %}Run automatically after backup{% endif %}</span></label>
-        <label class="check-row"><input type="checkbox" name="overwrite_existing" value="true" checked /> <span>{% if is_de %}Bestehende Ziel-DB überschreiben (REPLACE){% else %}Overwrite existing target DB (REPLACE){% endif %}</span></label>
-        <label class="check-row"><input type="checkbox" name="verify_checkdb" value="true" checked /> <span>{% if is_de %}Isolierte DBCC-CHECKDB- / pg_restore-Prüfung aktiv (*_DB2WORM_Check){% else %}Automated isolated DBCC CHECKDB / pg_restore check (*_DB2WORM_Check){% endif %}</span></label>
+        <label class="check-row"><input id="rt_enabled" type="checkbox" name="enabled" value="true" checked /> <span>{% if is_de %}Task aktiv{% else %}Task Enabled{% endif %}</span></label>
+        <label class="check-row"><input id="rt_run_after" type="checkbox" name="run_after_backup" value="true" checked /> <span>{% if is_de %}Sofort nach neuem Backup ausführen{% else %}Run automatically after backup{% endif %}</span></label>
+        <label class="check-row"><input id="rt_overwrite" type="checkbox" name="overwrite_existing" value="true" checked /> <span>{% if is_de %}Bestehende Ziel-DB überschreiben (REPLACE){% else %}Overwrite existing target DB (REPLACE){% endif %}</span></label>
+        <label class="check-row"><input id="rt_verify" type="checkbox" name="verify_checkdb" value="true" checked /> <span>{% if is_de %}Isolierte DBCC-CHECKDB- / pg_restore-Prüfung aktiv (*_DB2WORM_Check){% else %}Automated isolated DBCC CHECKDB / pg_restore check (*_DB2WORM_Check){% endif %}</span></label>
       </div>
 
       <div class="btn-row">
         <button type="submit" class="btn-success">{% if is_de %}Restore-/Mirror-Task speichern{% else %}Save Restore / Mirror Task{% endif %}</button>
+        <button type="reset" class="btn-secondary">{% if is_de %}Zurücksetzen{% else %}Cancel / Reset{% endif %}</button>
       </div>
     </form>
   </div>
@@ -413,6 +449,37 @@
     url.searchParams.set('lang', '{{ lang }}');
     url.searchParams.set('theme', '{{ theme }}');
     window.location.href = url.toString();
+  }
+  function editStandbyTask(btn) {
+    document.getElementById('rt_editing_id').value = btn.dataset.taskId || '';
+    document.getElementById('rt_name').value = btn.dataset.taskName || '';
+    document.getElementById('rt_source_job').value = btn.dataset.taskSourceJob || '';
+    document.getElementById('rt_source_subdir').value = btn.dataset.taskSourceSubdir || '{{ default_worm_subdir }}';
+    document.getElementById('rt_source_db').value = btn.dataset.taskSourceDb || '*';
+    document.getElementById('rt_target_conn').value = btn.dataset.taskTargetConn || '';
+    document.getElementById('rt_target_db').value = btn.dataset.taskTargetDb || '';
+    document.getElementById('rt_mode').value = btn.dataset.taskMode || 'no_recovery';
+    document.getElementById('rt_relocate').value = btn.dataset.taskRelocate || '';
+    document.getElementById('rt_poll').value = btn.dataset.taskPoll || '0';
+    document.getElementById('rt_checkdb_hour').value = btn.dataset.taskCheckdbHour || '';
+    document.getElementById('rt_enabled').checked = btn.dataset.taskEnabled === '1';
+    document.getElementById('rt_run_after').checked = btn.dataset.taskRunAfter === '1';
+    document.getElementById('rt_overwrite').checked = btn.dataset.taskOverwrite === '1';
+    document.getElementById('rt_verify').checked = btn.dataset.taskVerify === '1';
+    const badge = document.getElementById('rt-editing-badge');
+    if (badge) {
+      badge.textContent = ({% if is_de %}'Bearbeite: '{% else %}'Editing: '{% endif %}) + (btn.dataset.taskId || '');
+      badge.classList.remove('hidden');
+    }
+    document.getElementById('standby-task-form')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  function clearStandbyTaskEditor() {
+    document.getElementById('rt_editing_id').value = '';
+    const badge = document.getElementById('rt-editing-badge');
+    if (badge) {
+      badge.textContent = '';
+      badge.classList.add('hidden');
+    }
   }
   function copyRestoreScript(btn) {
     const text = document.getElementById('restore-script-preview')?.textContent || '';

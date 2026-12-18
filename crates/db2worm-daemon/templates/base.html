@@ -32,10 +32,10 @@
       </nav>
       <div class="controls">
         <div class="seg-group" role="group" aria-label="Language">
-          <a href="{{ current_path }}?lang=en&theme={{ theme }}" class="{% if lang == "en" %}active{% endif %}">EN</a>
-          <a href="{{ current_path }}?lang=de&theme={{ theme }}" class="{% if lang == "de" %}active{% endif %}">DE</a>
+          <a href="{{ current_path }}?lang=en&theme={{ theme }}" data-pref-lang="en" class="js-pref-toggle {% if lang == "en" %}active{% endif %}">EN</a>
+          <a href="{{ current_path }}?lang=de&theme={{ theme }}" data-pref-lang="de" class="js-pref-toggle {% if lang == "de" %}active{% endif %}">DE</a>
         </div>
-        <a class="theme-btn" href="{{ current_path }}?lang={{ lang }}&theme={{ alt_theme }}">{{ theme_toggle_label }}</a>
+        <a class="theme-btn js-pref-toggle" href="{{ current_path }}?lang={{ lang }}&theme={{ alt_theme }}" data-pref-theme="{{ alt_theme }}">{{ theme_toggle_label }}</a>
       </div>
     </div>
   </header>
@@ -83,6 +83,17 @@
         if (e.target === activeEl) hideTip();
       });
       window.addEventListener('scroll', hideTip, true);
+      // Preserve current page query params (e.g. ?db=, ?stop_at=, ?q=, ?edit=) when toggling language or theme (#126).
+      document.querySelectorAll('.js-pref-toggle').forEach(function (link) {
+        const url = new URL(window.location.href);
+        const targetLang = link.getAttribute('data-pref-lang');
+        const targetTheme = link.getAttribute('data-pref-theme');
+        if (targetLang) url.searchParams.set('lang', targetLang);
+        if (targetTheme) url.searchParams.set('theme', targetTheme);
+        if (!url.searchParams.has('lang')) url.searchParams.set('lang', '{{ lang }}');
+        if (!url.searchParams.has('theme')) url.searchParams.set('theme', '{{ theme }}');
+        link.href = url.pathname + url.search + url.hash;
+      });
     })();
   </script>
 </body>
