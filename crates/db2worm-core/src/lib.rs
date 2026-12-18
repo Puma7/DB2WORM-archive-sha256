@@ -331,6 +331,22 @@ mod tests {
         atomic_replace_file(&tmp, &target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"v2");
         assert!(!tmp.exists());
+
+        // Atomic file replacement error path cleans up temp file on failure
+        let blocking_dir = dir.path().join("cannot_overwrite_dir");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        let bad_tmp = dir.path().join(".bad.tmp");
+        std::fs::write(&bad_tmp, b"fail").unwrap();
+        assert!(atomic_replace_file(&bad_tmp, &blocking_dir).is_err());
+        assert!(!bad_tmp.exists());
+
+        // available_space_bytes & relative non-existent child path & sha256_file on directory
+        assert!(available_space_bytes(dir.path()).unwrap() > 0);
+        assert!(
+            check_available_space(std::path::Path::new("nonexistent_rel_staging_probe_xyz"), 0)
+                .is_ok()
+        );
+        assert!(sha256_file(dir.path()).is_err());
     }
 
     #[test]

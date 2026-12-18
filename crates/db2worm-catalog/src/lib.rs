@@ -1071,6 +1071,18 @@ mod tests {
                 .iter()
                 .any(|s| s.database_name == "pg_no_full" && s.recoverable_until_utc.is_none())
         );
+
+        // Cover CatalogStore::open parent-creation error & empty reconstruct subdir
+        let blocker = nas_dir.join("not_a_dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert!(CatalogStore::open(&blocker.join("catalog.db")).is_err());
+        assert_eq!(
+            fresh_store
+                .reconstruct_from_storage("synology-1", &backend, "DB2WORM_MISSING_SUBDIR")
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
