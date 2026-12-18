@@ -1007,13 +1007,34 @@ mod tests {
             2
         );
 
-        // Regression test for #121: `reconstruct_from_storage` MUST skip orphaned manifests whose archive is gone!
+        // Regression test for #121: `reconstruct_from_storage` MUST skip orphaned, oversized,
+        // non-UTF-8, malformed JSON, nested-dir, and internal `_worm_probes` entries cleanly!
         let orphan_m = mk_manifest_at("orphan_rec", BackupKind::Full, Utc::now(), 1024, false);
         let orphan_dir = nas_dir.join("DB2WORM").join("orphan_rec").join("FULL");
-        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::create_dir_all(orphan_dir.join("nested_sub")).unwrap();
+        std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_worm_probes")).unwrap();
+        std::fs::write(
+            nas_dir
+                .join("DB2WORM")
+                .join("_worm_probes")
+                .join("probe.txt"),
+            b"probe",
+        )
+        .unwrap();
         std::fs::write(
             orphan_dir.join(orphan_m.manifest_file_name()),
             orphan_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            orphan_dir.join("bad_utf8.manifest.json"),
+            [0xFF, 0xFE, 0xFD],
+        )
+        .unwrap();
+        std::fs::write(orphan_dir.join("bad_json.manifest.json"), b"{corrupt").unwrap();
+        std::fs::write(
+            orphan_dir.join("oversized.manifest.json"),
+            vec![b' '; MAX_MANIFEST_BYTES + 16],
         )
         .unwrap();
         let fresh_store = CatalogStore::open_in_memory().unwrap();
@@ -1024,6 +1045,31 @@ mod tests {
         assert_eq!(
             rec_count, 1,
             "only manifests with an existing non-empty archive may be reconstructed"
+        );
+
+        // Cover PostgreSQL `database_summaries` (`Full` anchor & non-`Full` -> `None`)
+        let mut pg_full = mk_manifest_at("pg_app", BackupKind::Full, Utc::now(), 2048, false);
+        pg_full.engine = DatabaseEngine::PostgreSql;
+        pg_full.mssql_lsn = None;
+        fresh_store
+            .record_backup("synology-1", "DB2WORM/pg_app/FULL/pg.7z", &pg_full)
+            .unwrap();
+        let mut pg_log_only = mk_manifest_at("pg_no_full", BackupKind::Log, Utc::now(), 512, false);
+        pg_log_only.engine = DatabaseEngine::PostgreSql;
+        pg_log_only.mssql_lsn = None;
+        fresh_store
+            .record_backup("synology-1", "DB2WORM/pg_no_full/LOG/pg.7z", &pg_log_only)
+            .unwrap();
+        let pg_sums = fresh_store.database_summaries().unwrap();
+        assert!(
+            pg_sums
+                .iter()
+                .any(|s| s.database_name == "pg_app" && s.recoverable_until_utc.is_some())
+        );
+        assert!(
+            pg_sums
+                .iter()
+                .any(|s| s.database_name == "pg_no_full" && s.recoverable_until_utc.is_none())
         );
     }
 
