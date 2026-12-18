@@ -1102,4 +1102,72 @@ mod tests {
             "1000-log chain resolution took too long: {elapsed:?}"
         );
     }
+
+    #[test]
+    fn advancing_heap_discards_regressing_logs_and_promotes_same_lsn_later_finish() {
+        // Case A: overlapping shorter log (110..115) left in advancing_heap after longer log (110..130)
+        // must be discarded (`top_last < current_lsn`), never appended regressively (kills `< -> ==`).
+        let full = hdr(
+            "full.bak",
+            BackupKind::Full,
+            100,
+            110,
+            utc(1, 0),
+            "g-full",
+            None,
+        );
+        let log_short = hdr(
+            "log_short.trn",
+            BackupKind::Log,
+            110,
+            115,
+            utc(1, 10),
+            "g-short",
+            None,
+        );
+        let log_long = hdr(
+            "log_long.trn",
+            BackupKind::Log,
+            110,
+            130,
+            utc(1, 20),
+            "g-long",
+            None,
+        );
+        let plan_a = resolve_restore_chain(&[full.clone(), log_short, log_long], None).unwrap();
+        assert_eq!(plan_a.steps.len(), 2);
+        assert_eq!(plan_a.steps[1].file_path, "log_long.trn");
+
+        // Case B: two logs with identical `last_lsn = 120` in advancing_heap where the lower-index entry
+        // (`first_lsn = 105`, later finish `01:20`) is popped AFTER the higher-index entry (`first_lsn = 110`,
+        // earlier finish `01:10`). When popped with `top_last == current_lsn`, it MUST move to `quiet_by_lsn`
+        // rather than breaking out of the heap loop (kills `< -> <=`).
+        let log_early_idx_late_finish = hdr(
+            "log_late.trn",
+            BackupKind::Log,
+            105,
+            120,
+            utc(1, 20),
+            "g-late",
+            None,
+        );
+        let log_late_idx_early_finish = hdr(
+            "log_early.trn",
+            BackupKind::Log,
+            110,
+            120,
+            utc(1, 10),
+            "g-early",
+            None,
+        );
+        let plan_b = resolve_restore_chain(
+            &[full, log_early_idx_late_finish, log_late_idx_early_finish],
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan_b.steps.len(), 3);
+        assert_eq!(plan_b.steps[1].file_path, "log_early.trn");
+        assert_eq!(plan_b.steps[2].file_path, "log_late.trn");
+        assert_eq!(plan_b.covered_until_utc, utc(1, 20));
+    }
 }
