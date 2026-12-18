@@ -1,5 +1,5 @@
 use std::net::UdpSocket;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,10 +12,17 @@ use db2worm_restore::{
     select_latest_postgres_manifest,
 };
 use serde::Serialize;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::config::DaemonConfig;
 use crate::jobs::{DbmsConnectionConfig, RestoreMirrorMode, RestoreMirrorTaskConfig};
+
+/// Host-level admin opt-in environment variable specifying the confined directory for OS scripts (#93).
+pub const SCRIPTS_DIR_ENV: &str = "DB2WORM_SCRIPTS_DIR";
+
+/// Maximum captured stdout/stderr bytes per custom OS script invocation (#93).
+const MAX_SCRIPT_OUTPUT_BYTES: u64 = 64 * 1024;
 
 /// Live host health summary powering the Server Overview & Health Check card.
 #[derive(Debug, Clone, Serialize)]
@@ -88,15 +95,112 @@ pub fn collect_host_health_snapshot(cfg: &DaemonConfig) -> HostHealthSnapshot {
     }
 }
 
-/// Resolves an OS script path (`.ps1`, `.cmd`/`.bat`, `.sh`, or executable) into `(program, args)`.
+/// Returns the daemon-level configured OS scripts root directory from `DB2WORM_SCRIPTS_DIR`, if set (#93).
+#[must_use]
+pub fn configured_scripts_dir() -> Option<PathBuf> {
+    std::env::var(SCRIPTS_DIR_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Validates that `script_path` contains no shell metacharacters, is a non-symlink regular file,
+/// and canonicalizes strictly inside `allowed_root` (#93).
+pub fn validate_script_path_in_root(
+    script_path: &str,
+    allowed_root: &Path,
+) -> Result<PathBuf, String> {
+    let trimmed = script_path.trim();
+    if trimmed.is_empty() {
+        return Err("Custom script path is empty".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '&' | '|' | '<' | '>' | '^' | '%' | '!' | ';' | '"' | '\'' | '`' | '$'
+            )
+    }) {
+        return Err(format!(
+            "Custom script path '{trimmed}' contains forbidden shell metacharacters or control characters (#93)"
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(allowed_root).map_err(|e| {
+        format!(
+            "Configured scripts directory '{}' is not accessible: {e}",
+            allowed_root.display()
+        )
+    })?;
+    if !canonical_root.is_dir() {
+        return Err(format!(
+            "Configured scripts directory '{}' is not a directory",
+            allowed_root.display()
+        ));
+    }
+    let raw_path = Path::new(trimmed);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canonical_root.join(raw_path)
+    };
+    let sym_meta = std::fs::symlink_metadata(&candidate)
+        .map_err(|_| format!("Custom script not found: '{trimmed}'"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Custom script '{}' must not be a symbolic link (#93)",
+            candidate.display()
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(format!(
+            "Custom script '{}' must be a regular file (not a directory)",
+            candidate.display()
+        ));
+    }
+    let canonical_script = std::fs::canonicalize(&candidate).map_err(|e| {
+        format!(
+            "Failed to resolve custom script '{}': {e}",
+            candidate.display()
+        )
+    })?;
+    if !canonical_script.starts_with(&canonical_root) {
+        return Err(format!(
+            "Custom script '{}' escapes allowed scripts directory '{}' (#93)",
+            canonical_script.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(canonical_script)
+}
+
+/// Returns `true` if an environment variable name holds secrets that MUST NOT be leaked to child scripts (#93).
+#[must_use]
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("DB2WORM_")
+        || upper.contains("PASSWORD")
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.ends_with("_KEY")
+}
+
+/// Resolves an OS script path (`.ps1`, `.cmd`/`.bat`, `.sh`, or executable) into `(program, args)`
+/// using pinned OS shell paths where available (#93).
 #[must_use]
 pub fn resolve_script_invocation(script_path: &str) -> (String, Vec<String>) {
     let trimmed = script_path.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.ends_with(".ps1") {
-        let shell = if cfg!(windows) { "powershell" } else { "pwsh" };
+        let shell = if cfg!(windows) {
+            std::env::var("SystemRoot")
+                .map(|r| format!(r"{r}\System32\WindowsPowerShell\v1.0\powershell.exe"))
+                .unwrap_or_else(|_| "powershell.exe".to_string())
+        } else {
+            "pwsh".to_string()
+        };
         return (
-            shell.to_string(),
+            shell,
             vec![
                 "-NoProfile".to_string(),
                 "-ExecutionPolicy".to_string(),
@@ -107,27 +211,53 @@ pub fn resolve_script_invocation(script_path: &str) -> (String, Vec<String>) {
         );
     }
     if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        let cmd_exe = if cfg!(windows) {
+            std::env::var("SystemRoot")
+                .map(|r| format!(r"{r}\System32\cmd.exe"))
+                .unwrap_or_else(|_| "cmd.exe".to_string())
+        } else {
+            "cmd".to_string()
+        };
         return (
-            "cmd".to_string(),
-            vec!["/C".to_string(), trimmed.to_string()],
+            cmd_exe,
+            vec![
+                "/D".to_string(),
+                "/Q".to_string(),
+                "/C".to_string(),
+                "call".to_string(),
+                trimmed.to_string(),
+            ],
         );
     }
     if lower.ends_with(".sh") {
-        return ("sh".to_string(), vec![trimmed.to_string()]);
+        let sh = if cfg!(unix) && Path::new("/bin/sh").is_file() {
+            "/bin/sh".to_string()
+        } else {
+            "sh".to_string()
+        };
+        return (sh, vec![trimmed.to_string()]);
     }
     (trimmed.to_string(), Vec::new())
 }
 
-/// Executes an operator-configured OS pre/post-backup script with strict timeout and `kill_on_drop`.
-pub async fn run_custom_os_script(script_path: &str, timeout_secs: u64) -> Result<String, String> {
-    let trimmed = script_path.trim();
-    if trimmed.is_empty() {
-        return Err("Custom script path is empty".to_string());
-    }
-    if !Path::new(trimmed).exists() {
-        return Err(format!("Custom script not found: '{trimmed}'"));
-    }
-    let (program, args) = resolve_script_invocation(trimmed);
+/// Executes an operator-configured OS script strictly inside `allowed_root` with secret-scrubbed
+/// environment, bounded 64 KiB output capture, strict timeout, and `kill_on_drop` (#93).
+pub async fn run_custom_os_script_in_dir(
+    script_path: &str,
+    allowed_root: &Path,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let canonical = validate_script_path_in_root(script_path, allowed_root)?;
+    let raw_canonical = canonical.to_string_lossy().to_string();
+    // `cmd.exe` rejects Windows `\\?\` verbatim prefixes returned by `std::fs::canonicalize`.
+    let canonical_str = if let Some(unc) = raw_canonical.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw_canonical.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw_canonical
+    };
+    let (program, args) = resolve_script_invocation(&canonical_str);
     let mut cmd = Command::new(&program);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -135,20 +265,71 @@ pub async fn run_custom_os_script(script_path: &str, timeout_secs: u64) -> Resul
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let limit = timeout_secs.clamp(1, 3600);
-    let output = tokio::time::timeout(Duration::from_secs(limit), cmd.output())
-        .await
-        .map_err(|_| format!("Custom script '{trimmed}' timed out after {limit}s"))?
-        .map_err(|e| format!("Failed to launch custom script '{trimmed}': {e}"))?;
+    for (k, _) in std::env::vars() {
+        if is_sensitive_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let limit = timeout_secs.clamp(1, 3600);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch custom script '{canonical_str}': {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let run_fut = async {
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(out) = stdout_pipe {
+                let _ = out
+                    .take(MAX_SCRIPT_OUTPUT_BYTES)
+                    .read_to_end(&mut buf)
+                    .await;
+            }
+            buf
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            if let Some(err) = stderr_pipe {
+                let _ = err
+                    .take(MAX_SCRIPT_OUTPUT_BYTES)
+                    .read_to_end(&mut buf)
+                    .await;
+            }
+            buf
+        };
+        let (out_bytes, err_bytes, status_res) = tokio::join!(read_out, read_err, child.wait());
+        (out_bytes, err_bytes, status_res)
+    };
+
+    let (out_bytes, err_bytes, status_res) =
+        tokio::time::timeout(Duration::from_secs(limit), run_fut)
+            .await
+            .map_err(|_| format!("Custom script '{canonical_str}' timed out after {limit}s"))?;
+
+    let status =
+        status_res.map_err(|e| format!("Failed awaiting custom script '{canonical_str}': {e}"))?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
         return Err(format!(
-            "Custom script '{trimmed}' exited with {:?}: {stderr}",
-            output.status.code()
+            "Custom script '{canonical_str}' exited with {:?}: {stderr}",
+            status.code()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&out_bytes).trim().to_string())
+}
+
+/// Executes an operator-configured OS pre/post-backup script, requiring daemon-level opt-in via
+/// `DB2WORM_SCRIPTS_DIR` (#93).
+pub async fn run_custom_os_script(script_path: &str, timeout_secs: u64) -> Result<String, String> {
+    let Some(root) = configured_scripts_dir() else {
+        return Err(format!(
+            "Custom OS scripts are disabled unless {SCRIPTS_DIR_ENV} is configured in the daemon service environment (#93)"
+        ));
+    };
+    run_custom_os_script_in_dir(script_path, &root, timeout_secs).await
 }
 
 /// Rendered execution plan for an automated Restore / Warm-Standby Mirror task.
@@ -386,33 +567,94 @@ mod tests {
         let low_disk = collect_host_health_snapshot(&cfg);
         assert!(!low_disk.disk_healthy);
 
-        // Script resolver across all extensions
-        assert_eq!(resolve_script_invocation("pre.cmd").0, "cmd");
-        assert_eq!(resolve_script_invocation("pre.bat").0, "cmd");
-        assert_eq!(resolve_script_invocation("pre.sh").0, "sh");
-        assert!(resolve_script_invocation("pre.ps1").0.contains("p"));
+        // Script resolver across all extensions (#93)
+        assert!(
+            resolve_script_invocation("pre.cmd")
+                .0
+                .to_ascii_lowercase()
+                .contains("cmd")
+        );
+        assert!(
+            resolve_script_invocation("pre.bat")
+                .0
+                .to_ascii_lowercase()
+                .contains("cmd")
+        );
+        assert!(resolve_script_invocation("pre.sh").0.ends_with("sh"));
+        assert!(
+            resolve_script_invocation("pre.ps1")
+                .0
+                .to_ascii_lowercase()
+                .contains("p")
+        );
         assert_eq!(
             resolve_script_invocation("/usr/local/bin/hook").0,
             "/usr/local/bin/hook"
         );
+        assert!(is_sensitive_env_key("DB2WORM_7Z_PASSWORD"));
+        assert!(is_sensitive_env_key("MY_SECRET_TOKEN"));
+        assert!(!is_sensitive_env_key("PATH"));
 
-        assert!(run_custom_os_script("", 5).await.is_err());
+        // Without DB2WORM_SCRIPTS_DIR opt-in, run_custom_os_script fails closed (#93)
+        if configured_scripts_dir().is_none() {
+            assert!(run_custom_os_script("ok.sh", 5).await.is_err());
+        }
+
+        // Confinement, metacharacter rejection, directory rejection & outside-root rejection (#93)
+        assert!(validate_script_path_in_root("", dir.path()).is_err());
+        assert!(validate_script_path_in_root("a&calc.cmd", dir.path()).is_err());
+        assert!(validate_script_path_in_root("nonexistent_script_xyz.cmd", dir.path()).is_err());
         assert!(
-            run_custom_os_script("nonexistent_script_xyz.cmd", 5)
-                .await
-                .is_err()
+            validate_script_path_in_root(&dir.path().display().to_string(), dir.path()).is_err()
+        );
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_file = outside_dir.path().join("outside.sh");
+        std::fs::write(&outside_file, "echo nope\n").unwrap();
+        assert!(
+            validate_script_path_in_root(&outside_file.display().to_string(), dir.path()).is_err()
         );
 
-        // Real tiny local OS script execution
+        // Real tiny local OS script execution strictly confined to dir.path()
         #[cfg(windows)]
         let (script_file, script_body) = (dir.path().join("ok.cmd"), "@echo hello-hook\r\n");
         #[cfg(not(windows))]
         let (script_file, script_body) = (dir.path().join("ok.sh"), "#!/bin/sh\necho hello-hook\n");
         std::fs::write(&script_file, script_body).unwrap();
-        let out = run_custom_os_script(&script_file.display().to_string(), 15)
+        let out = run_custom_os_script_in_dir(&script_file.display().to_string(), dir.path(), 15)
             .await
             .unwrap();
         assert!(out.contains("hello-hook"));
+        // Relative path resolves under allowed_root cleanly
+        let rel_name = script_file.file_name().unwrap().to_string_lossy();
+        let out_rel = run_custom_os_script_in_dir(&rel_name, dir.path(), 15)
+            .await
+            .unwrap();
+        assert!(out_rel.contains("hello-hook"));
+
+        // Non-zero exit script surfaces error & non-dir root is rejected (#93)
+        #[cfg(windows)]
+        let (fail_file, fail_body) = (
+            dir.path().join("fail.cmd"),
+            "@echo boom 1>&2\r\n@exit /b 3\r\n",
+        );
+        #[cfg(not(windows))]
+        let (fail_file, fail_body) = (
+            dir.path().join("fail.sh"),
+            "#!/bin/sh\necho boom >&2\nexit 3\n",
+        );
+        std::fs::write(&fail_file, fail_body).unwrap();
+        assert!(
+            run_custom_os_script_in_dir(&fail_file.display().to_string(), dir.path(), 15)
+                .await
+                .is_err()
+        );
+        assert!(validate_script_path_in_root("ok.sh", &script_file).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.sh");
+            std::os::unix::fs::symlink(&script_file, &link).unwrap();
+            assert!(validate_script_path_in_root(&link.display().to_string(), dir.path()).is_err());
+        }
 
         // Standby plans for MS SQL (NoRecovery, Standby, Recovery) & PostgreSQL
         let mssql_conn = DbmsConnectionConfig {

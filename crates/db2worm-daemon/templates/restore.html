@@ -216,7 +216,7 @@
           </td>
           <td class="cell-nowrap">
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="previewStandbyTask('{{ t.id }}', this)" data-tip="{% if is_de %}Berechnet die aktuelle WORM-Kette und zeigt das fertige Mirror-Restore-Skript{% else %}Computes the live WORM chain and previews the exact standby restore script{% endif %}">
+              <button type="button" class="btn btn-secondary btn-sm" data-task-id="{{ t.id }}" onclick="previewStandbyTask(this)" data-tip="{% if is_de %}Berechnet die aktuelle WORM-Kette und zeigt das fertige Mirror-Restore-Skript{% else %}Computes the live WORM chain and previews the exact standby restore script{% endif %}">
                 {% if is_de %}Plan prüfen{% else %}Preview Plan{% endif %}
               </button>
               <form method="post" action="/restore/tasks/delete" style="margin:0;">
@@ -315,7 +315,8 @@
 </div>
 
 <script>
-  async function previewStandbyTask(taskId, btn) {
+  async function previewStandbyTask(btn) {
+    const taskId = btn.dataset.taskId || '';
     btn.disabled = true;
     const box = document.getElementById('standby-preview-box');
     const pre = document.getElementById('standby-preview-script');

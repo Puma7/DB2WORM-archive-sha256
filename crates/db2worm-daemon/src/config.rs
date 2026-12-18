@@ -276,6 +276,16 @@ impl DaemonConfig {
             path.with_file_name(format!(".{name}.{}.tmp", db2worm_core::OperationId::new()));
         {
             use std::io::Write;
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?
+            };
+            #[cfg(not(unix))]
             let mut f = std::fs::File::create(&tmp_path)?;
             f.write_all(body.as_bytes())?;
             f.sync_all()?;
@@ -381,6 +391,10 @@ impl DaemonConfig {
                     "duplicate database name '{}' in [[databases]]",
                     db.name
                 )));
+            }
+            if let Some(pw_env) = db.password_env.as_deref() {
+                crate::jobs::validate_db_password_env_name(pw_env)
+                    .map_err(ConfigError::Validation)?;
             }
             if db.engine == DatabaseEngine::PostgreSql
                 && db.username.as_deref().is_none_or(|u| u.trim().is_empty())

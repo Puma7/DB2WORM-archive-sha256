@@ -1,12 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use askama::Template;
-use axum::extract::{Form, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::extract::{Form, Path as AxumPath, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
@@ -19,7 +20,7 @@ use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_re
 use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version, discover_postgres_databases,
 };
-use db2worm_notify::{SmtpConfig, SmtpTlsMode};
+use db2worm_notify::{SmtpConfig, SmtpTlsMode, redact_url_for_log};
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
     generate_mssql_restore_script_with_options, generate_postgres_restore_script,
@@ -38,6 +39,7 @@ use crate::jobs::{
     CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig, JobNotificationConfig,
     JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode, RestoreMirrorTaskConfig,
     SqlServerCompressionMode, next_job_action_after, parse_and_validate_7z_switches, slugify_id,
+    validate_db_password_env_name,
 };
 use crate::pipeline::{check_network_gate, open_configured_storage, upload_worm_test_file};
 use crate::scheduler::{
@@ -45,9 +47,26 @@ use crate::scheduler::{
 };
 use crate::service::{render_systemd_unit, render_windows_service_commands};
 use crate::standby::{
-    HostHealthSnapshot, StandbyRestorePlan, build_standby_restore_plan,
-    collect_host_health_snapshot,
+    HostHealthSnapshot, SCRIPTS_DIR_ENV, StandbyRestorePlan, build_standby_restore_plan,
+    collect_host_health_snapshot, configured_scripts_dir, validate_script_path_in_root,
 };
+
+const SESSION_COOKIE_NAME: &str = "db2worm_session";
+const MAX_ACTIVE_SESSIONS: usize = 64;
+
+fn generate_random_hex_token() -> String {
+    let mut bytes = [0u8; 32];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return hex::encode(bytes);
+    }
+    format!(
+        "{}{}{}{}",
+        OperationId::new(),
+        OperationId::new(),
+        OperationId::new(),
+        OperationId::new()
+    )
+}
 
 pub struct AppState {
     pub config: Mutex<DaemonConfig>,
@@ -56,6 +75,7 @@ pub struct AppState {
     pub coordinator: Arc<JobCoordinator>,
     pub csrf_token: String,
     pub admin_token: Option<String>,
+    pub session_tokens: Mutex<VecDeque<String>>,
 }
 
 impl AppState {
@@ -71,7 +91,7 @@ impl AppState {
         config_path: PathBuf,
         admin_token: Option<String>,
     ) -> Self {
-        let csrf_token = format!("{}{}", OperationId::new(), OperationId::new());
+        let csrf_token = generate_random_hex_token();
         Self {
             config: Mutex::new(config),
             catalog: Mutex::new(catalog),
@@ -79,7 +99,39 @@ impl AppState {
             coordinator: Arc::new(JobCoordinator::new()),
             csrf_token,
             admin_token,
+            session_tokens: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn issue_session_token(&self) -> String {
+        let tok = generate_random_hex_token();
+        let mut sessions = self
+            .session_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if sessions.len() >= MAX_ACTIVE_SESSIONS {
+            sessions.pop_front();
+        }
+        sessions.push_back(tok.clone());
+        tok
+    }
+
+    fn is_valid_session_token(&self, candidate: &str) -> bool {
+        let sessions = self
+            .session_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sessions
+            .iter()
+            .any(|s| constant_time_eq(s.as_bytes(), candidate.as_bytes()))
+    }
+
+    fn revoke_session_token(&self, candidate: &str) {
+        let mut sessions = self
+            .session_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sessions.retain(|s| !constant_time_eq(s.as_bytes(), candidate.as_bytes()));
     }
 
     /// Returns a cloned snapshot of the active configuration, recovering from poisoned locks
@@ -119,6 +171,23 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(cookie_str) = raw.to_str() else {
+            continue;
+        };
+        for pair in cookie_str.split(';') {
+            let trimmed = pair.trim();
+            if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+                && !val.trim().is_empty()
+            {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let Some(expected) = state.admin_token.as_deref() else {
         return Ok(());
@@ -134,13 +203,134 @@ fn verify_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
                 .map(str::trim)
         });
     if supplied.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes())) {
-        Ok(())
-    } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized: valid DB2WORM_ADMIN_TOKEN required (#47)".to_string(),
-        ))
+        return Ok(());
     }
+    if extract_session_cookie(headers).is_some_and(|tok| state.is_valid_session_token(&tok)) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        "Unauthorized: valid DB2WORM_ADMIN_TOKEN required (#47, #91)".to_string(),
+    ))
+}
+
+fn render_login_html(error_msg: Option<&str>) -> String {
+    let err_block = error_msg.map_or_else(String::new, |msg| {
+        format!(
+            r#"<div style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;padding:10px 12px;border-radius:8px;margin-bottom:14px;font-size:13px;">{msg}</div>"#
+        )
+    });
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DB2WORM — Admin Sign-In</title>
+</head>
+<body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;">
+  <main style="background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;max-width:420px;width:100%;box-shadow:0 4px 20px rgba(15,23,42,.08);">
+    <h1 style="margin:0 0 6px;font-size:20px;">DB2WORM Admin Login</h1>
+    <p style="margin:0 0 18px;font-size:13px;color:#475569;">Enter the configured <code>DB2WORM_ADMIN_TOKEN</code> to unlock the Web UI.</p>
+    {err_block}
+    <form method="post" action="/login">
+      <label for="token" style="display:block;font-size:13px;font-weight:600;margin-bottom:6px;">Admin Token</label>
+      <input id="token" name="token" type="password" autocomplete="current-password" required style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;margin-bottom:14px;" />
+      <button type="submit" style="width:100%;padding:10px 14px;background:#0f766e;color:#ffffff;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;">Sign In</button>
+    </form>
+  </main>
+</body>
+</html>"#
+    )
+}
+
+async fn login_page_handler(State(state): State<Arc<AppState>>) -> Response {
+    if state.admin_token.is_none() {
+        return Redirect::to("/").into_response();
+    }
+    Html(render_login_html(None)).into_response()
+}
+
+async fn login_submit_handler(State(state): State<Arc<AppState>>, body: String) -> Response {
+    let Some(expected) = state.admin_token.as_deref() else {
+        return Redirect::to("/").into_response();
+    };
+    let supplied = extract_urlencoded_field(&body, "token").unwrap_or_default();
+    if !constant_time_eq(supplied.trim().as_bytes(), expected.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_login_html(Some("Invalid admin token."))),
+        )
+            .into_response();
+    }
+    let session = state.issue_session_token();
+    let cookie = format!("{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/");
+    let mut resp = Redirect::to("/").into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(tok) = extract_session_cookie(&headers) {
+        state.revoke_session_token(&tok);
+    }
+    let mut resp = Redirect::to("/login").into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("db2worm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+    );
+    resp
+}
+
+async fn security_and_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let is_public = path == "/health" || path == "/login" || path == "/logout";
+    let mut resp = if !is_public && state.admin_token.is_some() {
+        if let Err((status, msg)) = verify_admin_token(&state, req.headers()) {
+            let wants_html = req
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| a.contains("text/html"))
+                && !path.starts_with("/api/")
+                && !path.starts_with("/export/")
+                && !path.starts_with("/jobs/");
+            if wants_html && req.method() == axum::http::Method::GET {
+                (status, Html(render_login_html(None))).into_response()
+            } else {
+                (status, msg).into_response()
+            }
+        } else {
+            next.run(req).await
+        }
+    } else {
+        next.run(req).await
+    };
+
+    let h = resp.headers_mut();
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+        ),
+    );
+    resp
 }
 
 fn verify_mutating_request(
@@ -868,6 +1058,8 @@ struct SettingsTemplate {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/login", get(login_page_handler).post(login_submit_handler))
+        .route("/logout", post(logout_handler))
         .route("/", get(dashboard_handler))
         .route("/backup-jobs", get(backup_jobs_handler))
         .route("/backup-jobs/save", post(save_backup_job_handler))
@@ -912,6 +1104,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/export/config.toml", get(export_config_toml))
         .route("/export/restore-tests.json", get(export_restore_tests_json))
         .route("/health", get(health_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_and_auth_middleware,
+        ))
         .with_state(state)
 }
 
@@ -2053,7 +2249,8 @@ async fn test_storage_connection_handler(
     }
     let op_id = OperationId::new();
     let started = Instant::now();
-    let mut test_cfg = state.config_snapshot();
+    let saved_cfg = state.config_snapshot();
+    let mut test_cfg = saved_cfg.clone();
     let clean_opt =
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
@@ -2109,34 +2306,111 @@ async fn test_storage_connection_handler(
         }
     }
 
-    let smb_pw = req
+    let same_smb_target = test_cfg
+        .storage
+        .smb_unc
+        .as_deref()
+        .map(str::trim)
+        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_s3_target = test_cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && test_cfg
+            .storage
+            .s3_bucket
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.s3_bucket.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a == b);
+
+    let smb_pw_once = req
         .smb_password_once
         .filter(|s| !s.is_empty())
-        .map(SecretString::new)
-        .or_else(|| {
+        .map(SecretString::new);
+    let smb_pw = smb_pw_once.clone().or_else(|| {
+        if same_smb_target {
             std::env::var("DB2WORM_SMB_PASSWORD")
                 .ok()
                 .filter(|s| !s.is_empty())
                 .map(SecretString::new)
-        });
+        } else {
+            None
+        }
+    });
 
     let outcome: Result<(String, Vec<String>), String> = async {
+        // Prevent sending stored daemon env credentials to arbitrary unsaved hosts (#92).
+        if test_cfg.storage.local_path.is_none()
+            && test_cfg.storage.s3_endpoint.is_some()
+            && !same_s3_target
+        {
+            return Err(
+                "S3 endpoint/bucket differs from saved configuration; save settings first before testing with daemon S3 env credentials (#92)."
+                    .to_string(),
+            );
+        }
+        if test_cfg.storage.local_path.is_none()
+            && test_cfg.storage.s3_endpoint.is_none()
+            && test_cfg.storage.smb_unc.is_some()
+            && !same_smb_target
+            && smb_pw_once.is_none()
+        {
+            return Err(
+                "SMB target differs from saved configuration; enter a one-time SMB password or save settings first so DB2WORM_SMB_PASSWORD is never sent to an unsaved host (#92)."
+                    .to_string(),
+            );
+        }
+
         let preflight = check_network_gate(&test_cfg)
-            .await
-            .map_err(|e| e.to_string())?;
-        let backend = open_configured_storage(&test_cfg, smb_pw.as_ref())
             .await
             .map_err(|e| e.to_string())?;
         let clean_base =
             normalize_rel_path(&test_cfg.storage.subdir).map_err(|e| e.to_string())?;
-        let entry_count = match backend.list_dir(&clean_base).await {
-            Ok(entries) => entries.len(),
-            Err(_) => {
-                backend
-                    .ensure_dir(&clean_base)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                0
+
+        // Read-only local path check (never create arbitrary directories on unsaved paths, #92).
+        let entry_count = if let Some(local_root) = &test_cfg.storage.local_path {
+            let root_meta = tokio::fs::metadata(local_root).await.map_err(|e| {
+                format!(
+                    "Local storage path '{}' is not accessible: {e}",
+                    local_root.display()
+                )
+            })?;
+            if !root_meta.is_dir() {
+                return Err(format!(
+                    "Local storage path '{}' is not a directory.",
+                    local_root.display()
+                ));
+            }
+            let sub_path = if clean_base.is_empty() {
+                local_root.clone()
+            } else {
+                local_root.join(&clean_base)
+            };
+            let mut count = 0usize;
+            if let Ok(mut rd) = tokio::fs::read_dir(&sub_path).await {
+                while let Ok(Some(_)) = rd.next_entry().await {
+                    count += 1;
+                }
+            }
+            count
+        } else {
+            let backend = open_configured_storage(&test_cfg, smb_pw.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            match backend.list_dir(&clean_base).await {
+                Ok(entries) => entries.len(),
+                Err(_) => {
+                    backend
+                        .ensure_dir(&clean_base)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    0
+                }
             }
         };
         let target_label = if let Some(p) = &test_cfg.storage.local_path {
@@ -2311,15 +2585,43 @@ fn resolve_db_connection_request(
     let instance_name = clean_opt(&req.instance_name);
     let username = clean_opt(&req.username);
     let password_env = clean_opt(&req.password_env);
+    if let Some(ref env_name) = password_env {
+        validate_db_password_env_name(env_name)?;
+    }
     let windows_auth = engine == DatabaseEngine::MsSql && req.windows_auth.unwrap_or(false);
     let trust_server_certificate =
         engine == DatabaseEngine::MsSql && req.trust_server_certificate.unwrap_or(false);
+    // Only allow reading a process env var when the target host/port/instance already matches a
+    // saved connection/database — preventing arbitrary env-var exfiltration to rogue hosts (#92).
+    let matches_saved_endpoint = cfg.connections.iter().any(|c| {
+        c.engine == engine
+            && c.host.eq_ignore_ascii_case(&host)
+            && c.port == port
+            && c.instance_name.as_deref().map(str::to_ascii_lowercase)
+                == instance_name.as_deref().map(str::to_ascii_lowercase)
+    }) || cfg.databases.iter().any(|d| {
+        d.engine == engine
+            && d.host.eq_ignore_ascii_case(&host)
+            && d.port == port
+            && d.instance_name.as_deref().map(str::to_ascii_lowercase)
+                == instance_name.as_deref().map(str::to_ascii_lowercase)
+    });
+    if !windows_auth && once_pw.is_none() && password_env.is_some() && !matches_saved_endpoint {
+        return Err(
+            "Testing an unsaved database host requires a one-time password (or save the connection first) so daemon env secrets are never sent to arbitrary hosts (#92)."
+                .to_string(),
+        );
+    }
     let pw = once_pw.or_else(|| {
-        password_env
-            .as_deref()
-            .and_then(|k| std::env::var(k).ok())
-            .filter(|v| !v.is_empty())
-            .map(SecretString::new)
+        if matches_saved_endpoint {
+            password_env
+                .as_deref()
+                .and_then(|k| std::env::var(k).ok())
+                .filter(|v| !v.is_empty())
+                .map(SecretString::new)
+        } else {
+            None
+        }
     });
     Ok(ResolvedDbConn {
         engine,
@@ -3297,13 +3599,14 @@ async fn worm_probe_action_handler(
             .into_response()
         }
         Err(err) => {
+            let safe_err = redact_secret(&err, smb_pw.as_ref());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "storage.worm_probe",
                     "E_WORM_PROBE",
-                    err.clone(),
+                    safe_err.clone(),
                 ));
             }
             render_settings_page(
@@ -3312,7 +3615,7 @@ async fn worm_probe_action_handler(
                 &state.csrf_token,
                 cfg.locale,
                 cfg.theme,
-                format!("WORM probe failed: {err} (op={op_id})"),
+                format!("WORM probe failed: {safe_err} (op={op_id})"),
                 true,
             )
             .into_response()
@@ -3389,13 +3692,14 @@ async fn test_upload_action_handler(
         }
         Err(err) => {
             let op_id = OperationId::new();
+            let safe_err = redact_secret(&err.to_string(), smb_pw.as_ref());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
                     op_id,
                     "storage.test_upload",
                     "E_TEST_UPLOAD",
-                    err.to_string(),
+                    safe_err.clone(),
                 ));
             }
             render_settings_page(
@@ -3404,12 +3708,37 @@ async fn test_upload_action_handler(
                 &state.csrf_token,
                 cfg.locale,
                 cfg.theme,
-                format!("WORM test file upload failed: {err} (op={op_id})"),
+                format!("WORM test file upload failed: {safe_err} (op={op_id})"),
                 true,
             )
             .into_response()
         }
     }
+}
+
+fn redact_config_for_preview(cfg: &DaemonConfig) -> String {
+    let mut redacted = cfg.clone();
+    redacted.notify.webhook_urls = redacted
+        .notify
+        .webhook_urls
+        .iter()
+        .map(|u| redact_url_for_log(u))
+        .collect();
+    redacted.notify.dead_man_switch_url = redacted
+        .notify
+        .dead_man_switch_url
+        .as_deref()
+        .map(redact_url_for_log);
+    for job in &mut redacted.jobs {
+        job.notifications.dead_man_switch_url = job
+            .notifications
+            .dead_man_switch_url
+            .as_deref()
+            .map(redact_url_for_log);
+    }
+    redacted
+        .to_pretty_toml()
+        .unwrap_or_else(|e| format!("# error rendering config: {e}"))
 }
 
 fn render_settings_page(
@@ -3422,9 +3751,7 @@ fn render_settings_page(
     status_is_error: bool,
 ) -> Html<String> {
     let chrome = UiChrome::build(locale, theme, cfg.mode);
-    let config_toml = cfg
-        .to_pretty_toml()
-        .unwrap_or_else(|e| format!("# error rendering config: {e}"));
+    let config_toml = redact_config_for_preview(cfg);
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/db2wormd"));
     let systemd_unit = render_systemd_unit(&bin, config_path, &cfg.data_dir);
     let windows_cmds = render_windows_service_commands(&bin, config_path);
@@ -4430,6 +4757,42 @@ async fn save_backup_job_handler(
             dead_man_switch_url: get_s("dead_man_switch_url"),
         },
     };
+
+    // Enforce daemon-level DB2WORM_SCRIPTS_DIR confinement before enabling OS scripts via Web UI (#93).
+    if job.scripts.enabled {
+        let os_scripts = [
+            job.scripts.before_backup_script.as_deref(),
+            job.scripts.after_backup_script.as_deref(),
+        ];
+        if os_scripts
+            .iter()
+            .any(|s| s.is_some_and(|p| !p.trim().is_empty()))
+        {
+            let script_err = match configured_scripts_dir() {
+                None => Some(format!(
+                    "OS custom scripts cannot be enabled via Web UI unless {SCRIPTS_DIR_ENV} is configured in the daemon service environment (#93)."
+                )),
+                Some(root) => os_scripts
+                    .iter()
+                    .flatten()
+                    .filter(|p| !p.trim().is_empty())
+                    .find_map(|p| validate_script_path_in_root(p, &root).err()),
+            };
+            if let Some(reason) = script_err {
+                return render_backup_jobs_page(
+                    &current,
+                    &state.csrf_token,
+                    current.locale,
+                    current.theme,
+                    Some(&id),
+                    false,
+                    format!("Rejected custom OS script: {reason} (op={op_id})"),
+                    true,
+                )
+                .into_response();
+            }
+        }
+    }
 
     let mut candidate = current.clone();
     candidate.jobs.retain(|j| !j.id.eq_ignore_ascii_case(&id));

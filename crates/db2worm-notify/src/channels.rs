@@ -101,8 +101,36 @@ pub fn redact_url_for_log(raw: &str) -> String {
     }
 }
 
+fn validate_ip_addr(
+    ip: IpAddr,
+    host_display: &str,
+    allow_insecure_local: bool,
+) -> Result<(), NotifyError> {
+    // Normalize IPv4-mapped IPv6 addresses (e.g. ::ffff:169.254.169.254, ::ffff:127.0.0.1) (#92).
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    let is_metadata_or_link_local = match normalized {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    if is_metadata_or_link_local {
+        return Err(NotifyError::InvalidUrl(format!(
+            "link-local/metadata host '{host_display}' is forbidden"
+        )));
+    }
+    if normalized.is_loopback() && !allow_insecure_local {
+        return Err(NotifyError::InvalidUrl(format!(
+            "loopback host '{host_display}' blocked unless allow_insecure_local_urls = true"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates a webhook or Dead-Man's-Switch URL against SSRF (blocks metadata/link-local always,
-/// and requires HTTPS + non-loopback unless `allow_insecure_local` is explicitly enabled, #52).
+/// including IPv4-mapped IPv6 and trailing-dot localhost, and requires HTTPS + non-loopback unless
+/// `allow_insecure_local` is explicitly enabled, #52, #92).
 pub fn validate_notification_url(
     raw: &str,
     allow_insecure_local: bool,
@@ -121,30 +149,49 @@ pub fn validate_notification_url(
     let host = url
         .host_str()
         .ok_or_else(|| NotifyError::InvalidUrl("URL missing host".to_string()))?;
-    let host_clean = host.trim_matches(['[', ']']);
+    let host_clean = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if host_clean.is_empty() {
+        return Err(NotifyError::InvalidUrl("URL missing host".to_string()));
+    }
 
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        let is_metadata_or_link_local = match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-            IpAddr::V6(v6) => v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80,
-        };
-        if is_metadata_or_link_local {
+        validate_ip_addr(ip, host_clean, allow_insecure_local)?;
+    } else {
+        let lower = host_clean.to_ascii_lowercase();
+        if lower == "metadata.google.internal" || lower == "metadata.goog" {
             return Err(NotifyError::InvalidUrl(format!(
                 "link-local/metadata host '{host_clean}' is forbidden"
             )));
         }
-        if ip.is_loopback() && !allow_insecure_local {
-            return Err(NotifyError::InvalidUrl(format!(
-                "loopback host '{host_clean}' blocked unless allow_insecure_local_urls = true"
-            )));
+        if (lower == "localhost" || lower.ends_with(".localhost")) && !allow_insecure_local {
+            return Err(NotifyError::InvalidUrl(
+                "localhost blocked unless allow_insecure_local_urls = true".to_string(),
+            ));
         }
-    } else if host_clean.eq_ignore_ascii_case("localhost") && !allow_insecure_local {
-        return Err(NotifyError::InvalidUrl(
-            "localhost blocked unless allow_insecure_local_urls = true".to_string(),
-        ));
     }
 
     Ok(url)
+}
+
+/// Resolves DNS for a notification URL and validates every resolved IP against SSRF rules (#92).
+async fn validate_resolved_notification_target(
+    url: &reqwest::Url,
+    allow_insecure_local: bool,
+) -> Result<(), NotifyError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| NotifyError::InvalidUrl("URL missing host".to_string()))?;
+    let host_clean = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if host_clean.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    if let Ok(addrs) = tokio::net::lookup_host((host_clean, port)).await {
+        for addr in addrs {
+            validate_ip_addr(addr.ip(), host_clean, allow_insecure_local)?;
+        }
+    }
+    Ok(())
 }
 
 pub struct Notifier {
@@ -181,6 +228,13 @@ impl Notifier {
                         continue;
                     }
                 };
+            if let Err(err) =
+                validate_resolved_notification_target(&url, self.config.allow_insecure_local_urls)
+                    .await
+            {
+                report.errors.push(err);
+                continue;
+            }
             let payload = serde_json::json!({
                 "text": format!("[{}] {} (operation_id={})\n{}", msg.severity, msg.title, msg.operation_id, msg.body),
                 "severity": msg.severity,
@@ -232,6 +286,7 @@ impl Notifier {
         };
         let safe_host = redact_url_for_log(raw_url);
         let url = validate_notification_url(raw_url, self.config.allow_insecure_local_urls)?;
+        validate_resolved_notification_target(&url, self.config.allow_insecure_local_urls).await?;
         let resp = self
             .http
             .get(url)

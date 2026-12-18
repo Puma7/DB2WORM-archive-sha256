@@ -834,6 +834,8 @@ dependencies = [
  "db2worm-storage",
  "db2worm-tailscale",
  "db2worm-watch",
+ "getrandom 0.3.4",
+ "hex",
  "reqwest",
  "serde",
  "serde_json",

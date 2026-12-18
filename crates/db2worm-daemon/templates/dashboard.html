@@ -139,7 +139,7 @@
             </div>
           </td>
           <td class="cell-nowrap">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="testOverviewConn('{{ c.id }}', '{{ c.name }}', this)" data-tip="{% if is_de %}Verbindung zu diesem Datenbank-Server live testen{% else %}Live-test connectivity and credentials for this DBMS server{% endif %}">
+            <button type="button" class="btn btn-secondary btn-sm" data-conn-id="{{ c.id }}" data-conn-name="{{ c.name }}" onclick="testOverviewConn(this)" data-tip="{% if is_de %}Verbindung zu diesem Datenbank-Server live testen{% else %}Live-test connectivity and credentials for this DBMS server{% endif %}">
               {% if is_de %}Testen{% else %}Test{% endif %}
             </button>
           </td>
@@ -286,7 +286,9 @@
 </div>
 
 <script>
-  async function testOverviewConn(connId, label, btn) {
+  async function testOverviewConn(btn) {
+    const connId = btn.dataset.connId || '';
+    const label = btn.dataset.connName || connId;
     btn.disabled = true;
     const box = document.getElementById('overview-conn-test-result');
     box.className = 'inline-result show info';
