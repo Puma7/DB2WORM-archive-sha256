@@ -1,15 +1,20 @@
 use std::cmp::Ordering;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use db2worm_core::{OperationId, atomic_replace_file, sanitize_identifier, sha256_file};
+use db2worm_core::{OperationId, atomic_replace_file, sanitize_identifier};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 
 use crate::config::{DaemonConfig, UpdateChannel, UpdateConfig};
 
 pub const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const MAX_UPDATE_ASSET_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_SUMS_BYTES: u64 = 1024 * 1024;
+const MAX_RELEASES_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
 const MAX_RELEASE_NOTES_CHARS: usize = 4_000;
 const HTTP_TIMEOUT_SECS: u64 = 30;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
@@ -38,6 +43,9 @@ pub enum UpdateError {
 
     #[error("Release '{tag}' does not match requested tag '{expected}'")]
     TagMismatch { expected: String, tag: String },
+
+    #[error("Release '{target}' is not newer than running version '{current}'")]
+    NotNewer { current: String, target: String },
 
     #[error("Release '{0}' is missing a compatible platform installer or SHA256SUMS.txt")]
     MissingAsset(String),
@@ -135,13 +143,17 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
         return None;
     }
     let prerelease = match pre {
-        Some(p) if !p.is_empty() => p
-            .split('.')
-            .map(|seg| match seg.parse::<u64>() {
-                Ok(n) => PreId::Numeric(n),
-                Err(_) => PreId::Alpha(seg.to_ascii_lowercase()),
-            })
-            .collect(),
+        Some(p) if !p.is_empty() => {
+            if p.split('.').any(str::is_empty) {
+                return None;
+            }
+            p.split('.')
+                .map(|seg| match seg.parse::<u64>() {
+                    Ok(n) => PreId::Numeric(n),
+                    Err(_) => PreId::Alpha(seg.to_ascii_lowercase()),
+                })
+                .collect()
+        }
         Some(_) => return None,
         None => Vec::new(),
     };
@@ -290,6 +302,11 @@ pub fn validate_github_repo(raw: &str) -> Result<String, UpdateError> {
 pub fn validate_download_url(url: &str, allow_loopback_http: bool) -> Result<(), UpdateError> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| UpdateError::UntrustedUrl(format!("malformed URL: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(UpdateError::UntrustedUrl(
+            "URL credentials are not allowed".to_string(),
+        ));
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| UpdateError::UntrustedUrl("missing host".to_string()))?;
@@ -394,6 +411,42 @@ pub fn verify_sha256sums_entry(
     Ok(())
 }
 
+fn validate_asset_name(raw: &str) -> Result<&str, UpdateError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(UpdateError::MissingAsset(raw.to_string()));
+    }
+    Ok(trimmed)
+}
+
+fn sanitize_release_url(raw: Option<&str>, repo: &str) -> Option<String> {
+    let url = raw?.trim();
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        return None;
+    }
+    let expected_prefix = format!("/{}/", repo.to_ascii_lowercase());
+    if !parsed
+        .path()
+        .to_ascii_lowercase()
+        .starts_with(&expected_prefix)
+    {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
 fn find_sha256_in_sums(sums_txt: &str, asset_name: &str) -> Option<String> {
     for line in sums_txt.lines() {
         let trimmed = line.trim();
@@ -401,8 +454,12 @@ fn find_sha256_in_sums(sums_txt: &str, asset_name: &str) -> Option<String> {
             continue;
         }
         let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let hash = parts.next()?.trim();
-        let rest = parts.next()?.trim();
+        let Some(hash) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(rest) = parts.next().map(str::trim) else {
+            continue;
+        };
         let file = rest.trim_start_matches('*').trim_start_matches("./");
         let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
         if hash.len() == 64
@@ -443,8 +500,8 @@ async fn check_for_updates_with_base_url(
 ) -> Result<UpdateCheckResult, UpdateError> {
     let channel = channel_override.unwrap_or(cfg.channel);
     let repo = validate_github_repo(&cfg.repo)?;
-    let releases = fetch_github_releases(api_base, &repo, allow_loopback_http).await?;
-    let selected = select_latest_release(&releases, channel, platform);
+    let selected =
+        fetch_and_select_release(api_base, &repo, channel, platform, allow_loopback_http).await?;
     let current_ver = parse_semver(current_version);
 
     let Some(sel) = selected else {
@@ -489,6 +546,7 @@ async fn check_for_updates_with_base_url(
         )
     };
 
+    let release_url = sanitize_release_url(sel.release.html_url.as_deref(), &repo);
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
         channel,
@@ -498,7 +556,7 @@ async fn check_for_updates_with_base_url(
         latest_name: sel.release.name,
         is_prerelease: is_pre,
         published_at: sel.release.published_at,
-        release_url: sel.release.html_url,
+        release_url,
         release_notes: notes,
         asset_name: sel.asset.as_ref().map(|a| a.name.clone()),
         asset_size_bytes: sel.asset.as_ref().map(|a| a.size),
@@ -518,35 +576,49 @@ pub async fn apply_verified_update(
     running_jobs: usize,
 ) -> Result<UpdateApplyResult, UpdateError> {
     let platform = detect_platform_install_mode(config_path);
-    apply_verified_update_with_base_url(
+    apply_verified_update_with_options(
         cfg,
+        env!("CARGO_PKG_VERSION"),
         channel_override,
         expected_tag,
         running_jobs,
         platform,
         GITHUB_API_BASE_URL,
         false,
+        MAX_UPDATE_ASSET_BYTES,
     )
     .await
 }
 
-async fn apply_verified_update_with_base_url(
+#[allow(clippy::too_many_arguments)]
+async fn apply_verified_update_with_options(
     cfg: &DaemonConfig,
+    current_version: &str,
     channel_override: Option<UpdateChannel>,
     expected_tag: Option<&str>,
     running_jobs: usize,
     platform: TargetPlatform,
     api_base: &str,
     allow_loopback_http: bool,
+    max_asset_bytes: u64,
 ) -> Result<UpdateApplyResult, UpdateError> {
     if running_jobs > 0 {
         return Err(UpdateError::BackupInProgress(running_jobs));
     }
     let channel = channel_override.unwrap_or(cfg.updates.channel);
     let repo = validate_github_repo(&cfg.updates.repo)?;
-    let releases = fetch_github_releases(api_base, &repo, allow_loopback_http).await?;
-    let sel = select_latest_release(&releases, channel, platform)
+    let sel = fetch_and_select_release(api_base, &repo, channel, platform, allow_loopback_http)
+        .await?
         .ok_or_else(|| UpdateError::NoMatchingRelease(channel.as_str().to_string()))?;
+
+    if let Some(cur) = parse_semver(current_version)
+        && sel.version <= cur
+    {
+        return Err(UpdateError::NotNewer {
+            current: current_version.to_string(),
+            target: sel.release.tag_name,
+        });
+    }
 
     if let Some(exp) = expected_tag.map(str::trim).filter(|s| !s.is_empty())
         && !sel.release.tag_name.eq_ignore_ascii_case(exp)
@@ -564,14 +636,17 @@ async fn apply_verified_update_with_base_url(
         .sha256sums_asset
         .ok_or_else(|| UpdateError::MissingAsset(sel.release.tag_name.clone()))?;
 
-    if asset.size > MAX_UPDATE_ASSET_BYTES {
+    if asset.size > max_asset_bytes {
         return Err(UpdateError::AssetTooLarge(asset.size));
     }
 
     validate_download_url(&sums_asset.browser_download_url, allow_loopback_http)?;
     validate_download_url(&asset.browser_download_url, allow_loopback_http)?;
 
-    let client = build_http_client(DOWNLOAD_TIMEOUT_SECS)?;
+    let safe_tag = sanitize_identifier(&sel.release.tag_name);
+    let safe_asset_name = validate_asset_name(&asset.name)?;
+
+    let client = build_http_client(DOWNLOAD_TIMEOUT_SECS, allow_loopback_http)?;
     let sums_resp = client
         .get(&sums_asset.browser_download_url)
         .send()
@@ -583,22 +658,16 @@ async fn apply_verified_update_with_base_url(
             sums_resp.status()
         )));
     }
-    let sums_txt = sums_resp
-        .text()
-        .await
-        .map_err(|e| UpdateError::Http(format!("reading SHA256SUMS.txt failed: {e}")))?;
-
-    let safe_tag = sanitize_identifier(&sel.release.tag_name);
-    let safe_asset_name = Path::new(&asset.name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains(".."))
-        .ok_or_else(|| UpdateError::MissingAsset(asset.name.clone()))?;
+    let sums_bytes =
+        read_response_bytes_capped(sums_resp, MAX_SUMS_BYTES, "SHA256SUMS.txt").await?;
+    let sums_txt = String::from_utf8(sums_bytes)
+        .map_err(|e| UpdateError::Http(format!("SHA256SUMS.txt is not valid UTF-8: {e}")))?;
 
     let update_dir = cfg.data_dir.join("updates").join(&safe_tag);
-    std::fs::create_dir_all(&update_dir)?;
+    tokio::fs::create_dir_all(&update_dir).await?;
     let dest_path = update_dir.join(safe_asset_name);
     let tmp_path = update_dir.join(format!(".{safe_asset_name}.{}.part", OperationId::new()));
+    let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
 
     let asset_resp = client
         .get(&asset.browser_download_url)
@@ -611,29 +680,12 @@ async fn apply_verified_update_with_base_url(
             asset_resp.status()
         )));
     }
-    let bytes = asset_resp
-        .bytes()
-        .await
-        .map_err(|e| UpdateError::Http(format!("reading '{}' failed: {e}", asset.name)))?;
-    if bytes.len() as u64 > MAX_UPDATE_ASSET_BYTES {
-        return Err(UpdateError::AssetTooLarge(bytes.len() as u64));
-    }
 
-    std::fs::write(&tmp_path, &bytes)?;
-    let (actual_sha256, _) = match sha256_file(&tmp_path) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(UpdateError::Http(format!(
-                "hashing update asset failed: {e}"
-            )));
-        }
-    };
-    if let Err(err) = verify_sha256sums_entry(&sums_txt, safe_asset_name, &actual_sha256) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    let actual_sha256 =
+        download_asset_streaming(asset_resp, &tmp_path, max_asset_bytes, safe_asset_name).await?;
+    verify_sha256sums_entry(&sums_txt, safe_asset_name, &actual_sha256)?;
     atomic_replace_file(&tmp_path, &dest_path)?;
+    tmp_guard.disarm();
 
     let (installer_launched, next_step) =
         launch_or_describe_install(platform, &dest_path, &update_dir, !allow_loopback_http)?;
@@ -647,6 +699,115 @@ async fn apply_verified_update_with_base_url(
         installer_launched,
         next_step,
     })
+}
+
+struct TempPathGuard(Option<PathBuf>);
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, UpdateError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes
+    {
+        return Err(UpdateError::AssetTooLarge(len));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| UpdateError::Http(format!("reading '{label}' failed: {e}")))?
+    {
+        let next_len = (out.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > max_bytes {
+            return Err(UpdateError::AssetTooLarge(next_len));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn download_asset_streaming(
+    mut resp: reqwest::Response,
+    tmp_path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, UpdateError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes
+    {
+        return Err(UpdateError::AssetTooLarge(len));
+    }
+    #[cfg(unix)]
+    let mut file = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        opts.open(tmp_path).await?
+    };
+    #[cfg(not(unix))]
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)
+        .await?;
+
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| UpdateError::Http(format!("reading '{label}' failed: {e}")))?
+    {
+        written = written.saturating_add(chunk.len() as u64);
+        if written > max_bytes {
+            return Err(UpdateError::AssetTooLarge(written));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.sync_all().await?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn posix_shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_msiexec() -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    PathBuf::from(root).join("System32").join("msiexec.exe")
 }
 
 fn launch_or_describe_install(
@@ -664,20 +825,25 @@ fn launch_or_describe_install(
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
             {
-                let log_path = update_dir.join("msi-update.log");
-                std::process::Command::new("msiexec.exe")
+                let abs_asset = std::fs::canonicalize(asset_path)
+                    .map(|p| strip_verbatim_path(&p))
+                    .unwrap_or_else(|_| strip_verbatim_path(asset_path));
+                let abs_log = std::fs::canonicalize(update_dir)
+                    .map(|p| strip_verbatim_path(&p).join("msi-update.log"))
+                    .unwrap_or_else(|_| strip_verbatim_path(&update_dir.join("msi-update.log")));
+                std::process::Command::new(resolve_windows_msiexec())
                     .arg("/i")
-                    .arg(asset_path)
+                    .arg(&abs_asset)
                     .arg("/qn")
                     .arg("/norestart")
                     .arg("/l*v")
-                    .arg(&log_path)
+                    .arg(&abs_log)
                     .spawn()?;
                 return Ok((
                     true,
                     format!(
                         "Windows MSI upgrade launched in background (log: {}). The DB2WORM service will restart automatically in ~15 seconds — reload this page shortly.",
-                        log_path.display()
+                        abs_log.display()
                     ),
                 ));
             }
@@ -697,15 +863,37 @@ fn launch_or_describe_install(
                 asset_path.display()
             ),
         )),
-        TargetPlatform::LinuxTarGz => Ok((
-            false,
-            format!(
-                "Verified Linux archive saved at '{}'. Apply as root: mkdir -p /tmp/db2worm-upd && tar -xzf '{}' -C /tmp/db2worm-upd && sudo /tmp/db2worm-upd/install.sh",
-                asset_path.display(),
-                asset_path.display()
-            ),
-        )),
+        TargetPlatform::LinuxTarGz => {
+            let quoted = posix_shell_single_quote(&asset_path.display().to_string());
+            Ok((
+                false,
+                format!(
+                    "Verified Linux archive saved at '{}'. Apply as root: d=$(mktemp -d) && tar -xzf {quoted} -C \"$d\" && sudo \"$d/install.sh\"; rm -rf \"$d\"",
+                    asset_path.display()
+                ),
+            ))
+        }
     }
+}
+
+async fn fetch_and_select_release(
+    api_base: &str,
+    repo: &str,
+    channel: UpdateChannel,
+    platform: TargetPlatform,
+    allow_loopback_http: bool,
+) -> Result<Option<SelectedRelease>, UpdateError> {
+    let releases = fetch_github_releases(api_base, repo, allow_loopback_http).await?;
+    if let Some(sel) = select_latest_release(&releases, channel, platform) {
+        return Ok(Some(sel));
+    }
+    if channel == UpdateChannel::Stable
+        && let Some(latest) =
+            fetch_github_latest_release(api_base, repo, allow_loopback_http).await?
+    {
+        return Ok(select_latest_release(&[latest], channel, platform));
+    }
+    Ok(None)
 }
 
 async fn fetch_github_releases(
@@ -714,11 +902,11 @@ async fn fetch_github_releases(
     allow_loopback_http: bool,
 ) -> Result<Vec<GitHubRelease>, UpdateError> {
     let url = format!(
-        "{}/repos/{repo}/releases?per_page=25",
+        "{}/repos/{repo}/releases?per_page=100",
         api_base.trim_end_matches('/')
     );
     validate_download_url(&url, allow_loopback_http)?;
-    let client = build_http_client(HTTP_TIMEOUT_SECS)?;
+    let client = build_http_client(HTTP_TIMEOUT_SECS, allow_loopback_http)?;
     let resp = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -731,14 +919,60 @@ async fn fetch_github_releases(
             resp.status()
         )));
     }
-    resp.json::<Vec<GitHubRelease>>()
-        .await
+    let body = read_response_bytes_capped(resp, MAX_RELEASES_JSON_BYTES, "releases.json").await?;
+    serde_json::from_slice::<Vec<GitHubRelease>>(&body)
         .map_err(|e| UpdateError::Http(format!("invalid GitHub Releases JSON: {e}")))
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, UpdateError> {
+async fn fetch_github_latest_release(
+    api_base: &str,
+    repo: &str,
+    allow_loopback_http: bool,
+) -> Result<Option<GitHubRelease>, UpdateError> {
+    let url = format!(
+        "{}/repos/{repo}/releases/latest",
+        api_base.trim_end_matches('/')
+    );
+    validate_download_url(&url, allow_loopback_http)?;
+    let client = build_http_client(HTTP_TIMEOUT_SECS, allow_loopback_http)?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| UpdateError::Http(format!("GitHub latest release API unreachable: {e}")))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(UpdateError::Http(format!(
+            "GitHub latest release API returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let body =
+        read_response_bytes_capped(resp, MAX_RELEASES_JSON_BYTES, "latest-release.json").await?;
+    let rel = serde_json::from_slice::<GitHubRelease>(&body)
+        .map_err(|e| UpdateError::Http(format!("invalid GitHub latest release JSON: {e}")))?;
+    Ok(Some(rel))
+}
+
+fn build_http_client(
+    timeout_secs: u64,
+    allow_loopback_http: bool,
+) -> Result<reqwest::Client, UpdateError> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error("too many HTTP redirects");
+        }
+        if let Err(err) = validate_download_url(attempt.url().as_str(), allow_loopback_http) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(policy)
         .user_agent(format!("DB2WORM/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| UpdateError::Http(format!("HTTP client init failed: {e}")))
@@ -759,8 +993,8 @@ fn truncate_notes(raw: &str) -> String {
 mod tests {
     use super::*;
     use axum::Router;
+    use axum::response::Redirect;
     use axum::routing::get;
-    use sha2::{Digest, Sha256};
 
     #[test]
     fn semver_parsing_and_ordering_matches_semver_2() {
@@ -792,6 +1026,8 @@ mod tests {
         assert!(parse_semver("1.0").is_none());
         assert!(parse_semver("1.0.0.1").is_none());
         assert!(parse_semver("v1.0.0-").is_none());
+        assert!(parse_semver("v1.0.0-rc..1").is_none());
+        assert!(parse_semver("v1.0.0-.1").is_none());
     }
 
     #[test]
@@ -813,12 +1049,45 @@ mod tests {
         );
         assert!(validate_download_url("http://github.com/file.msi", false).is_err());
         assert!(validate_download_url("https://evil.example.com/file.msi", false).is_err());
+        assert!(validate_download_url("https://user:pass@github.com/file.msi", false).is_err());
         assert!(validate_download_url("data:text/plain,hello", false).is_err());
         assert!(validate_download_url("not-a-url", false).is_err());
         assert!(validate_download_url("http://127.0.0.1:9999/test", true).is_ok());
 
+        assert_eq!(
+            validate_asset_name("db2worm-v1.0.0-linux-x64.tar.gz").expect("valid asset"),
+            "db2worm-v1.0.0-linux-x64.tar.gz"
+        );
+        assert!(validate_asset_name("").is_err());
+        assert!(validate_asset_name(".hidden.msi").is_err());
+        assert!(validate_asset_name("a..b.msi").is_err());
+        assert!(validate_asset_name("bad'name.tar.gz").is_err());
+        assert!(validate_asset_name("bad name.tar.gz").is_err());
+
+        assert_eq!(
+            sanitize_release_url(
+                Some("https://github.com/Puma7/DB2WORM/releases/tag/v1.0.0"),
+                "Puma7/DB2WORM"
+            )
+            .as_deref(),
+            Some("https://github.com/Puma7/DB2WORM/releases/tag/v1.0.0")
+        );
+        assert!(sanitize_release_url(Some("javascript:alert(1)"), "Puma7/DB2WORM").is_none());
+        assert!(
+            sanitize_release_url(
+                Some("https://github.com/Other/Repo/releases/tag/v1.0.0"),
+                "Puma7/DB2WORM"
+            )
+            .is_none()
+        );
+        assert!(
+            sanitize_release_url(Some("https://evil.example/Puma7/DB2WORM"), "Puma7/DB2WORM")
+                .is_none()
+        );
+
         let hash = "a".repeat(64);
-        let sums = format!("# comment\n{hash}  ./db2worm-v1.0.0-linux-x64.tar.gz\n");
+        // Single-token header line must be skipped, not abort scanning.
+        let sums = format!("# comment\nSHA256SUMS\n{hash}  ./db2worm-v1.0.0-linux-x64.tar.gz\n");
         assert!(
             verify_sha256sums_entry(
                 &sums,
@@ -832,6 +1101,22 @@ mod tests {
                 .is_err()
         );
         assert!(verify_sha256sums_entry(&sums, "other.msi", &hash).is_err());
+
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\C:\ProgramData\DB2WORM\up.msi")),
+            PathBuf::from(r"C:\ProgramData\DB2WORM\up.msi")
+        );
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\UNC\nas\share\up.msi")),
+            PathBuf::from(r"\\nas\share\up.msi")
+        );
+        assert!(
+            resolve_windows_msiexec()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("msiexec.exe")
+        );
+        assert_eq!(posix_shell_single_quote("a'b"), "'a'\"'\"'b'");
 
         let long = "x".repeat(MAX_RELEASE_NOTES_CHARS + 50);
         let trunc = truncate_notes(&long);
@@ -1202,6 +1487,89 @@ mod tests {
             .route(
                 "/dl/SHA256SUMS_BAD.txt",
                 get(move || async move { bad_sums.clone() }),
+            )
+            .route(
+                "/repos/Puma7/LATEST_FALLBACK/releases",
+                get({
+                    let body = rel_json.clone();
+                    move || async move { body.clone() }
+                }),
+            )
+            .route(
+                "/repos/Puma7/LATEST_FALLBACK/releases/latest",
+                get(|| async {
+                    serde_json::json!({
+                        "tag_name": "v0.9.9",
+                        "name": "DB2WORM v0.9.9",
+                        "prerelease": false,
+                        "draft": false,
+                        "html_url": "https://github.com/Puma7/LATEST_FALLBACK/releases/tag/v0.9.9",
+                        "assets": []
+                    })
+                    .to_string()
+                }),
+            )
+            .route(
+                "/repos/Puma7/REDIR_EVIL/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [
+                                    {
+                                        "name": "db2worm-v2.0.0-linux-x64.tar.gz",
+                                        "browser_download_url": format!("{b}/dl/evil-redirect"),
+                                        "size": 100
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
+                                        "size": 100
+                                    }
+                                ]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/dl/evil-redirect",
+                get(|| async { Redirect::temporary("https://evil.example.com/payload.tar.gz") }),
+            )
+            .route(
+                "/repos/Puma7/STREAM_OVERFLOW/releases",
+                get({
+                    let b = base.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            serde_json::json!([{
+                                "tag_name": "v2.0.0",
+                                "prerelease": false,
+                                "draft": false,
+                                "assets": [
+                                    {
+                                        "name": "db2worm-v2.0.0-linux-x64.tar.gz",
+                                        "browser_download_url": format!("{b}/dl/linux.tar.gz"),
+                                        "size": 5
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{b}/dl/SHA256SUMS.txt"),
+                                        "size": 100
+                                    }
+                                ]
+                            }])
+                            .to_string()
+                        }
+                    }
+                }),
             );
 
         let srv = tokio::spawn(async move {
@@ -1210,7 +1578,7 @@ mod tests {
 
         let ucfg = UpdateConfig::default();
 
-        // 1. Stable channel sees no stable release yet (only rc.9 exists).
+        // 1. Stable channel sees no stable release yet (only rc.9 exists, /releases/latest 404s).
         let stable_res = check_for_updates_with_base_url(
             &ucfg,
             "1.0.0-rc.7",
@@ -1223,6 +1591,24 @@ mod tests {
         .expect("stable check");
         assert!(!stable_res.update_available);
         assert!(stable_res.latest_tag.is_none());
+
+        // 1b. Stable channel falls back to /releases/latest when /releases only holds prereleases.
+        let latest_fb_cfg = UpdateConfig {
+            channel: UpdateChannel::Stable,
+            repo: "Puma7/LATEST_FALLBACK".to_string(),
+        };
+        let fb_res = check_for_updates_with_base_url(
+            &latest_fb_cfg,
+            "0.9.0",
+            Some(UpdateChannel::Stable),
+            TargetPlatform::LinuxTarGz,
+            &base,
+            true,
+        )
+        .await
+        .expect("stable latest fallback");
+        assert!(fb_res.update_available);
+        assert_eq!(fb_res.latest_tag.as_deref(), Some("v0.9.9"));
 
         // 2. Prerelease channel detects v1.0.0-rc.9 > 1.0.0-rc.7.
         let rc_res = check_for_updates_with_base_url(
@@ -1259,27 +1645,46 @@ mod tests {
             ..Default::default()
         };
         cfg.updates.channel = UpdateChannel::Prerelease;
-        let busy = apply_verified_update_with_base_url(
+        let busy = apply_verified_update_with_options(
             &cfg,
+            "1.0.0-rc.7",
             None,
             Some("v1.0.0-rc.9"),
             1,
             TargetPlatform::LinuxTarGz,
             &base,
             true,
+            MAX_UPDATE_ASSET_BYTES,
         )
         .await;
         assert!(matches!(busy, Err(UpdateError::BackupInProgress(1))));
 
-        // 5. Tag mismatch rejected.
-        let mismatch = apply_verified_update_with_base_url(
+        // 4b. Downgrade / same-version apply is rejected.
+        let downgrade = apply_verified_update_with_options(
             &cfg,
+            "1.0.0-rc.9",
+            Some(UpdateChannel::Prerelease),
+            Some("v1.0.0-rc.9"),
+            0,
+            TargetPlatform::LinuxTarGz,
+            &base,
+            true,
+            MAX_UPDATE_ASSET_BYTES,
+        )
+        .await;
+        assert!(matches!(downgrade, Err(UpdateError::NotNewer { .. })));
+
+        // 5. Tag mismatch rejected.
+        let mismatch = apply_verified_update_with_options(
+            &cfg,
+            "1.0.0-rc.7",
             None,
             Some("v9.9.9"),
             0,
             TargetPlatform::LinuxTarGz,
             &base,
             true,
+            MAX_UPDATE_ASSET_BYTES,
         )
         .await;
         assert!(matches!(mismatch, Err(UpdateError::TagMismatch { .. })));
@@ -1290,46 +1695,92 @@ mod tests {
             TargetPlatform::WindowsMsi,
             TargetPlatform::WindowsPortable,
         ] {
-            let applied = apply_verified_update_with_base_url(
+            let applied = apply_verified_update_with_options(
                 &cfg,
+                "1.0.0-rc.7",
                 Some(UpdateChannel::Prerelease),
                 Some("v1.0.0-rc.9"),
                 0,
                 platform,
                 &base,
                 true,
+                MAX_UPDATE_ASSET_BYTES,
             )
             .await
             .expect("verified apply");
             assert!(applied.verified);
             assert_eq!(applied.sha256, good_sha);
             assert!(Path::new(&applied.downloaded_path).exists());
+            if platform == TargetPlatform::LinuxTarGz {
+                assert!(applied.next_step.contains("mktemp -d"));
+                assert!(!applied.next_step.contains("/tmp/db2worm-upd"));
+            }
         }
+
+        // 6b. Streaming size cap rejects oversized payload mid-stream and cleans temp file.
+        cfg.updates.repo = "Puma7/STREAM_OVERFLOW".to_string();
+        let too_large_stream = apply_verified_update_with_options(
+            &cfg,
+            "1.0.0-rc.7",
+            Some(UpdateChannel::Stable),
+            Some("v2.0.0"),
+            0,
+            TargetPlatform::LinuxTarGz,
+            &base,
+            true,
+            16,
+        )
+        .await;
+        assert!(matches!(
+            too_large_stream,
+            Err(UpdateError::AssetTooLarge(_))
+        ));
+        cfg.updates.repo = "Puma7/DB2WORM".to_string();
+
+        // 6c. HTTP redirect to an untrusted host is blocked by the custom redirect policy.
+        cfg.updates.repo = "Puma7/REDIR_EVIL".to_string();
+        let redir = apply_verified_update_with_options(
+            &cfg,
+            "1.0.0-rc.7",
+            Some(UpdateChannel::Stable),
+            None,
+            0,
+            TargetPlatform::LinuxTarGz,
+            &base,
+            true,
+            MAX_UPDATE_ASSET_BYTES,
+        )
+        .await;
+        assert!(matches!(redir, Err(UpdateError::Http(_))));
 
         // 7. Bad SHA-256 deletes temporary file and fails cleanly.
         cfg.updates.repo = "Puma7/BADSHA".to_string();
-        let bad = apply_verified_update_with_base_url(
+        let bad = apply_verified_update_with_options(
             &cfg,
+            "1.0.0-rc.7",
             Some(UpdateChannel::Prerelease),
             None,
             0,
             TargetPlatform::LinuxTarGz,
             &base,
             true,
+            MAX_UPDATE_ASSET_BYTES,
         )
         .await;
         assert!(matches!(bad, Err(UpdateError::ChecksumMismatch { .. })));
 
         // 8. Empty releases returns NoMatchingRelease on apply.
         cfg.updates.repo = "Puma7/EMPTY".to_string();
-        let none = apply_verified_update_with_base_url(
+        let none = apply_verified_update_with_options(
             &cfg,
+            "1.0.0-rc.7",
             Some(UpdateChannel::Prerelease),
             None,
             0,
             TargetPlatform::LinuxTarGz,
             &base,
             true,
+            MAX_UPDATE_ASSET_BYTES,
         )
         .await;
         assert!(matches!(none, Err(UpdateError::NoMatchingRelease(_))));
@@ -1373,14 +1824,16 @@ mod tests {
             ("Puma7/DL500", "http"),
         ] {
             cfg.updates.repo = repo.to_string();
-            let res = apply_verified_update_with_base_url(
+            let res = apply_verified_update_with_options(
                 &cfg,
+                "1.0.0-rc.7",
                 Some(UpdateChannel::Stable),
                 None,
                 0,
                 TargetPlatform::LinuxTarGz,
                 &base,
                 true,
+                MAX_UPDATE_ASSET_BYTES,
             )
             .await;
             match expect_kind {

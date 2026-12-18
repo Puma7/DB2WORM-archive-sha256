@@ -1,11 +1,14 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chrono::Utc;
 
 pub const WINDOWS_SERVICE_NAME: &str = "DB2WORM";
 /// Rotate `db2worm-service.log` once it reaches 5 MiB, keeping one `.log.old` archive (#102).
 pub const MAX_SERVICE_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+static SERVICE_LOG_STATE: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
 
 /// Maps daemon startup/runtime error messages to meaningful Win32 exit codes so Windows SCM
 /// and Event Viewer show the real failure class instead of misleading `ServiceSpecific(1)`
@@ -20,7 +23,6 @@ pub fn classify_service_error_win32(err_msg: &str) -> u32 {
         || lower.contains("address already in use")
         || lower.contains("addrinuse")
         || lower.contains("only one usage of each socket address")
-        || lower.contains("failed to bind web ui")
     {
         // WSAEADDRINUSE
         10_048
@@ -29,8 +31,11 @@ pub fn classify_service_error_win32(err_msg: &str) -> u32 {
         || lower.contains("permission denied")
         || lower.contains("refusing to bind")
     {
-        // ERROR_ACCESS_DENIED
+        // ERROR_ACCESS_DENIED (must precede generic `failed to bind web ui`, #125)
         5
+    } else if lower.contains("failed to bind web ui") {
+        // WSAEADDRINUSE fallback for generic bind failure
+        10_048
     } else if lower.contains("invalid toml")
         || lower.contains("configuration validation failed")
         || lower.contains("toml parse error")
@@ -55,8 +60,17 @@ pub fn service_log_path_for_config(config_path: &Path) -> PathBuf {
         )
 }
 
-/// Rotates `log_path` to `<log_path>.old` when its byte length reaches `max_bytes` (#102).
+/// Rotates `log_path` to `<log_path>.old` when its byte length reaches `max_bytes` (#102, #125).
 pub fn rotate_service_log_if_needed(log_path: &Path, max_bytes: u64) {
+    let mut guard = SERVICE_LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    rotate_service_log_locked(&mut guard, log_path, max_bytes);
+}
+
+fn rotate_service_log_locked(
+    state: &mut Option<(PathBuf, std::fs::File)>,
+    log_path: &Path,
+    max_bytes: u64,
+) {
     if max_bytes == 0 {
         return;
     }
@@ -66,42 +80,62 @@ pub fn rotate_service_log_if_needed(log_path: &Path, max_bytes: u64) {
     if meta.len() < max_bytes {
         return;
     }
+    // Release any open cached handle to `log_path` before renaming on Windows (#125).
+    if state.as_ref().is_some_and(|(p, _)| p == log_path) {
+        *state = None;
+    }
     let mut old_name = log_path.as_os_str().to_os_string();
     old_name.push(".old");
     let old_path = PathBuf::from(old_name);
-    let _ = std::fs::remove_file(&old_path);
-    let _ = std::fs::rename(log_path, &old_path);
+    let _ = db2worm_core::atomic_replace_file(log_path, &old_path);
 }
 
-fn open_service_log_append(config_path: &Path) -> Option<std::fs::File> {
+fn write_service_log_bytes(config_path: &Path, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut state = SERVICE_LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
     let primary = service_log_path_for_config(config_path);
-    if let Some(parent) = primary.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    rotate_service_log_locked(&mut state, &primary, MAX_SERVICE_LOG_BYTES);
+
+    // Reuse cached file handle when it points to the active primary log and still exists on disk.
+    let need_reopen = match state.as_ref() {
+        Some((cached_path, _)) => cached_path != &primary || !primary.exists(),
+        None => true,
+    };
+    if need_reopen {
+        *state = None;
+        if let Some(parent) = primary.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&primary)
+        {
+            *state = Some((primary, f));
+        } else {
+            let fallback = std::env::temp_dir().join("db2worm-service.log");
+            rotate_service_log_locked(&mut state, &fallback, MAX_SERVICE_LOG_BYTES);
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&fallback)
+            {
+                *state = Some((fallback, f));
+            }
+        }
     }
-    rotate_service_log_if_needed(&primary, MAX_SERVICE_LOG_BYTES);
-    if let Ok(f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&primary)
-    {
-        return Some(f);
+    if let Some((_, ref mut f)) = *state {
+        let _ = f.write_all(bytes);
     }
-    let fallback = std::env::temp_dir().join("db2worm-service.log");
-    rotate_service_log_if_needed(&fallback, MAX_SERVICE_LOG_BYTES);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(fallback)
-        .ok()
 }
 
 /// Appends a timestamped diagnostic line to `<config_dir>/db2worm-service.log` (rotating at 5 MiB, #102).
 pub fn append_service_log(config_path: &Path, level: &str, message: &str) {
     let ts = Utc::now().to_rfc3339();
     let line = format!("{ts} [{level}] {message}\n");
-    if let Some(mut f) = open_service_log_append(config_path) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    write_service_log_bytes(config_path, line.as_bytes());
 }
 
 /// `tracing_subscriber` writer that routes runtime logs into the rotating Windows Service log file
@@ -118,23 +152,22 @@ impl ServiceLogMakeWriter {
     }
 }
 
-pub struct ServiceLogGuard(Option<std::fs::File>);
+pub struct ServiceLogGuard {
+    config_path: PathBuf,
+}
 
 impl Write for ServiceLogGuard {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(ref mut f) = self.0 {
-            f.write(buf)
-        } else {
-            Ok(buf.len())
-        }
+        write_service_log_bytes(&self.config_path, buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(ref mut f) = self.0 {
-            f.flush()
-        } else {
-            Ok(())
+        let mut state = SERVICE_LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, ref mut f)) = *state {
+            let _ = f.flush();
         }
+        Ok(())
     }
 }
 
@@ -142,11 +175,26 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ServiceLogMakeWriter {
     type Writer = ServiceLogGuard;
 
     fn make_writer(&'a self) -> Self::Writer {
-        ServiceLogGuard(open_service_log_append(&self.config_path))
+        ServiceLogGuard {
+            config_path: self.config_path.clone(),
+        }
     }
 }
 
-/// Generates a hardened Linux `systemd` service unit file for `db2wormd` (#23, #62).
+fn quote_systemd_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace(['\r', '\n'], "");
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$'))
+    {
+        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        raw
+    }
+}
+
+/// Generates a hardened Linux `systemd` service unit file for `db2wormd` (#23, #62, #125).
 /// Places both `data_dir` and the configuration directory inside `ReadWritePaths`, runs as the
 /// dedicated non-root `db2worm` account, sets `WorkingDirectory`, loads optional secrets via
 /// `EnvironmentFile=-/etc/db2worm/db2worm.env`, and allows graceful drain (`TimeoutStopSec=120`).
@@ -181,10 +229,10 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 "#,
-        bin = binary_path.display(),
-        cfg = config_path.display(),
-        data = data_dir.display(),
-        cfg_dir = cfg_dir.display(),
+        bin = quote_systemd_path(binary_path),
+        cfg = quote_systemd_path(config_path),
+        data = quote_systemd_path(data_dir),
+        cfg_dir = quote_systemd_path(cfg_dir),
     )
 }
 
@@ -270,7 +318,9 @@ mod windows_scm {
         let stop_status_handle: std::sync::Arc<
             std::sync::Mutex<Option<service_control_handler::ServiceStatusHandle>>,
         > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stopped_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_handle_cb = std::sync::Arc::clone(&stop_status_handle);
+        let stopped_cb = std::sync::Arc::clone(&stopped_flag);
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
             match control_event {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
@@ -279,7 +329,7 @@ mod windows_scm {
                         "INFO",
                         "SCM stop/shutdown signal received; reporting StopPending (35s drain hint)",
                     );
-                    // Report StopPending immediately so SCM grants time for in-flight job drain (#102).
+                    // Report StopPending immediately & pulse periodic checkpoints until Stopped (#102, #125).
                     if let Ok(guard) = stop_handle_cb.lock()
                         && let Some(handle) = *guard
                     {
@@ -292,6 +342,30 @@ mod windows_scm {
                             wait_hint: Duration::from_secs(35),
                             process_id: None,
                         });
+                        let hb_stopped = std::sync::Arc::clone(&stopped_cb);
+                        let _ = std::thread::Builder::new()
+                            .name("scm-stop-checkpoint".to_string())
+                            .spawn(move || {
+                                let mut checkpoint = 2u32;
+                                while !hb_stopped.load(std::sync::atomic::Ordering::SeqCst)
+                                    && checkpoint <= 10
+                                {
+                                    std::thread::sleep(Duration::from_secs(5));
+                                    if hb_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    let _ = handle.set_service_status(ServiceStatus {
+                                        service_type: ServiceType::OWN_PROCESS,
+                                        current_state: ServiceState::StopPending,
+                                        controls_accepted: ServiceControlAccept::empty(),
+                                        exit_code: ServiceExitCode::Win32(0),
+                                        checkpoint,
+                                        wait_hint: Duration::from_secs(15),
+                                        process_id: None,
+                                    });
+                                    checkpoint += 1;
+                                }
+                            });
                     }
                     let _ = shutdown_tx.send(true);
                     ServiceControlHandlerResult::NoError
@@ -342,15 +416,21 @@ mod windows_scm {
                             &format!("Windows service entered Running state (op={op_id})"),
                         );
                     });
-                    runtime.block_on(crate::run_daemon_server_with_ready(
+                    let res = runtime.block_on(crate::run_daemon_server_with_ready(
                         cfg_path.clone(),
                         op_id,
                         shutdown_rx,
                         Some(on_ready),
-                    ))
+                    ));
+                    // Never block indefinitely in Runtime::drop on stuck blocking threads before
+                    // reporting ServiceState::Stopped to Windows SCM (#125).
+                    runtime.shutdown_timeout(Duration::from_secs(5));
+                    res
                 }
                 Err(err) => Err(Box::new(err)),
             };
+
+        stopped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let exit_code = match &run_result {
             Ok(()) => {
@@ -419,6 +499,10 @@ mod tests {
                 "Refusing to bind Web UI on non-loopback address '0.0.0.0:8742' without DB2WORM_ADMIN_TOKEN set.",
                 5,
             ),
+            (
+                "Failed to bind Web UI on '127.0.0.1:80': Permission denied (os error 13)",
+                5,
+            ),
             ("Access is denied while opening catalog.db", 5),
             (
                 "Invalid TOML configuration: unknown field `webhook_url`",
@@ -478,6 +562,17 @@ mod tests {
                 .unwrap()
                 .contains("traced-service-line")
         );
+
+        let spaced_unit = render_systemd_unit(
+            Path::new("/opt/my tools/db2wormd"),
+            Path::new("/etc/my db2worm/db2worm.toml"),
+            Path::new("/var/lib/my backups"),
+        );
+        assert!(spaced_unit.contains("WorkingDirectory=\"/var/lib/my backups\""));
+        assert!(spaced_unit.contains(
+            "ExecStart=\"/opt/my tools/db2wormd\" serve --config \"/etc/my db2worm/db2worm.toml\""
+        ));
+        assert!(spaced_unit.contains("ReadWritePaths=\"/var/lib/my backups\" \"/etc/my db2worm\""));
     }
 
     #[tokio::test]

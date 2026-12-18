@@ -59,7 +59,7 @@ if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
     "${SERVICE_USER}"
 fi
 
-# 2. Check if daemon is already running and wait for in-flight backups before upgrading (#75)
+# 2. Check if daemon is already running and wait for in-flight backups before upgrading (#75, #125)
 WAS_ACTIVE=0
 if systemctl is-active --quiet db2worm.service 2>/dev/null; then
   WAS_ACTIVE=1
@@ -67,18 +67,26 @@ if systemctl is-active --quiet db2worm.service 2>/dev/null; then
     WAITED=0
     while true; do
       HEALTH_JSON="$(curl -fsS --max-time 3 "${HEALTH_URL}" 2>/dev/null || true)"
-      if [[ -z "${HEALTH_JSON}" ]] || [[ "${HEALTH_JSON}" == *'"running_jobs":0'* ]]; then
+      if [[ -n "${HEALTH_JSON}" ]] && [[ "${HEALTH_JSON}" == *'"running_jobs":0'* ]]; then
         break
       fi
       if [[ "${FORCE_RESTART}" -eq 1 ]]; then
-        echo "WARNING: --force set; proceeding with upgrade despite active backup job(s)." >&2
+        echo "WARNING: --force set; proceeding with upgrade despite active or unresponsive /health." >&2
         break
       fi
       if [[ "${WAITED}" -ge 120 ]]; then
-        echo "ERROR: Active backup job(s) still running after 120s. Aborting upgrade to avoid interrupting backup (pass --force to override)." >&2
+        if [[ -z "${HEALTH_JSON}" ]]; then
+          echo "ERROR: ${HEALTH_URL} remained unreachable for 120s while db2worm.service is active. Aborting upgrade (pass --force to override)." >&2
+        else
+          echo "ERROR: Active backup job(s) still running after 120s. Aborting upgrade to avoid interrupting backup (pass --force to override)." >&2
+        fi
         exit 1
       fi
-      echo "Waiting for active DB2WORM backup job(s) to finish before upgrade (${WAITED}s/120s)..."
+      if [[ -z "${HEALTH_JSON}" ]]; then
+        echo "Waiting for ${HEALTH_URL} to respond cleanly before upgrade (${WAITED}s/120s)..."
+      else
+        echo "Waiting for active DB2WORM backup job(s) to finish before upgrade (${WAITED}s/120s)..."
+      fi
       sleep 5
       WAITED=$((WAITED + 5))
     done
@@ -94,9 +102,13 @@ if [[ -f "${SCRIPT_DIR}/7zz" ]]; then
   install -m 0755 "${SCRIPT_DIR}/7zz" "${BIN_DIR}/7zz"
 fi
 
-# 4. Provision state & config directories owned by `db2worm` so ProtectSystem=strict works cleanly (#23)
-install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${ETC_DIR}"
-install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${DATA_DIR}"
+# 4. Provision state & config directories on fresh installs without clobbering custom admin ACLs/ownership on upgrades (#23, #125)
+if [[ ! -d "${ETC_DIR}" ]]; then
+  install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${ETC_DIR}"
+fi
+if [[ ! -d "${DATA_DIR}" ]]; then
+  install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" "${DATA_DIR}"
+fi
 install -d -m 0755 "${DROPIN_DIR}"
 
 if [[ ! -f "${ETC_DIR}/db2worm.env" ]]; then
@@ -121,15 +133,23 @@ if [[ ! -f "${ETC_DIR}/db2worm.toml" ]]; then
   chmod 0600 "${ETC_DIR}/db2worm.toml"
 fi
 
-# 5. Install base systemd unit (put local administrator edits in /etc/systemd/system/db2worm.service.d/override.conf)
+# 5. Install base systemd unit atomically (put local administrator edits in /etc/systemd/system/db2worm.service.d/override.conf)
 if [[ -f "${UNIT_PATH}" ]]; then
   cp -f "${UNIT_PATH}" "${UNIT_PATH}.prev"
 fi
+UNIT_TMP="$(mktemp "${UNIT_PATH}.XXXXXX")"
 "${BIN_DIR}/db2wormd" print-systemd \
   --binary "${BIN_DIR}/db2wormd" \
   --config "${ETC_DIR}/db2worm.toml" \
   --data-dir "${DATA_DIR}" \
-  > "${UNIT_PATH}"
+  > "${UNIT_TMP}"
+if [[ ! -s "${UNIT_TMP}" ]]; then
+  rm -f "${UNIT_TMP}"
+  echo "ERROR: print-systemd produced an empty unit file; aborting upgrade." >&2
+  exit 1
+fi
+chmod 0644 "${UNIT_TMP}"
+mv -f "${UNIT_TMP}" "${UNIT_PATH}"
 
 systemctl daemon-reload
 systemctl enable db2worm.service

@@ -67,7 +67,22 @@ jobs:
             Copy-Item $szDll "$dir\7z.dll"
           }
           # MSI gets machine-wide starter config anchored to C:\ProgramData\DB2WORM\data (NEVER in portable ZIP!)
-          .\target\release\db2wormd.exe init-config --output dist-win\db2worm.toml --data-dir "C:\ProgramData\DB2WORM\data"
+          # Use a neutral default server_name so the ephemeral GitHub runner hostname is never baked into the MSI (#125).
+          $prevComputer = $env:COMPUTERNAME
+          $env:COMPUTERNAME = "DB2WORM-Server"
+          try {
+            .\target\release\db2wormd.exe init-config --force --output dist-win\db2worm.toml --data-dir "C:\ProgramData\DB2WORM\data"
+          } finally {
+            $env:COMPUTERNAME = $prevComputer
+          }
+          # Verify embedded Win32 PE FileVersion so MSI MajorUpgrade (afterInstallExecute) always updates executables (#125).
+          foreach ($exe in @("db2wormd.exe", "db2worm-restore.exe", "db2worm-watch.exe")) {
+            $fv = (Get-Item "dist-win\$exe").VersionInfo.FileVersion
+            if ([string]::IsNullOrWhiteSpace($fv)) {
+              throw "Missing embedded PE FileVersion on dist-win\$exe"
+            }
+            Write-Host "Verified PE FileVersion on ${exe}: $fv"
+          }
           # Portable ZIP gets 1-click desktop launcher without pre-baked ProgramData db2worm.toml
           Copy-Item packaging\windows\Start-DB2WORM.cmd dist-zip\
 
@@ -77,7 +92,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
-          if ($tag -notmatch '^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(?:rc|beta|alpha)\.?([0-9]+))?$') {
+          if ($tag -notmatch '^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(alpha|beta|rc)\.?([0-9]+))?$') {
             throw "Invalid release tag format: '$tag'"
           }
           $tagVersion = $tag -replace '^v', ''
@@ -88,26 +103,29 @@ jobs:
               throw "Cargo.toml workspace version '$workspaceVersion' does not match release tag '$tagVersion' (#100)"
             }
           }
-          # Encode strictly monotonic 3-part MSI ProductVersion for pre-releases (#100):
-          # e.g. v1.0.0-rc.7 -> 0.99.7 (< 1.0.0), v1.2.0-rc.3 -> 1.1.903 (< 1.2.0).
-          $null = $tag -match '^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(?:rc|beta|alpha)\.?([0-9]+))?$'
+          # Encode strictly monotonic 3-part MSI ProductVersion (matching PE build.rs, #100, #125):
+          # patch*1000 + {alpha:100, beta:200, rc:300} + pre (0..99), or patch*1000 + 999 for stable.
+          # Examples: v1.0.0-alpha.1 -> 1.0.101, v1.0.0-beta.1 -> 1.0.201, v1.0.0-rc.8 -> 1.0.308 (> 0.99.7),
+          # v1.0.0 -> 1.0.999, v1.0.1-rc.1 -> 1.0.1301, v1.0.1 -> 1.0.1999.
+          $null = $tag -match '^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(alpha|beta|rc)\.?([0-9]+))?$'
           $maj = [int]$Matches[1]
           $min = [int]$Matches[2]
           $pat = [int]$Matches[3]
-          $pre = if ($Matches[4]) { [int]$Matches[4] } else { -1 }
-          if ($pre -ge 0) {
-            if ($min -eq 0 -and $pat -eq 0 -and $maj -gt 0) {
-              $msiVer = "$($maj - 1).99.$pre"
-            } elseif ($pat -eq 0 -and $min -gt 0) {
-              $msiVer = "$maj.$($min - 1).$(900 + $pre)"
-            } elseif ($pat -gt 0) {
-              $msiVer = "$maj.$min.$($pat - 1)"
-            } else {
-              $msiVer = "0.0.$pre"
-            }
-          } else {
-            $msiVer = "$maj.$min.$pat"
+          $stage = $Matches[4]
+          $pre = if ($Matches[5]) { [int]$Matches[5] } else { -1 }
+          if ($pre -gt 99) {
+            throw "Pre-release number '$pre' exceeds monotonic MSI cap (0..=99)"
           }
+          $build = if ($stage) {
+            $offset = switch ($stage) { "alpha" { 100 } "beta" { 200 } "rc" { 300 } default { 0 } }
+            $pat * 1000 + $offset + $pre
+          } else {
+            $pat * 1000 + 999
+          }
+          if ($build -gt 65535) {
+            throw "Encoded MSI build number '$build' exceeds Windows Installer limit (65535)"
+          }
+          $msiVer = "$maj.$min.$build"
           Write-Host "Release tag '$tag' -> MSI ProductVersion '$msiVer'"
           dotnet tool update --global wix --version 4.0.5
           wix extension add -g WixToolset.Util.wixext/4.0.5
@@ -159,7 +177,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then TAG="${INPUT_TAG}"; fi
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+          if [[ ! "${TAG}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-(alpha|beta|rc)\.?([0-9]+))?$ ]]; then
             echo "Invalid release tag format: ${TAG}" >&2
             exit 1
           fi

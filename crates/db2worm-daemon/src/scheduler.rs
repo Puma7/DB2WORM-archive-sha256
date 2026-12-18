@@ -75,8 +75,8 @@ pub fn due_actions_at(
 
         let minute_of_day = hour * 60 + minute;
         if cfg.log_interval_minutes > 0
-            && minute_of_day >= cfg.log_offset_minute
-            && (minute_of_day - cfg.log_offset_minute).is_multiple_of(cfg.log_interval_minutes)
+            && (minute_of_day % cfg.log_interval_minutes)
+                == (cfg.log_offset_minute % cfg.log_interval_minutes)
         {
             actions.push(ScheduledAction::Log);
         }
@@ -157,6 +157,12 @@ pub enum CutoverError {
 
     #[error("Cutover failed during first LOG backup — automatically rolled back to Test mode")]
     FirstLogFailed,
+
+    #[error("Invalid cutover transition: expected phase '{expected:?}', currently in '{actual:?}'")]
+    InvalidPhase {
+        expected: CutoverPhase,
+        actual: CutoverPhase,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +211,12 @@ impl CutoverStateMachine {
 
     /// Step 1: Validates preconditions and enters regular FULL backup phase.
     pub fn begin(&mut self, pre: CutoverPreconditions) -> Result<CutoverPhase, CutoverError> {
+        if self.phase != CutoverPhase::TestParallel {
+            return Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::TestParallel,
+                actual: self.phase,
+            });
+        }
         if !pre.nas_restore_verified {
             return Err(CutoverError::RestoreNotVerified);
         }
@@ -225,6 +237,12 @@ impl CutoverStateMachine {
         &mut self,
         succeeded: bool,
     ) -> Result<CutoverPhase, CutoverError> {
+        if self.phase != CutoverPhase::AwaitingRegularFull {
+            return Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::AwaitingRegularFull,
+                actual: self.phase,
+            });
+        }
         if succeeded {
             self.phase = CutoverPhase::AwaitingFirstLog;
             Ok(self.phase)
@@ -236,6 +254,12 @@ impl CutoverStateMachine {
 
     /// Step 3: Records result of the first LOG backup; activates Production mode only on success.
     pub fn on_first_log_result(&mut self, succeeded: bool) -> Result<CutoverPhase, CutoverError> {
+        if self.phase != CutoverPhase::AwaitingFirstLog {
+            return Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::AwaitingFirstLog,
+                actual: self.phase,
+            });
+        }
         if succeeded {
             self.phase = CutoverPhase::ProductionActive;
             Ok(self.phase)
@@ -243,5 +267,97 @@ impl CutoverStateMachine {
             self.phase = CutoverPhase::TestParallel;
             Err(CutoverError::FirstLogFailed)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn log_offset_ge_interval_fires_post_midnight_and_cutover_enforces_phases() {
+        let sched = ScheduleConfig {
+            log_interval_minutes: 10,
+            log_offset_minute: 15,
+            ..Default::default()
+        };
+        let t_0005 = Utc.with_ymd_and_hms(2026, 12, 16, 0, 5, 0).unwrap();
+        let t_0006 = Utc.with_ymd_and_hms(2026, 12, 16, 0, 6, 0).unwrap();
+        let t_0015 = Utc.with_ymd_and_hms(2026, 12, 16, 0, 15, 0).unwrap();
+        assert!(
+            due_actions_at(&sched, OperatingMode::Production, t_0005)
+                .contains(&ScheduledAction::Log)
+        );
+        assert!(
+            !due_actions_at(&sched, OperatingMode::Production, t_0006)
+                .contains(&ScheduledAction::Log)
+        );
+        assert!(
+            due_actions_at(&sched, OperatingMode::Production, t_0015)
+                .contains(&ScheduledAction::Log)
+        );
+
+        let pre = CutoverPreconditions {
+            nas_restore_verified: true,
+            foreign_tool_disabled_confirmed: true,
+            minutes_since_last_foreign_backup: Some(MIN_FOREIGN_QUIET_MINUTES),
+        };
+        let mut sm = CutoverStateMachine::default();
+        assert_eq!(
+            sm.on_regular_full_result(true),
+            Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::AwaitingRegularFull,
+                actual: CutoverPhase::TestParallel,
+            })
+        );
+        assert_eq!(
+            sm.on_first_log_result(true),
+            Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::AwaitingFirstLog,
+                actual: CutoverPhase::TestParallel,
+            })
+        );
+        assert_eq!(sm.phase(), CutoverPhase::TestParallel);
+
+        assert_eq!(sm.begin(pre), Ok(CutoverPhase::AwaitingRegularFull));
+        assert_eq!(
+            sm.begin(pre),
+            Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::TestParallel,
+                actual: CutoverPhase::AwaitingRegularFull,
+            })
+        );
+        assert_eq!(
+            sm.on_first_log_result(true),
+            Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::AwaitingFirstLog,
+                actual: CutoverPhase::AwaitingRegularFull,
+            })
+        );
+        assert_eq!(
+            sm.on_regular_full_result(true),
+            Ok(CutoverPhase::AwaitingFirstLog)
+        );
+        assert_eq!(
+            sm.on_regular_full_result(true),
+            Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::AwaitingRegularFull,
+                actual: CutoverPhase::AwaitingFirstLog,
+            })
+        );
+        assert_eq!(
+            sm.on_first_log_result(true),
+            Ok(CutoverPhase::ProductionActive)
+        );
+        assert_eq!(
+            sm.begin(pre),
+            Err(CutoverError::InvalidPhase {
+                expected: CutoverPhase::TestParallel,
+                actual: CutoverPhase::ProductionActive,
+            })
+        );
     }
 }

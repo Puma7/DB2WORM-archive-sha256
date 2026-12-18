@@ -572,23 +572,34 @@ fn job_action_matches_at(
                 let interval = sched.full_interval_hours.max(1);
                 let hours_since_anchor = (hour + 24 - sched.full_hour_utc) % 24;
                 minute == sched.full_minute_utc && hours_since_anchor.is_multiple_of(interval)
-            } else if sched.first_full_start_utc.is_none()
-                && (!sched.run_weekdays.is_empty() || !sched.days_of_month.is_empty())
-                && (sched.full_interval_hours == 168 || sched.full_interval_hours >= 672)
-            {
-                // Weekly (168h) / Monthly (>=672h) schedules constrained by explicit weekdays or days-of-month
-                // honor those day selectors directly instead of intersecting against Thursday Unix epoch 0 (#88).
-                hour == sched.full_hour_utc && minute == sched.full_minute_utc
             } else {
-                let interval_days = i64::from(sched.full_interval_hours.div_ceil(24));
-                let epoch_days = now_utc.timestamp().div_euclid(86_400);
-                // Anchor Monday (1970-01-05 = epoch day 4) when no explicit first_full_start_utc is set (#88).
-                let anchor_days = sched
-                    .first_full_start_utc
-                    .map_or(4, |dt| dt.timestamp().div_euclid(86_400));
-                hour == sched.full_hour_utc
-                    && minute == sched.full_minute_utc
-                    && (epoch_days - anchor_days).rem_euclid(interval_days) == 0
+                let mut weekday_mask: u8 = 0;
+                for &w in &sched.run_weekdays {
+                    if (1..=7).contains(&w) {
+                        weekday_mask |= 1 << (w - 1);
+                    }
+                }
+                let strict_weekday_subset = weekday_mask != 0 && weekday_mask != 0b0111_1111;
+                let use_calendar_anchor = sched.first_full_start_utc.is_none()
+                    && ((sched.full_interval_hours == 168
+                        && (strict_weekday_subset || !sched.days_of_month.is_empty()))
+                        || (sched.full_interval_hours >= 672 && !sched.days_of_month.is_empty()));
+                if use_calendar_anchor {
+                    // Weekly (168h) with a strict subset of weekdays (< 7 unique days) or explicit
+                    // days-of-month, and Monthly (>=672h) with explicit days-of-month honor those
+                    // calendar selectors directly instead of intersecting against epoch Monday (#88, #124).
+                    hour == sched.full_hour_utc && minute == sched.full_minute_utc
+                } else {
+                    let interval_days = i64::from(sched.full_interval_hours.div_ceil(24));
+                    let epoch_days = now_utc.timestamp().div_euclid(86_400);
+                    // Anchor Monday (1970-01-05 = epoch day 4) when no explicit first_full_start_utc is set (#88).
+                    let anchor_days = sched
+                        .first_full_start_utc
+                        .map_or(4, |dt| dt.timestamp().div_euclid(86_400));
+                    hour == sched.full_hour_utc
+                        && minute == sched.full_minute_utc
+                        && (epoch_days - anchor_days).rem_euclid(interval_days) == 0
+                }
             }
         }
         ScheduledAction::Diff => {
@@ -616,9 +627,8 @@ fn job_action_matches_at(
                 return false;
             }
             let minute_of_day = hour * 60 + minute;
-            minute_of_day >= sched.log_offset_minute
-                && (minute_of_day - sched.log_offset_minute)
-                    .is_multiple_of(sched.log_interval_minutes)
+            (minute_of_day % sched.log_interval_minutes)
+                == (sched.log_offset_minute % sched.log_interval_minutes)
         }
         ScheduledAction::RestoreTest => false,
     }
@@ -685,8 +695,8 @@ pub fn due_job_actions_in_range(
     actions
 }
 
-/// Computes the next scheduled UTC timestamp strictly after `after_utc` for `target` (searches up to 32 days).
-/// Skips disallowed days and fixed non-matching minutes in O(1) without heap allocation (#104).
+/// Computes the next scheduled UTC timestamp strictly after `after_utc` for `target` (searches up to 366 days).
+/// Skips disallowed days and fixed non-matching minutes in O(1) without heap allocation (#104, #124).
 #[must_use]
 pub fn next_job_action_after(
     sched: &JobScheduleConfig,
@@ -714,12 +724,21 @@ pub fn next_job_action_after(
         return None;
     }
 
-    let base = sched
-        .first_full_start_utc
-        .filter(|t| *t > after_utc)
-        .unwrap_or(after_utc);
-    let start_min = base.timestamp().div_euclid(60) + 1;
-    let end_min = start_min + 32 * 1440;
+    let min_after = after_utc.timestamp().div_euclid(60) + 1;
+    let start_min = match sched.first_full_start_utc {
+        Some(first) if first > after_utc => {
+            let ts = first.timestamp();
+            let floored = ts.div_euclid(60);
+            let candidate = if ts.rem_euclid(60) == 0 {
+                floored
+            } else {
+                floored + 1
+            };
+            candidate.max(min_after)
+        }
+        _ => min_after,
+    };
+    let end_min = start_min + 366 * 1440;
     let mut cur_min = start_min;
 
     while cur_min < end_min {
@@ -747,6 +766,19 @@ pub fn next_job_action_after(
         if !weekday_allowed || !dom_allowed {
             // Jump straight to 00:00 UTC of the next day.
             cur_min += 1440 - minute_of_day;
+            continue;
+        }
+        if matches!(
+            target,
+            ScheduledAction::FullCopyOnly | ScheduledAction::FullRegular
+        ) && sched.full_interval_hours > 24
+        {
+            let target_mod = i64::from(sched.full_hour_utc * 60 + sched.full_minute_utc);
+            if minute_of_day < target_mod {
+                cur_min += target_mod - minute_of_day;
+            } else {
+                cur_min += 1440 - minute_of_day;
+            }
             continue;
         }
         cur_min += 1;
@@ -803,12 +835,13 @@ pub fn validate_multi_server_config(
         return Err("server.server_name must not be empty".to_string());
     }
 
-    let mut conn_ids = HashSet::new();
+    let mut conn_enabled = std::collections::HashMap::new();
     for conn in connections {
         if conn.id.trim().is_empty() || conn.name.trim().is_empty() || conn.host.trim().is_empty() {
             return Err("DBMS connection id, name, and host must not be empty".to_string());
         }
-        if !conn_ids.insert(conn.id.trim().to_ascii_lowercase()) {
+        let cid = conn.id.trim().to_ascii_lowercase();
+        if conn_enabled.insert(cid, conn.enabled).is_some() {
             return Err(format!("duplicate DBMS connection id '{}'", conn.id));
         }
         if let Some(pw_env) = conn.password_env.as_deref() {
@@ -838,12 +871,28 @@ pub fn validate_multi_server_config(
                 job.name
             ));
         }
-        if !job.connection_id.trim().is_empty()
-            && !conn_ids.contains(&job.connection_id.trim().to_ascii_lowercase())
-        {
+        if !job.connection_id.trim().is_empty() {
+            let key = job.connection_id.trim().to_ascii_lowercase();
+            match conn_enabled.get(&key) {
+                None => {
+                    return Err(format!(
+                        "Backup job '{}' references unknown connection_id '{}'",
+                        job.name, job.connection_id
+                    ));
+                }
+                Some(false) if job.enabled => {
+                    return Err(format!(
+                        "Enabled backup job '{}' references disabled connection_id '{}'",
+                        job.name, job.connection_id
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if job.selected_databases.iter().any(|db| db.trim().is_empty()) {
             return Err(format!(
-                "Backup job '{}' references unknown connection_id '{}'",
-                job.name, job.connection_id
+                "Backup job '{}': selected_databases must not contain blank entries",
+                job.name
             ));
         }
         validate_job_schedule(&job.name, &job.schedule)?;
@@ -865,12 +914,24 @@ pub fn validate_multi_server_config(
                 job.name
             ));
         }
-        if job.enabled && job.compression.encrypt && job.compression.password_env.trim().is_empty()
-        {
-            return Err(format!(
-                "Enabled backup job '{}' with encryption enabled requires a non-empty password_env",
-                job.name
-            ));
+        if job.compression.encrypt {
+            if job.compression.password_env.trim().is_empty() {
+                if job.enabled {
+                    return Err(format!(
+                        "Enabled backup job '{}' with encryption enabled requires a non-empty password_env",
+                        job.name
+                    ));
+                }
+            } else {
+                crate::secrets::validate_secret_key(&job.compression.password_env).map_err(
+                    |err| {
+                        format!(
+                            "Backup job '{}' has invalid compression.password_env '{}': {err}",
+                            job.name, job.compression.password_env
+                        )
+                    },
+                )?;
+            }
         }
         if job.scripts.enabled && job.scripts.timeout_secs == 0 {
             return Err(format!(
@@ -878,8 +939,14 @@ pub fn validate_multi_server_config(
                 job.name
             ));
         }
-        if !job.compression.custom_7z_switches.is_empty() {
-            parse_and_validate_7z_switches(&job.compression.custom_7z_switches.join(" "))?;
+        for sw in &job.compression.custom_7z_switches {
+            if sw.is_empty() || sw.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "Backup job '{}': custom_7z_switches entry '{}' must be a single non-empty token without whitespace",
+                    job.name, sw
+                ));
+            }
+            parse_and_validate_7z_switches(sw)?;
         }
     }
 
@@ -897,13 +964,23 @@ pub fn validate_multi_server_config(
                 task.name
             ));
         }
-        if !task.target_connection_id.trim().is_empty()
-            && !conn_ids.contains(&task.target_connection_id.trim().to_ascii_lowercase())
-        {
-            return Err(format!(
-                "Restore task '{}' references unknown target_connection_id '{}'",
-                task.name, task.target_connection_id
-            ));
+        if !task.target_connection_id.trim().is_empty() {
+            let key = task.target_connection_id.trim().to_ascii_lowercase();
+            match conn_enabled.get(&key) {
+                None => {
+                    return Err(format!(
+                        "Restore task '{}' references unknown target_connection_id '{}'",
+                        task.name, task.target_connection_id
+                    ));
+                }
+                Some(false) if task.enabled => {
+                    return Err(format!(
+                        "Enabled restore task '{}' references disabled target_connection_id '{}'",
+                        task.name, task.target_connection_id
+                    ));
+                }
+                _ => {}
+            }
         }
         if let Some(ref sj) = task.source_job_id
             && !sj.trim().is_empty()
@@ -913,6 +990,14 @@ pub fn validate_multi_server_config(
                 "Restore task '{}' references unknown source_job_id '{}'",
                 task.name, sj
             ));
+        }
+        if !task.source_worm_subdir.trim().is_empty() {
+            db2worm_storage::normalize_rel_path(&task.source_worm_subdir).map_err(|err| {
+                format!(
+                    "Restore task '{}' has invalid source_worm_subdir '{}': {err}",
+                    task.name, task.source_worm_subdir
+                )
+            })?;
         }
         if let Some(h) = task.checkdb_hour_utc
             && h > 23
@@ -1469,5 +1554,183 @@ mod tests {
         let mut bad_conn_env = conn.clone();
         bad_conn_env.password_env = Some("DB2WORM_7Z_PASSWORD".to_string());
         assert!(validate_multi_server_config(&server, &[bad_conn_env], &[], &[]).is_err());
+
+        // Regression tests for #124:
+        // 1. Weekly (168h) & Monthly (720h) with default run_weekdays = [1..=7] must NOT fire daily!
+        let weekly_default = JobScheduleConfig {
+            full_interval_hours: 168,
+            full_hour_utc: 2,
+            full_minute_utc: 0,
+            ..Default::default()
+        };
+        let mut weekly_hits = 0usize;
+        for d in 14..=20 {
+            if due_job_actions_at(
+                &weekly_default,
+                OperatingMode::Production,
+                utc(2026, 12, d, 2, 0),
+            )
+            .contains(&ScheduledAction::FullRegular)
+            {
+                weekly_hits += 1;
+            }
+        }
+        assert_eq!(
+            weekly_hits, 1,
+            "168h with default [1..=7] must fire once per 7 days"
+        );
+
+        let monthly_default = JobScheduleConfig {
+            full_interval_hours: 720,
+            full_hour_utc: 2,
+            full_minute_utc: 0,
+            ..Default::default()
+        };
+        let mut monthly_hits = 0usize;
+        for d in 1..=30 {
+            if due_job_actions_at(
+                &monthly_default,
+                OperatingMode::Production,
+                utc(2026, 11, d, 2, 0),
+            )
+            .contains(&ScheduledAction::FullRegular)
+            {
+                monthly_hits += 1;
+            }
+        }
+        assert_eq!(
+            monthly_hits, 1,
+            "720h with default [1..=7] must fire once per 30 days"
+        );
+
+        // 2. LOG with log_offset_minute >= log_interval_minutes fires cleanly post-midnight.
+        let offset_log = JobScheduleConfig {
+            log_interval_minutes: 10,
+            log_offset_minute: 15,
+            ..Default::default()
+        };
+        assert!(
+            due_job_actions_at(
+                &offset_log,
+                OperatingMode::Production,
+                utc(2026, 12, 16, 0, 5)
+            )
+            .contains(&ScheduledAction::Log)
+        );
+        assert!(
+            !due_job_actions_at(
+                &offset_log,
+                OperatingMode::Production,
+                utc(2026, 12, 16, 0, 6)
+            )
+            .contains(&ScheduledAction::Log)
+        );
+
+        // 3. next_job_action_after does NOT skip exact first_full_start_utc and supports >32d horizon.
+        let exact_start = JobScheduleConfig {
+            full_interval_hours: 24,
+            full_hour_utc: 1,
+            full_minute_utc: 5,
+            first_full_start_utc: Some(utc(2026, 12, 16, 1, 5)),
+            ..Default::default()
+        };
+        assert_eq!(
+            next_job_action_after(
+                &exact_start,
+                OperatingMode::Production,
+                ScheduledAction::FullRegular,
+                utc(2026, 12, 16, 0, 0),
+            ),
+            Some(utc(2026, 12, 16, 1, 5))
+        );
+        // Day 31 + Monday (Jan 31, 2027 is Sun; Mar 31, 2027 is Wed; May 31, 2027 is Mon -> >150 days out!)
+        let rare_dom = JobScheduleConfig {
+            full_interval_hours: 720,
+            full_hour_utc: 3,
+            full_minute_utc: 0,
+            run_weekdays: vec![1],
+            days_of_month: vec![31],
+            ..Default::default()
+        };
+        assert_eq!(
+            next_job_action_after(
+                &rare_dom,
+                OperatingMode::Production,
+                ScheduledAction::FullRegular,
+                utc(2027, 1, 1, 0, 0),
+            ),
+            Some(utc(2027, 5, 31, 3, 0))
+        );
+
+        // 4. Per-element custom_7z_switches, blank selected_databases, disabled conn, compression.password_env & source_worm_subdir.
+        let mut ws_switch_job = BackupJobConfig {
+            id: "j-sw".to_string(),
+            name: "SW".to_string(),
+            connection_id: "mssql-main".to_string(),
+            ..Default::default()
+        };
+        ws_switch_job.compression.custom_7z_switches = vec!["-m0=lzma2 -mmt=2".to_string()];
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[ws_switch_job],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut blank_db_job = BackupJobConfig {
+            id: "j-db".to_string(),
+            name: "DB".to_string(),
+            connection_id: "mssql-main".to_string(),
+            selected_databases: vec!["ok".to_string(), "  ".to_string()],
+            ..Default::default()
+        };
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[blank_db_job.clone()],
+                &[]
+            )
+            .is_err()
+        );
+        blank_db_job.selected_databases = vec!["ok".to_string()];
+        blank_db_job.compression.password_env = "DB2WORM_ADMIN_TOKEN".to_string();
+        assert!(
+            validate_multi_server_config(
+                &server,
+                std::slice::from_ref(&conn),
+                &[blank_db_job.clone()],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut disabled_conn = conn.clone();
+        disabled_conn.enabled = false;
+        let ok_job = BackupJobConfig {
+            id: "j-ok".to_string(),
+            name: "OK".to_string(),
+            connection_id: "mssql-main".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            validate_multi_server_config(&server, &[disabled_conn.clone()], &[ok_job], &[])
+                .is_err()
+        );
+        let mut enabled_rt = rt.clone();
+        enabled_rt.enabled = true;
+        assert!(
+            validate_multi_server_config(&server, &[disabled_conn], &[], &[enabled_rt]).is_err()
+        );
+
+        let mut bad_sub_rt = rt.clone();
+        bad_sub_rt.source_worm_subdir = "../escape".to_string();
+        assert!(
+            validate_multi_server_config(&server, std::slice::from_ref(&conn), &[], &[bad_sub_rt])
+                .is_err()
+        );
     }
 }
