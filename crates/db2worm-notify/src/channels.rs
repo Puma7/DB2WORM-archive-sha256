@@ -1,5 +1,5 @@
-use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use db2worm_core::{OperationId, SecretString};
@@ -102,23 +102,64 @@ pub fn redact_url_for_log(raw: &str) -> String {
     }
 }
 
-fn validate_ip_addr(
+fn extract_embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let segs = v6.segments();
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, excluding `::` and `::1`).
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    // Well-known NAT64 prefix (`64:ff9b::/96`) and local-use NAT64 (`64:ff9b:1::/48`, RFC 8215).
+    let is_nat64_wk = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    if is_nat64_wk || is_nat64_local {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    None
+}
+
+pub(crate) fn validate_ip_addr(
     ip: IpAddr,
     host_display: &str,
     allow_insecure_local: bool,
 ) -> Result<(), NotifyError> {
-    // Normalize IPv4-mapped IPv6 addresses (e.g. ::ffff:169.254.169.254, ::ffff:127.0.0.1) (#92).
+    // Normalize IPv4-mapped, IPv4-compatible, and NAT64 IPv6 addresses to their embedded IPv4 (#92, #118).
     let normalized = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V6(v6) => extract_embedded_ipv4(v6).map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,
     };
-    let is_metadata_or_link_local = match normalized {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-        IpAddr::V6(v6) => v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    let is_forbidden = match normalized {
+        IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 0 // 0.0.0.0/8 ("this network")
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4 == Ipv4Addr::new(100, 100, 100, 200) // Alibaba Cloud IMDS
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_unspecified()
+                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || v6.is_multicast()
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2) // AWS EC2 IPv6 IMDS (fd00:ec2::254)
+        }
     };
-    if is_metadata_or_link_local {
+    if is_forbidden {
         return Err(NotifyError::InvalidUrl(format!(
-            "link-local/metadata host '{host_display}' is forbidden"
+            "link-local/metadata/reserved host '{host_display}' is forbidden"
         )));
     }
     if normalized.is_loopback() && !allow_insecure_local {
@@ -174,37 +215,104 @@ pub fn validate_notification_url(
     Ok(url)
 }
 
-/// Resolves DNS for a notification URL and validates every resolved IP against SSRF rules (#92).
-async fn validate_resolved_notification_target(
-    url: &reqwest::Url,
+/// Fail-closed DNS resolution & SSRF validation used both for pinned HTTP connects (zero DNS-rebinding TOCTOU)
+/// and SMTP target host verification (#92, #118).
+async fn resolve_and_validate_host(
+    host: &str,
+    port: u16,
     allow_insecure_local: bool,
-) -> Result<(), NotifyError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| NotifyError::InvalidUrl("URL missing host".to_string()))?;
-    let host_clean = host.trim_matches(['[', ']']).trim_end_matches('.');
-    if host_clean.parse::<IpAddr>().is_ok() {
-        return Ok(());
+) -> Result<Vec<SocketAddr>, NotifyError> {
+    let host_clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    if host_clean.is_empty() {
+        return Err(NotifyError::InvalidUrl("target host is empty".to_string()));
     }
-    let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(addrs) = tokio::net::lookup_host((host_clean, port)).await {
-        for addr in addrs {
-            validate_ip_addr(addr.ip(), host_clean, allow_insecure_local)?;
-        }
+    let lower = host_clean.to_ascii_lowercase();
+    if lower == "metadata.google.internal" || lower == "metadata.goog" {
+        return Err(NotifyError::InvalidUrl(format!(
+            "link-local/metadata host '{host_clean}' is forbidden"
+        )));
     }
-    Ok(())
+    if (lower == "localhost" || lower.ends_with(".localhost")) && !allow_insecure_local {
+        return Err(NotifyError::InvalidUrl(
+            "localhost blocked unless allow_insecure_local_urls = true".to_string(),
+        ));
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        validate_ip_addr(ip, host_clean, allow_insecure_local)?;
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_clean, port))
+        .await
+        .map_err(|err| NotifyError::HttpTransport {
+            host: host_clean.to_string(),
+            detail: format!("DNS resolution failed: {err}"),
+        })?
+        .collect();
+    if resolved.is_empty() {
+        return Err(NotifyError::HttpTransport {
+            host: host_clean.to_string(),
+            detail: "DNS resolution returned zero addresses".to_string(),
+        });
+    }
+    for addr in &resolved {
+        validate_ip_addr(addr.ip(), host_clean, allow_insecure_local)?;
+    }
+    Ok(resolved)
 }
 
-fn shared_http_client() -> Result<&'static reqwest::Client, NotifyError> {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(existing) = CLIENT.get() {
+/// Custom `reqwest` DNS resolver that validates every resolved IP address at connect time and passes
+/// the exact validated `SocketAddr`s directly to Hyper, closing DNS-rebinding TOCTOU completely (#118).
+struct SsrfValidatingResolver {
+    allow_insecure_local: bool,
+}
+
+impl reqwest::dns::Resolve for SsrfValidatingResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow_local = self.allow_insecure_local;
+        Box::pin(async move {
+            let addrs = resolve_and_validate_host(&host, 0, allow_local)
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn shared_http_client(allow_insecure_local: bool) -> Result<&'static reqwest::Client, NotifyError> {
+    static STRICT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let slot = if allow_insecure_local {
+        &LOCAL_CLIENT
+    } else {
+        &STRICT_CLIENT
+    };
+    if let Some(existing) = slot.get() {
         return Ok(existing);
     }
     let built = reqwest::Client::builder()
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfValidatingResolver {
+            allow_insecure_local,
+        }))
         .build()?;
-    Ok(CLIENT.get_or_init(|| built))
+    Ok(slot.get_or_init(|| built))
+}
+
+fn classify_reqwest_error(safe_host: String, err: reqwest::Error) -> NotifyError {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&err);
+    while let Some(src) = cur {
+        if let Some(NotifyError::InvalidUrl(msg)) = src.downcast_ref::<NotifyError>() {
+            return NotifyError::InvalidUrl(msg.clone());
+        }
+        cur = src.source();
+    }
+    NotifyError::HttpTransport {
+        host: safe_host,
+        detail: err.without_url().to_string(),
+    }
 }
 
 pub struct Notifier {
@@ -219,7 +327,15 @@ impl Notifier {
 
     #[must_use]
     pub fn has_alert_channels(&self) -> bool {
-        !self.config.webhook_urls.is_empty() || self.config.smtp.is_some()
+        let has_webhook = self
+            .config
+            .webhook_urls
+            .iter()
+            .any(|u| !u.trim().is_empty());
+        let has_smtp = self.config.smtp.as_ref().is_some_and(|s| {
+            !s.host.trim().is_empty() && s.to.iter().any(|r| !r.trim().is_empty())
+        });
+        has_webhook || has_smtp
     }
 
     /// Sends a notification to all configured webhooks and SMTP recipients, returning
@@ -228,6 +344,9 @@ impl Notifier {
         let mut report = DispatchReport::default();
 
         for raw_url in &self.config.webhook_urls {
+            if raw_url.trim().is_empty() {
+                continue;
+            }
             let safe_host = redact_url_for_log(raw_url);
             let url =
                 match validate_notification_url(raw_url, self.config.allow_insecure_local_urls) {
@@ -237,13 +356,6 @@ impl Notifier {
                         continue;
                     }
                 };
-            if let Err(err) =
-                validate_resolved_notification_target(&url, self.config.allow_insecure_local_urls)
-                    .await
-            {
-                report.errors.push(err);
-                continue;
-            }
             let payload = serde_json::json!({
                 "text": format!("[{}] {} (operation_id={})\n{}", msg.severity, msg.title, msg.operation_id, msg.body),
                 "severity": msg.severity,
@@ -251,7 +363,7 @@ impl Notifier {
                 "body": msg.body,
                 "operation_id": msg.operation_id.to_string(),
             });
-            let http = match shared_http_client() {
+            let http = match shared_http_client(self.config.allow_insecure_local_urls) {
                 Ok(c) => c,
                 Err(err) => {
                     report.errors.push(err);
@@ -272,16 +384,14 @@ impl Notifier {
                     });
                 }
                 Err(err) => {
-                    report.errors.push(NotifyError::HttpTransport {
-                        host: safe_host,
-                        detail: err.without_url().to_string(),
-                    });
+                    report.errors.push(classify_reqwest_error(safe_host, err));
                 }
             }
         }
 
         if let Some(smtp) = &self.config.smtp {
-            let (sent, smtp_errs) = send_smtp(smtp, msg).await;
+            let (sent, smtp_errs) =
+                send_smtp(smtp, self.config.allow_insecure_local_urls, msg).await;
             report.delivered_count += sent;
             report.errors.extend(smtp_errs);
         }
@@ -297,21 +407,23 @@ impl Notifier {
 
     /// Pings the configured Dead-Man's-Switch heartbeat URL (`PING_URL`) after a fully healthy run.
     pub async fn ping_dead_man_switch(&self, op_id: OperationId) -> Result<bool, NotifyError> {
-        let Some(raw_url) = &self.config.dead_man_switch_url else {
+        let Some(raw_url) = self
+            .config
+            .dead_man_switch_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(false);
         };
         let safe_host = redact_url_for_log(raw_url);
         let url = validate_notification_url(raw_url, self.config.allow_insecure_local_urls)?;
-        validate_resolved_notification_target(&url, self.config.allow_insecure_local_urls).await?;
-        let http = shared_http_client()?;
+        let http = shared_http_client(self.config.allow_insecure_local_urls)?;
         let resp = http
             .get(url)
             .send()
             .await
-            .map_err(|err| NotifyError::HttpTransport {
-                host: safe_host.clone(),
-                detail: err.without_url().to_string(),
-            })?;
+            .map_err(|err| classify_reqwest_error(safe_host.clone(), err))?;
         let ok = resp.status().is_success();
         if ok {
             info!(operation_id = %op_id, host = %safe_host, "Dead-Man's-Switch heartbeat sent");
@@ -330,17 +442,47 @@ pub fn resolve_smtp_tls_mode(mode: SmtpTlsMode, port: u16) -> SmtpTlsMode {
     }
 }
 
-async fn send_smtp(cfg: &SmtpConfig, msg: &NotificationMessage) -> (usize, Vec<NotifyError>) {
+async fn send_smtp(
+    cfg: &SmtpConfig,
+    allow_insecure_local: bool,
+    msg: &NotificationMessage,
+) -> (usize, Vec<NotifyError>) {
     let mut errors = Vec::new();
+    let recipients: Vec<&str> = cfg
+        .to
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .collect();
+    if recipients.is_empty() {
+        errors.push(NotifyError::Smtp(
+            "SMTP configuration has no non-empty recipient addresses in 'to'".to_string(),
+        ));
+        return (0, errors);
+    }
+    if let Err(err) = resolve_and_validate_host(&cfg.host, cfg.port, allow_insecure_local).await {
+        errors.push(NotifyError::Smtp(format!("SMTP host rejected: {err}")));
+        return (0, errors);
+    }
+
     let effective_mode = resolve_smtp_tls_mode(cfg.tls_mode, cfg.port);
+    let username = cfg.username.trim();
+    let has_auth = !username.is_empty() && cfg.password.as_ref().is_some_and(|p| !p.is_empty());
+    if has_auth && effective_mode == SmtpTlsMode::None {
+        errors.push(NotifyError::Smtp(
+            "Refusing to send SMTP credentials in cleartext when tls_mode = none (use start_tls or implicit_tls)".to_string(),
+        ));
+        return (0, errors);
+    }
 
     let builder_res = match effective_mode {
-        SmtpTlsMode::ImplicitTls => AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host),
+        SmtpTlsMode::ImplicitTls => AsyncSmtpTransport::<Tokio1Executor>::relay(cfg.host.trim()),
         SmtpTlsMode::StartTls | SmtpTlsMode::Auto => {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host)
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(cfg.host.trim())
         }
         SmtpTlsMode::None => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
-            &cfg.host,
+            cfg.host.trim(),
         )),
     };
     let mut builder = match builder_res {
@@ -353,17 +495,15 @@ async fn send_smtp(cfg: &SmtpConfig, msg: &NotificationMessage) -> (usize, Vec<N
         }
     };
 
-    if let Some(pw) = &cfg.password
-        && !pw.is_empty()
-    {
+    if has_auth && let Some(pw) = &cfg.password {
         builder = builder.credentials(Credentials::new(
-            cfg.username.clone(),
+            username.to_string(),
             pw.expose().to_string(),
         ));
     }
 
     let mailer = builder.build();
-    let from_mbox: lettre::message::Mailbox = match cfg.from.parse() {
+    let from_mbox: lettre::message::Mailbox = match cfg.from.trim().parse() {
         Ok(m) => m,
         Err(e) => {
             errors.push(NotifyError::Smtp(format!("invalid 'from' address: {e}")));
@@ -372,7 +512,7 @@ async fn send_smtp(cfg: &SmtpConfig, msg: &NotificationMessage) -> (usize, Vec<N
     };
 
     let mut sent = 0usize;
-    for recipient in &cfg.to {
+    for recipient in recipients {
         let to_mbox: lettre::message::Mailbox = match recipient.parse() {
             Ok(m) => m,
             Err(e) => {

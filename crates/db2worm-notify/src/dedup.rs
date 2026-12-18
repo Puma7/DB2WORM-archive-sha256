@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::error::NotifyError;
 
 pub const DEFAULT_REMINDER_HOURS: i64 = 6;
+/// Upper bound on alert reminder interval (1 year) preventing `chrono::Duration::hours` overflow panics (#118).
+pub const MAX_REMINDER_HOURS: i64 = 8_760;
 
 /// Structured problem identity used for stable alert deduplication immune to ULIDs, paths & archive names (#69).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -135,6 +137,7 @@ pub fn fingerprint_problems(problems: &[String]) -> String {
         .map(|p| normalize_volatile_tokens(p))
         .collect();
     normalized.sort();
+    normalized.dedup();
     let mut hasher = Sha256::new();
     for line in normalized {
         hasher.update(line.as_bytes());
@@ -150,6 +153,14 @@ fn is_ulid_token(tok: &str) -> bool {
         && tok.bytes().any(|b| b.is_ascii_uppercase())
 }
 
+fn is_iso_timestamp_token(tok: &str) -> bool {
+    if tok.len() == 16 && tok.ends_with('Z') && tok.as_bytes()[8] == b'T' {
+        return tok[..8].bytes().all(|b| b.is_ascii_digit())
+            && tok[9..15].bytes().all(|b| b.is_ascii_digit());
+    }
+    chrono::DateTime::parse_from_rfc3339(tok).is_ok()
+}
+
 fn is_numeric_or_timestamp_token(tok: &str) -> bool {
     let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
     if !has_digit {
@@ -158,8 +169,7 @@ fn is_numeric_or_timestamp_token(tok: &str) -> bool {
     let numeric_like = tok
         .bytes()
         .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'%' | b'-' | b'+' | b':'));
-    let iso_stamp = (tok.len() == 16 || tok.len() == 20) && tok.ends_with('Z') && tok.contains('T');
-    numeric_like || iso_stamp
+    numeric_like || is_iso_timestamp_token(tok)
 }
 
 fn normalize_token(tok: &str) -> String {
@@ -194,7 +204,7 @@ fn evaluate_incident(
     reminder_hours: i64,
     now_utc: DateTime<Utc>,
 ) -> (AlertDecision, Option<ScopedIncident>) {
-    let clamped_hours = reminder_hours.max(1);
+    let clamped_hours = reminder_hours.clamp(1, MAX_REMINDER_HOURS);
     let Some(fingerprint) = fp else {
         if current
             .and_then(|c| c.active_fingerprint.as_ref())
@@ -221,7 +231,7 @@ fn evaluate_incident(
 
     let reminder_due = current
         .and_then(|c| c.last_notified_utc)
-        .is_none_or(|last| now_utc - last >= Duration::hours(clamped_hours));
+        .is_none_or(|last| (now_utc - last).abs() >= Duration::hours(clamped_hours));
     if reminder_due {
         (
             AlertDecision::SendReminder {

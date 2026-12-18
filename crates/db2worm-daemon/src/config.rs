@@ -446,6 +446,35 @@ impl DaemonConfig {
                 )));
             }
         }
+        if let Some(ref smtp) = self.notify.smtp {
+            if smtp.host.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.host must not be empty".to_string(),
+                ));
+            }
+            if smtp.port == 0 {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.port must be 1..=65535".to_string(),
+                ));
+            }
+            if smtp.from.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.from must not be empty".to_string(),
+                ));
+            }
+            if !smtp.to.iter().any(|r| !r.trim().is_empty()) {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.to must contain at least one non-empty recipient".to_string(),
+                ));
+            }
+            if smtp.tls_mode == db2worm_notify::SmtpTlsMode::None
+                && !smtp.username.trim().is_empty()
+            {
+                return Err(ConfigError::Validation(
+                    "notify.smtp.tls_mode = none cannot be combined with SMTP authentication username (use start_tls or implicit_tls)".to_string(),
+                ));
+            }
+        }
         validate_multi_server_config(
             &self.server,
             &self.connections,
@@ -479,4 +508,86 @@ pub fn is_loopback_bind(bind_addr: &str) -> bool {
 #[must_use]
 pub fn non_empty_parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod smtp_validation_tests {
+    use db2worm_notify::{SmtpConfig, SmtpTlsMode};
+
+    use super::*;
+
+    fn valid_smtp() -> SmtpConfig {
+        SmtpConfig {
+            host: "mail.example.com".to_string(),
+            port: 587,
+            username: "alerts@example.com".to_string(),
+            password: None,
+            from: "db2worm@example.com".to_string(),
+            to: vec!["ops@example.com".to_string()],
+            tls_mode: SmtpTlsMode::StartTls,
+        }
+    }
+
+    #[test]
+    fn smtp_validation_checks_host_port_from_to_and_tls_auth_barriers() {
+        let mut cfg = DaemonConfig::default();
+        cfg.notify.smtp = Some(valid_smtp());
+        assert!(cfg.validate().is_ok());
+
+        // Blank host rejected
+        cfg.notify.smtp = Some(SmtpConfig {
+            host: "   ".to_string(),
+            ..valid_smtp()
+        });
+        assert!(cfg.validate().is_err());
+
+        // Port 0 rejected
+        cfg.notify.smtp = Some(SmtpConfig {
+            port: 0,
+            ..valid_smtp()
+        });
+        assert!(cfg.validate().is_err());
+
+        // Blank from rejected
+        cfg.notify.smtp = Some(SmtpConfig {
+            from: "  ".to_string(),
+            ..valid_smtp()
+        });
+        assert!(cfg.validate().is_err());
+
+        // Empty or whitespace-only recipients rejected
+        cfg.notify.smtp = Some(SmtpConfig {
+            to: vec!["   ".to_string()],
+            ..valid_smtp()
+        });
+        assert!(cfg.validate().is_err());
+        cfg.notify.smtp = Some(SmtpConfig {
+            to: Vec::new(),
+            ..valid_smtp()
+        });
+        assert!(cfg.validate().is_err());
+
+        // Plaintext SMTP (`tls_mode = None`) MUST reject non-empty username, allow empty username
+        cfg.notify.smtp = Some(SmtpConfig {
+            tls_mode: SmtpTlsMode::None,
+            username: "authuser".to_string(),
+            ..valid_smtp()
+        });
+        assert!(cfg.validate().is_err());
+
+        cfg.notify.smtp = Some(SmtpConfig {
+            tls_mode: SmtpTlsMode::None,
+            username: "   ".to_string(),
+            ..valid_smtp()
+        });
+        assert!(cfg.validate().is_ok());
+
+        cfg.notify.smtp = Some(SmtpConfig {
+            tls_mode: SmtpTlsMode::ImplicitTls,
+            username: "authuser".to_string(),
+            ..valid_smtp()
+        });
+        assert!(cfg.validate().is_ok());
+    }
 }

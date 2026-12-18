@@ -2833,6 +2833,10 @@ mod tests {
             verified_full_guid: Some("guid-1".to_string()),
             last_applied_steps: 2,
             last_error: None,
+            promoted_at_utc: None,
+            last_attempted_checkdb_full_guid: Some("guid-1".to_string()),
+            last_attempted_checkdb_utc: Some(Utc::now()),
+            applied_restore_mode: None,
         });
         sb.save(&data_dir).unwrap();
 

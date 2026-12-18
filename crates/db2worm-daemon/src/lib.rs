@@ -32,10 +32,10 @@ pub use config::{
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{
     ActionRunSummary, JobExecutionOptions, execute_named_backup_job,
-    execute_named_backup_job_with_op_id, execute_scheduled_action,
-    execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
-    execute_standby_mirror_task, load_observed_worm_level, promote_standby_mirror_task,
-    save_observed_worm_level,
+    execute_named_backup_job_with_op_id, execute_named_backup_job_with_options,
+    execute_scheduled_action, execute_scheduled_action_with_job_options,
+    execute_scheduled_action_with_options, execute_standby_mirror_task, load_observed_worm_level,
+    promote_standby_mirror_task, save_observed_worm_level,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -49,9 +49,9 @@ pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
     PipelineExecutionOptions, ProducedBackup, StorageTestUploadReport, check_network_gate,
     cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs, execute_automated_restore_test,
-    execute_backup_pipeline, execute_backup_pipeline_with_options, list_pending_uploads,
-    open_configured_storage, replay_pending_uploads, upload_worm_test_file,
-    upload_worm_test_file_to_backend,
+    execute_automated_restore_test_with_timelines, execute_backup_pipeline,
+    execute_backup_pipeline_with_options, list_pending_uploads, open_configured_storage,
+    replay_pending_uploads, upload_worm_test_file, upload_worm_test_file_to_backend,
 };
 pub use producers::{
     MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,
@@ -74,9 +74,10 @@ pub use service::{
 pub use standby::{
     HostHealthSnapshot, SCRIPTS_DIR_ENV, STANDBY_STATE_FILE, StandbyDbRunResult, StandbyDbState,
     StandbyPromoteSummary, StandbyRestorePlan, StandbyStateStore, StandbySyncDecision,
-    StandbyTargetExecutor, StandbyTaskRunSummary, build_standby_restore_plan,
-    build_standby_undo_path, collect_host_health_snapshot, configured_scripts_dir,
-    execute_standby_task_with_executor, is_sensitive_env_key, plan_incremental_standby_sync,
+    StandbyTargetExecutor, StandbyTaskRunSummary, build_safe_verification_db_name,
+    build_standby_restore_plan, build_standby_undo_path, collect_host_health_snapshot,
+    configured_scripts_dir, execute_standby_task_with_executor,
+    execute_standby_task_with_executor_opt, is_sensitive_env_key, plan_incremental_standby_sync,
     promote_standby_task_with_executor, resolve_script_invocation, run_custom_os_script,
     run_custom_os_script_in_dir, should_run_checkdb, standby_task_is_due,
     validate_script_path_in_root,
