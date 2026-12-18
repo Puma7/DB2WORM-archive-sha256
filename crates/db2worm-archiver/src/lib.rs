@@ -149,11 +149,48 @@ impl SevenZipConfig {
                     .to_string(),
             ));
         }
+        for sw in &self.extra_switches {
+            validate_extra_7z_switch(sw)?;
+        }
         if !self.binary_path.is_file() {
             return Err(ArchiverError::BinaryNotFound);
         }
         Ok(())
     }
+}
+
+/// Validates a single extra 7-Zip compression tuning switch directly at the archiver library boundary (#116).
+pub fn validate_extra_7z_switch(raw: &str) -> Result<(), ArchiverError> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ArchiverError::UnsupportedConfig(format!(
+            "Invalid 7-Zip switch '{raw}': must be a single non-empty token without whitespace"
+        )));
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "-m0=", "-mfb=", "-md=", "-ms=", "-mmt=", "-myx=", "-mhc=", "-mem=",
+    ];
+    if raw.eq_ignore_ascii_case("-mhe=on") {
+        return Ok(());
+    }
+    let Some(matched_prefix) = ALLOWED_PREFIXES.iter().find(|p| raw.starts_with(*p)) else {
+        return Err(ArchiverError::UnsupportedConfig(format!(
+            "7-Zip switch '{raw}' is not allowed (only safe compression tuning switches like -m0=lzma2, -mmt=4, -md=64m are permitted)"
+        )));
+    };
+    let val = &raw[matched_prefix.len()..];
+    if val.is_empty()
+        || !val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '=' | ':' | '.' | '_' | '-'))
+    {
+        return Err(ArchiverError::UnsupportedConfig(format!(
+            "7-Zip switch '{raw}' has an empty or invalid parameter value"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +256,12 @@ impl SevenZipArchiver {
             let dll_path = parent.join("7z.dll");
             if !dll_path.is_file() {
                 return Err(ArchiverError::DllNotFound(dll_path.display().to_string()));
+            }
+            if self.config.expected_sha256.is_some() && self.config.expected_dll_sha256.is_none() {
+                return Err(ArchiverError::UnsupportedConfig(
+                    "Pinning Windows 7z.exe via expected_sha256 also requires pinning sibling 7z.dll via expected_dll_sha256 (#116)"
+                        .to_string(),
+                ));
             }
             if let Some(expected_dll) = &self.config.expected_dll_sha256 {
                 let (actual_dll, _) = sha256_file(&dll_path)?;
@@ -306,6 +349,7 @@ impl SevenZipArchiver {
         };
         cmd.arg("a")
             .arg(format_flag)
+            .arg("-sccUTF-8")
             .arg("-bd")
             .arg("-y")
             .arg(format!("-mx={}", self.config.compression_level));
@@ -326,8 +370,13 @@ impl SevenZipArchiver {
         let header_encrypted = encrypted
             && self.config.format == ArchiveFormatKind::SevenZip
             && self.config.encrypt_headers;
-        if encrypted {
+        if let Some(pw) = valid_password {
             if self.config.format == ArchiveFormatKind::Zip {
+                if !pw.expose().is_ascii() {
+                    return Err(ArchiverError::UnsupportedConfig(
+                        "Standard ZIP AES-256 encryption only supports ASCII passphrases; use 7z format for Unicode passphrases".to_string(),
+                    ));
+                }
                 cmd.arg("-mem=AES256");
             } else if self.config.encrypt_headers {
                 cmd.arg("-mhe=on");
@@ -350,26 +399,38 @@ impl SevenZipArchiver {
             "Running 7-Zip compression"
         );
 
-        let output = self
-            .run_command_with_stdin(cmd, valid_password, true)
-            .await?;
+        let output = match self.run_command_with_stdin(cmd, valid_password, true).await {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(output_archive).await;
+                return Err(err);
+            }
+        };
         if !output.status.success() {
+            let _ = tokio::fs::remove_file(output_archive).await;
             return Err(ArchiverError::CommandFailed {
                 code: output.status.code(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
 
-        // Verify archive integrity immediately before hashing and upload (supports split .001 volumes).
-        let primary_path = if tokio::fs::try_exists(output_archive).await? {
-            output_archive.to_path_buf()
-        } else {
-            let mut vol1 = output_archive.as_os_str().to_os_string();
-            vol1.push(".001");
-            PathBuf::from(vol1)
-        };
-        self.test_archive_verified(&primary_path, valid_password)
-            .await?;
+        if !tokio::fs::try_exists(output_archive).await? {
+            return Err(ArchiverError::CommandFailed {
+                code: output.status.code(),
+                stderr: format!(
+                    "Expected archive '{}' was not created by 7-Zip",
+                    output_archive.display()
+                ),
+            });
+        }
+        let primary_path = output_archive.to_path_buf();
+        if let Err(err) = self
+            .test_archive_verified(&primary_path, valid_password)
+            .await
+        {
+            let _ = tokio::fs::remove_file(&primary_path).await;
+            return Err(err);
+        }
 
         let hash_path = primary_path.clone();
         let (archive_sha256, archive_size_bytes) =
@@ -413,11 +474,11 @@ impl SevenZipArchiver {
         valid_password: Option<&SecretString>,
     ) -> Result<(), ArchiverError> {
         let mut cmd = self.build_base_command();
-        cmd.arg("t")
-            .arg("-bd")
-            .arg("-y")
-            .arg("--")
-            .arg(archive_path);
+        cmd.arg("t").arg("-sccUTF-8").arg("-bd").arg("-y");
+        if let Some(threads) = self.config.max_threads {
+            cmd.arg(format!("-mmt={threads}"));
+        }
+        cmd.arg("--").arg(archive_path);
 
         let output = self
             .run_command_with_stdin(cmd, valid_password, false)
@@ -431,8 +492,9 @@ impl SevenZipArchiver {
         Ok(())
     }
 
-    /// Audits archive members (`7z l -slt`) against Zip-Slip, symlinks, and zip-bombs,
-    /// then safely extracts regular files into `destination_dir`.
+    /// Audits archive members (`7z l -slt`) strictly against Zip-Slip, hard/symlinks, NTFS ADS,
+    /// special files, and zip-bombs, extracts flat regular files into an isolated staging subdir
+    /// via `7z e`, verifies 1:1 file correspondence and exact sizes, then moves into `destination_dir`.
     pub async fn extract_archive(
         &self,
         archive_path: &Path,
@@ -445,21 +507,30 @@ impl SevenZipArchiver {
         let listing = self
             .list_archive_verified(archive_path, valid_password)
             .await?;
-        let members = parse_slt_members(&listing);
+        let members = parse_slt_members_strict(&listing)?;
         validate_archive_members(&members, self.config.max_extract_bytes)?;
 
         tokio::fs::create_dir_all(destination_dir).await?;
+        let tmp_stage =
+            destination_dir.join(format!(".extract_{}", db2worm_core::OperationId::new()));
+        tokio::fs::create_dir_all(&tmp_stage).await?;
+        struct TempExtractGuard(PathBuf);
+        impl Drop for TempExtractGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _stage_guard = TempExtractGuard(tmp_stage.clone());
 
         let mut out_arg = OsString::from("-o");
-        out_arg.push(destination_dir.as_os_str());
+        out_arg.push(tmp_stage.as_os_str());
 
         let mut cmd = self.build_base_command();
-        cmd.arg("x")
-            .arg("-bd")
-            .arg("-y")
-            .arg(out_arg)
-            .arg("--")
-            .arg(archive_path);
+        cmd.arg("e").arg("-sccUTF-8").arg("-bd").arg("-y");
+        if let Some(threads) = self.config.max_threads {
+            cmd.arg(format!("-mmt={threads}"));
+        }
+        cmd.arg(out_arg).arg("--").arg(archive_path);
 
         let output = self
             .run_command_with_stdin(cmd, valid_password, false)
@@ -471,21 +542,68 @@ impl SevenZipArchiver {
             });
         }
 
-        // Verify every extracted member exists as a regular file (never a symlink).
-        for member in &members {
-            let dest = destination_dir.join(&member.path);
-            let meta = tokio::fs::symlink_metadata(&dest).await.map_err(|_| {
-                ArchiverError::UnsafeArchiveMember(format!(
-                    "expected extracted file '{}' missing after 7-Zip extraction",
-                    member.path
-                ))
-            })?;
+        // Enumerate EVERY extracted entry inside tmp_stage to enforce exact 1:1 regular-file correspondence & sizes (#116).
+        let expected_by_name: std::collections::HashMap<&str, u64> = members
+            .iter()
+            .map(|m| (m.path.as_str(), m.size_bytes))
+            .collect();
+        let mut seen = std::collections::HashSet::with_capacity(members.len());
+        let mut actual_total_bytes: u64 = 0;
+        let mut rd = tokio::fs::read_dir(&tmp_stage).await?;
+        while let Some(entry) = rd.next_entry().await? {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Err(ArchiverError::UnsafeArchiveMember(
+                    "extracted entry has non-UTF-8 filename".to_string(),
+                ));
+            };
+            let Some(&expected_size) = expected_by_name.get(name) else {
+                return Err(ArchiverError::UnsafeArchiveMember(format!(
+                    "unexpected extra entry '{name}' extracted from archive"
+                )));
+            };
+            let meta = tokio::fs::symlink_metadata(entry.path()).await?;
             if !meta.file_type().is_file() {
                 return Err(ArchiverError::UnsafeArchiveMember(format!(
-                    "extracted entry '{}' is not a regular file",
+                    "extracted entry '{name}' is not a regular file"
+                )));
+            }
+            if meta.len() != expected_size {
+                return Err(ArchiverError::UnsafeArchiveMember(format!(
+                    "extracted file '{name}' size {} B differs from audited header {} B",
+                    meta.len(),
+                    expected_size
+                )));
+            }
+            actual_total_bytes = actual_total_bytes.saturating_add(meta.len());
+            if let Some(cap) = self.config.max_extract_bytes
+                && actual_total_bytes > cap
+            {
+                return Err(ArchiverError::ArchiveTooLarge {
+                    actual_bytes: actual_total_bytes,
+                    max_bytes: cap,
+                });
+            }
+            seen.insert(name.to_string());
+        }
+
+        for member in &members {
+            if !seen.contains(&member.path) {
+                return Err(ArchiverError::UnsafeArchiveMember(format!(
+                    "expected extracted file '{}' missing after 7-Zip extraction",
                     member.path
                 )));
             }
+        }
+
+        // Move verified regular files from private staging subdir into destination_dir.
+        for member in &members {
+            let src = tmp_stage.join(&member.path);
+            let dest = destination_dir.join(&member.path);
+            if tokio::fs::try_exists(&dest).await? {
+                tokio::fs::remove_file(&dest).await?;
+            }
+            tokio::fs::rename(&src, &dest).await?;
         }
 
         Ok(members)
@@ -511,6 +629,7 @@ impl SevenZipArchiver {
         let mut cmd = self.build_base_command();
         cmd.arg("l")
             .arg("-slt")
+            .arg("-sccUTF-8")
             .arg("-bd")
             .arg("-y")
             .arg("--")
@@ -552,25 +671,30 @@ impl SevenZipArchiver {
         repeat_for_confirmation: bool,
     ) -> Result<std::process::Output, ArchiverError> {
         let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Some(secret) = password {
-                let mut payload = Zeroizing::new(Vec::with_capacity(secret.expose().len() * 2 + 2));
-                payload.extend_from_slice(secret.expose().as_bytes());
-                payload.push(b'\n');
-                if repeat_for_confirmation {
-                    // Some 7-Zip builds prompt twice (Enter + Reenter) when `-p` reads from stdin.
+        let timeout_secs = self.config.command_timeout.as_secs();
+        let fut = async move {
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Some(secret) = password {
+                    let mut payload =
+                        Zeroizing::new(Vec::with_capacity(secret.expose().len() * 2 + 2));
                     payload.extend_from_slice(secret.expose().as_bytes());
                     payload.push(b'\n');
+                    if repeat_for_confirmation {
+                        // Some 7-Zip builds prompt twice (Enter + Reenter) when `-p` reads from stdin.
+                        payload.extend_from_slice(secret.expose().as_bytes());
+                        payload.push(b'\n');
+                    }
+                    // Ignore BrokenPipe if 7-Zip already rejected or didn't need a second confirmation prompt.
+                    let _ = stdin.write_all(&payload).await;
+                    let _ = stdin.flush().await;
                 }
-                let _ = stdin.write_all(&payload).await;
-                let _ = stdin.flush().await;
+                // Close stdin immediately so 7-Zip never blocks waiting for interactive input.
+                drop(stdin);
             }
-            // Close stdin immediately so 7-Zip never blocks waiting for interactive input.
-            drop(stdin);
-        }
+            child.wait_with_output().await
+        };
 
-        let timeout_secs = self.config.command_timeout.as_secs();
-        tokio::time::timeout(self.config.command_timeout, child.wait_with_output())
+        tokio::time::timeout(self.config.command_timeout, fut)
             .await
             .map_err(|_| ArchiverError::Timeout(timeout_secs))?
             .map_err(ArchiverError::ProcessIo)
@@ -593,38 +717,60 @@ fn validate_optional_password(
     Ok(Some(secret))
 }
 
-/// Parses `7z l -slt` member sections into structured entries for pre-extraction security checks.
-#[must_use]
-pub fn parse_slt_members(listing: &str) -> Vec<ArchiveMemberInfo> {
-    let Some((_, entries_part)) = listing.split_once("----------") else {
-        return Vec::new();
-    };
+/// Strictly parses `7z l -slt` member sections into structured entries, failing closed on
+/// newline injection, duplicate keys, hard links, NTFS alternate streams, anti-items, Unix special
+/// files, and missing/unparseable sizes (#116).
+pub fn parse_slt_members_strict(listing: &str) -> Result<Vec<ArchiveMemberInfo>, ArchiverError> {
+    let mut lines = listing.lines();
+    let mut found_sep = false;
+    for raw in lines.by_ref() {
+        if raw.trim_end_matches('\r') == "----------" {
+            found_sep = true;
+            break;
+        }
+    }
+    if !found_sep {
+        return Ok(Vec::new());
+    }
+
     let mut members = Vec::new();
     let mut cur_path: Option<String> = None;
-    let mut cur_size: u64 = 0;
+    let mut cur_size: Option<u64> = None;
     let mut cur_dir = false;
     let mut cur_symlink = false;
 
     let flush = |members: &mut Vec<ArchiveMemberInfo>,
                  path: &mut Option<String>,
-                 size: &mut u64,
+                 size: &mut Option<u64>,
                  is_dir: &mut bool,
-                 is_symlink: &mut bool| {
+                 is_symlink: &mut bool|
+     -> Result<(), ArchiverError> {
         if let Some(p) = path.take() {
+            let final_size = match (*is_dir, *is_symlink, size.take()) {
+                (_, _, Some(sz)) => sz,
+                (true, _, None) | (_, true, None) => 0,
+                (false, false, None) => {
+                    return Err(ArchiverError::UnsafeArchiveMember(format!(
+                        "archive member '{p}' is missing a valid numeric Size header"
+                    )));
+                }
+            };
             members.push(ArchiveMemberInfo {
                 path: p,
-                size_bytes: *size,
+                size_bytes: final_size,
                 is_dir: *is_dir,
                 is_symlink: *is_symlink,
             });
+        } else {
+            *size = None;
         }
-        *size = 0;
         *is_dir = false;
         *is_symlink = false;
+        Ok(())
     };
 
-    for raw_line in entries_part.lines() {
-        let line = raw_line.trim();
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
         if line.is_empty() {
             flush(
                 &mut members,
@@ -632,28 +778,97 @@ pub fn parse_slt_members(listing: &str) -> Vec<ArchiveMemberInfo> {
                 &mut cur_size,
                 &mut cur_dir,
                 &mut cur_symlink,
-            );
+            )?;
             continue;
         }
-        if let Some(val) = line.strip_prefix("Path = ") {
-            cur_path = Some(val.to_string());
-        } else if let Some(val) = line.strip_prefix("Size = ") {
-            cur_size = val.trim().parse::<u64>().unwrap_or(0);
-        } else if let Some(val) = line.strip_prefix("Folder = ") {
-            cur_dir = val.trim() == "+";
-        } else if let Some(val) = line.strip_prefix("Symbolic Link = ") {
-            if !val.trim().is_empty() {
-                cur_symlink = true;
+        let Some((key, val)) = line.split_once(" = ") else {
+            return Err(ArchiverError::UnsafeArchiveMember(format!(
+                "malformed non-key-value line in 7-Zip -slt listing: '{line}'"
+            )));
+        };
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '/'))
+        {
+            return Err(ArchiverError::UnsafeArchiveMember(format!(
+                "unexpected header key '{key}' in 7-Zip -slt listing"
+            )));
+        }
+
+        match key {
+            "Path" => {
+                if cur_path.is_some() {
+                    return Err(ArchiverError::UnsafeArchiveMember(
+                        "duplicate 'Path =' line inside single 7-Zip member block".to_string(),
+                    ));
+                }
+                cur_path = Some(val.to_string());
             }
-        } else if let Some(val) = line.strip_prefix("Attributes = ") {
-            let attr = val.trim();
-            if attr.starts_with('D') || attr.starts_with('d') {
-                cur_dir = true;
+            "Size" => {
+                if cur_size.is_some() {
+                    return Err(ArchiverError::UnsafeArchiveMember(
+                        "duplicate 'Size =' line inside single 7-Zip member block".to_string(),
+                    ));
+                }
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<u64>().map_err(|_| {
+                        ArchiverError::UnsafeArchiveMember(format!(
+                            "unparseable 'Size = {val}' in 7-Zip listing"
+                        ))
+                    })?;
+                    cur_size = Some(parsed);
+                }
             }
-            // Windows reparse point (`L`) or Unix symlink mode (`l...` after space).
-            if attr.contains('L') || attr.split_whitespace().any(|tok| tok.starts_with('l')) {
-                cur_symlink = true;
+            "Folder" => {
+                cur_dir = val.trim() == "+";
             }
+            "Symbolic Link" => {
+                if !val.trim().is_empty() {
+                    cur_symlink = true;
+                }
+            }
+            "Hard Link" => {
+                if !val.trim().is_empty() {
+                    return Err(ArchiverError::UnsafeArchiveMember(format!(
+                        "hard-link archive member pointing to '{val}' is forbidden"
+                    )));
+                }
+            }
+            "Alternate Stream" => {
+                if val.trim() == "+" {
+                    return Err(ArchiverError::UnsafeArchiveMember(
+                        "NTFS alternate data stream member is forbidden".to_string(),
+                    ));
+                }
+            }
+            "Anti" => {
+                if val.trim() == "+" {
+                    return Err(ArchiverError::UnsafeArchiveMember(
+                        "7-Zip anti-item member is forbidden".to_string(),
+                    ));
+                }
+            }
+            "Attributes" => {
+                let attr = val.trim();
+                if attr.starts_with('D') || attr.starts_with('d') {
+                    cur_dir = true;
+                }
+                // Windows reparse point (`L`) or Unix symlink mode (`l...` after space).
+                if attr.contains('L') || attr.split_whitespace().any(|tok| tok.starts_with('l')) {
+                    cur_symlink = true;
+                }
+                // Unix special files: FIFO (`p`), socket (`s`), block (`b`), char (`c`) device nodes.
+                if attr.split_whitespace().skip(1).any(|tok| {
+                    tok.len() == 10 && matches!(tok.as_bytes()[0], b'p' | b's' | b'b' | b'c')
+                }) {
+                    return Err(ArchiverError::UnsafeArchiveMember(format!(
+                        "Unix special file attributes '{attr}' are forbidden"
+                    )));
+                }
+            }
+            _ => {}
         }
     }
     flush(
@@ -662,8 +877,14 @@ pub fn parse_slt_members(listing: &str) -> Vec<ArchiveMemberInfo> {
         &mut cur_size,
         &mut cur_dir,
         &mut cur_symlink,
-    );
-    members
+    )?;
+    Ok(members)
+}
+
+/// Parses `7z l -slt` member sections into structured entries for pre-extraction security checks.
+#[must_use]
+pub fn parse_slt_members(listing: &str) -> Vec<ArchiveMemberInfo> {
+    parse_slt_members_strict(listing).unwrap_or_default()
 }
 
 /// Validates every parsed archive member against Zip-Slip traversal, symlinks, directories, and zip-bombs.
@@ -767,7 +988,7 @@ pub fn find_seven_zip_binary() -> Option<PathBuf> {
     }
 
     if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+        for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
             for name in names {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
@@ -890,6 +1111,11 @@ Attributes = D
         let fake_dll = fake_dir.path().join("7z.dll");
         std::fs::write(&fake_dll, b"fake-7z-dll").unwrap();
         let (dll_sha, _) = sha256_file(&fake_dll).unwrap();
+        // Pinning 7z.exe without pinning sibling 7z.dll must fail closed (#116)
+        assert!(matches!(
+            no_dll_archiver.verify_binary(),
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
         let good_dll_archiver =
             SevenZipArchiver::new(fake_cfg.clone().with_expected_dll_sha256(dll_sha)).unwrap();
         assert!(good_dll_archiver.verify_binary().is_ok());
@@ -899,6 +1125,52 @@ Attributes = D
             bad_dll_archiver.verify_binary(),
             Err(ArchiverError::BinaryHashMismatch { .. })
         ));
+
+        // Strict -slt parser hardening checks (#116)
+        assert!(
+            parse_slt_members_strict("----------\nPath = a.bak\nPath = b.bak\nSize = 1\n").is_err()
+        );
+        assert!(
+            parse_slt_members_strict("----------\nPath = a.bak\nSize = 1\nSize = 2\n").is_err()
+        );
+        assert!(
+            parse_slt_members_strict(
+                "----------\nPath = a.bak\nSize = 1\nHard Link = /etc/passwd\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_slt_members_strict("----------\nPath = a.bak\nSize = 1\nAlternate Stream = +\n")
+                .is_err()
+        );
+        assert!(
+            parse_slt_members_strict("----------\nPath = a.bak\nSize = 1\nAnti = +\n").is_err()
+        );
+        assert!(
+            parse_slt_members_strict(
+                "----------\nPath = a.bak\nSize = 1\nAttributes = _ prw-r--r--\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_slt_members_strict("----------\nPath = a.bak\ninjected line\nSize = 1\n")
+                .is_err()
+        );
+        assert!(parse_slt_members_strict("----------\nPath = a.bak\nAttributes = A\n").is_err());
+        // Trailing space preserved so validate_archive_members rejects it
+        let trailing =
+            parse_slt_members_strict("----------\nPath = evil.bak \nSize = 4\n").unwrap();
+        assert!(validate_archive_members(&trailing, None).is_err());
+
+        // Extra switch allowlist directly at archiver boundary (#116)
+        assert!(validate_extra_7z_switch("-m0=lzma2").is_ok());
+        assert!(validate_extra_7z_switch("-mhe=on").is_ok());
+        assert!(validate_extra_7z_switch("-mhe=off").is_err());
+        assert!(validate_extra_7z_switch("-v10m").is_err());
+        assert!(validate_extra_7z_switch("-sdel").is_err());
+        assert!(validate_extra_7z_switch("-psecret").is_err());
+        assert!(validate_extra_7z_switch("@listfile").is_err());
+        assert!(validate_extra_7z_switch("-m0=").is_err());
 
         // Empty / whitespace / newline passwords must be rejected cleanly
         let empty = SecretString::new("   ");
@@ -953,8 +1225,19 @@ Attributes = D
             ));
         }
 
-        // Pinned valid hash succeeds.
+        // Pinned valid hash succeeds (including sibling 7z.dll on Windows, #116).
         cfg = cfg.with_expected_sha256(bin_hash);
+        if cfg!(windows)
+            && cfg
+                .binary_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("7z.exe"))
+            && let Some(parent) = cfg.binary_path.parent()
+        {
+            let (dll_hash, _) = sha256_file(&parent.join("7z.dll")).unwrap();
+            cfg = cfg.with_expected_dll_sha256(dll_hash);
+        }
         let archiver = SevenZipArchiver::new(cfg).unwrap();
 
         let dir = tempdir().unwrap();
@@ -964,7 +1247,8 @@ Attributes = D
         let (orig_hash, _) = sha256_file(&input).unwrap();
 
         let archive = dir.path().join("eazybusiness_FULL.7z");
-        let password = SecretString::new("Db2Worm-Test-Passphrase!2026");
+        // Verify cross-platform UTF-8 passphrase (`-sccUTF-8`) with German umlauts & Euro sign (#116)!
+        let password = SecretString::new("Db2Worm-Passwort-äöüß-€-2026!");
 
         // Empty password must NEVER downgrade silently to unencrypted archive!
         let blank_pw = SecretString::new("   ");
@@ -1065,18 +1349,34 @@ Attributes = D
             .await
             .unwrap();
 
-        // Standard ZIP + AES-256 + extra switches + split volume roundtrip
+        // Standard ZIP + AES-256 + extra switches roundtrip:
+        // WinZip AES-256 only accepts ASCII passphrases, so non-ASCII fails clearly while ASCII roundtrips cleanly.
         let mut zip_cfg = archiver.config().clone();
         zip_cfg.format = ArchiveFormatKind::Zip;
         zip_cfg.extra_switches = vec!["-mmt=2".to_string()];
         let zip_archiver = SevenZipArchiver::new(zip_cfg).unwrap();
         let zip_out = dir.path().join("sample.zip");
+        assert!(matches!(
+            zip_archiver
+                .compress_file(&input, &zip_out, Some(&password))
+                .await,
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
+        let ascii_pw = SecretString::new("Db2Worm-Ascii-Zip-2026!");
         let zip_res = zip_archiver
-            .compress_file(&input, &zip_out, Some(&password))
+            .compress_file(&input, &zip_out, Some(&ascii_pw))
             .await
             .unwrap();
         assert!(zip_res.encrypted);
         assert!(!zip_res.header_encrypted);
+        let zip_extract_dir = dir.path().join("zip_restored");
+        zip_archiver
+            .extract_archive(&zip_out, &zip_extract_dir, Some(&ascii_pw))
+            .await
+            .unwrap();
+        assert!(
+            verify_file_sha256(&zip_extract_dir.join("eazybusiness_FULL.bak"), &orig_hash).unwrap()
+        );
 
         // Multi-volume split_volume_mb MUST be rejected cleanly so multi-part archives never truncate silently (#90)
         let mut split_cfg = archiver.config().clone();
@@ -1115,5 +1415,43 @@ Attributes = D
             SevenZipArchiver::new(missing_bin),
             Err(ArchiverError::BinaryNotFound)
         ));
+
+        // Password validation & binary SHA-256 verification error paths
+        let empty_pw = SecretString::new("   ");
+        assert!(matches!(
+            archiver
+                .compress_file(&input, &archive, Some(&empty_pw))
+                .await,
+            Err(ArchiverError::EmptyPassword)
+        ));
+        let ctrl_pw = SecretString::new("bad\npass");
+        assert!(matches!(
+            archiver
+                .compress_file(&input, &archive, Some(&ctrl_pw))
+                .await,
+            Err(ArchiverError::InvalidPassword)
+        ));
+        let mut bad_sw_cfg = archiver.config().clone();
+        bad_sw_cfg.extra_switches = vec!["-mx=5".to_string()];
+        assert!(matches!(
+            SevenZipArchiver::new(bad_sw_cfg),
+            Err(ArchiverError::UnsupportedConfig(_))
+        ));
+        let mut bad_sha_cfg = archiver
+            .config()
+            .clone()
+            .with_expected_sha256("0".repeat(64))
+            .with_expected_dll_sha256("0".repeat(64));
+        bad_sha_cfg.extra_switches = vec!["-m0=lzma2".to_string()];
+        let bad_sha_archiver = SevenZipArchiver::new(bad_sha_cfg).unwrap();
+        assert!(matches!(
+            bad_sha_archiver.compress_file(&input, &archive, None).await,
+            Err(ArchiverError::BinaryHashMismatch { .. })
+        ));
+        // Valid matching binary hash succeeds
+        let (real_bin_sha, _) = sha256_file(&archiver.config().binary_path).unwrap();
+        let ok_sha_cfg = archiver.config().clone().with_expected_sha256(real_bin_sha);
+        let ok_sha_archiver = SevenZipArchiver::new(ok_sha_cfg).unwrap();
+        assert!(ok_sha_archiver.detect_version().await.is_ok());
     }
 }

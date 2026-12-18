@@ -201,15 +201,15 @@ pub fn validate_single_filename(name: &str, field: &str) -> Result<(), CoreError
     if name.is_empty()
         || name != name.trim()
         || name.ends_with('.')
-        || name
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
+        || name.chars().any(|c| {
+            matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()
+        })
     {
         return Err(CoreError::InvalidManifest(format!(
             "{field} must be a safe single filename without path traversal or control characters"
         )));
     }
-    let stem = name.split('.').next().unwrap_or("");
+    let stem = name.split('.').next().unwrap_or("").trim_end();
     if WINDOWS_RESERVED_DEVICES
         .iter()
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
@@ -221,7 +221,9 @@ pub fn validate_single_filename(name: &str, field: &str) -> Result<(), CoreError
     Ok(())
 }
 
-/// Replaces unsafe filename characters so database names cannot cause path traversal.
+/// Replaces unsafe filename characters so database names cannot cause path traversal,
+/// collide with Windows reserved device names (`CON`, `AUX`, `NUL`, ...), or collide
+/// with internal DB2WORM storage directories (`_staging`, `_probe`, `_worm_probes`, ...).
 #[must_use]
 pub fn sanitize_identifier(input: &str) -> String {
     let cleaned: String = input
@@ -235,8 +237,14 @@ pub fn sanitize_identifier(input: &str) -> String {
         })
         .collect();
     if cleaned.is_empty() {
-        "unnamed".to_string()
-    } else {
-        cleaned
+        return "unnamed".to_string();
     }
+    if WINDOWS_RESERVED_DEVICES
+        .iter()
+        .any(|reserved| cleaned.eq_ignore_ascii_case(reserved))
+        || is_internal_storage_dir(&cleaned)
+    {
+        return format!("db_{cleaned}");
+    }
+    cleaned
 }

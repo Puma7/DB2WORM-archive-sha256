@@ -116,6 +116,12 @@ mod tests {
         assert_eq!(over.free_bytes, 0);
         assert_eq!(over.avg_daily_bytes, 0);
         assert_eq!(over.recommended_extra_bytes, 0);
+
+        // Large-volume forecast (`used_bytes > u64::MAX / 100`) must compute exact percentage in u128 (#121)!
+        let huge_quota = 4_000_000_000_000_000_000u64;
+        let huge_used = 1_000_000_000_000_000_000u64; // 25% exactly; overflows u64 when * 100!
+        let huge = compute_storage_forecast(&[], huge_used, huge_quota, 35, now);
+        assert_eq!(huge.usage_percent, 25);
     }
 
     #[test]
@@ -755,6 +761,55 @@ mod tests {
         assert!(!da_del.contains(&log_quiet_post_diff.backup_id));
         assert!(!da_del.contains(&log_post_diff_bridge.backup_id));
         assert_eq!(da_plan.protected_by_chain, 5);
+
+        // Regression test for #121: multi-engine grouping (same DB name on MS SQL & PG must stay isolated),
+        // blank source_id normalized to database_name, case-variant DB names unified, and extreme
+        // `require_fresh_full_hours` clamped without panicking!
+        let mut pg_old = mk_manifest_at(
+            "shared",
+            BackupKind::Full,
+            now - Duration::days(60),
+            GIB,
+            false,
+        );
+        pg_old.engine = DatabaseEngine::PostgreSql;
+        pg_old.source_id = Some("   ".to_string());
+        let mut mssql_fresh = mk_manifest_at(
+            "SHARED",
+            BackupKind::Full,
+            now - Duration::hours(1),
+            GIB,
+            false,
+        );
+        mssql_fresh.engine = DatabaseEngine::MsSql;
+        let mut mssql_old_lower = mk_manifest_at(
+            "shared",
+            BackupKind::Full,
+            now - Duration::days(60),
+            GIB,
+            false,
+        );
+        mssql_old_lower.engine = DatabaseEngine::MsSql;
+        mssql_old_lower.source_id = Some(String::new());
+        let multi_engine_plan = plan_retention(
+            &[pg_old.clone(), mssql_fresh.clone(), mssql_old_lower.clone()],
+            &default_pol,
+            now,
+        );
+        // MS SQL bucket has fresh FULL -> old lowercase `shared` is deletable; PG bucket lacks fresh FULL -> aborted & NOT deleted!
+        assert!(multi_engine_plan.aborted_no_fresh_full);
+        assert_eq!(multi_engine_plan.deletable.len(), 1);
+        assert_eq!(
+            multi_engine_plan.deletable[0].backup_id,
+            mssql_old_lower.backup_id
+        );
+
+        // Extreme `require_fresh_full_hours` must not panic chrono::Duration!
+        let huge_hours_pol = RetentionPolicy {
+            require_fresh_full_hours: i64::MAX,
+            ..default_pol
+        };
+        let _ = plan_retention(&[mssql_fresh], &huge_hours_pol, now);
     }
 
     #[tokio::test]
@@ -890,7 +945,22 @@ mod tests {
                 .is_empty()
         );
 
-        // Regression test for #30: lifecycle retirement removes deleted archives from active totals & restore selection
+        // Also test audit search escaping `%` / `_` literals and matching `error_code` (#121)
+        assert_eq!(
+            store.list_audit_events(Some("E_TEST"), 10).unwrap().len(),
+            1
+        );
+        assert!(
+            store.list_audit_events(Some("%"), 10).unwrap().is_empty(),
+            "literal '%' must be escaped in LIKE search"
+        );
+        assert!(
+            store.list_audit_events(Some("___"), 10).unwrap().is_empty(),
+            "literal '_' must be escaped in LIKE search"
+        );
+
+        // Regression test for #30 & #121: `pending_delete` rows MUST NOT be returned by
+        // `list_backups_for_retention` (they must never satisfy restore-chain or fresh-FULL anchors!)
         let (cnt_before, bytes_before) = store.active_storage_totals().unwrap();
         assert_eq!(cnt_before, 4);
         assert!(bytes_before > 0);
@@ -912,7 +982,7 @@ mod tests {
                 .list_backups_for_retention("eazybusiness", "synology-1")
                 .unwrap()
                 .len(),
-            3
+            2
         );
         assert_eq!(
             store
@@ -935,6 +1005,83 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+
+        // Regression test for #121: `reconstruct_from_storage` MUST skip orphaned, oversized,
+        // non-UTF-8, malformed JSON, nested-dir, and internal `_worm_probes` entries cleanly!
+        let orphan_m = mk_manifest_at("orphan_rec", BackupKind::Full, Utc::now(), 1024, false);
+        let orphan_dir = nas_dir.join("DB2WORM").join("orphan_rec").join("FULL");
+        std::fs::create_dir_all(orphan_dir.join("nested_sub")).unwrap();
+        std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_worm_probes")).unwrap();
+        std::fs::write(
+            nas_dir
+                .join("DB2WORM")
+                .join("_worm_probes")
+                .join("probe.txt"),
+            b"probe",
+        )
+        .unwrap();
+        std::fs::write(
+            orphan_dir.join(orphan_m.manifest_file_name()),
+            orphan_m.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            orphan_dir.join("bad_utf8.manifest.json"),
+            [0xFF, 0xFE, 0xFD],
+        )
+        .unwrap();
+        std::fs::write(orphan_dir.join("bad_json.manifest.json"), b"{corrupt").unwrap();
+        std::fs::write(
+            orphan_dir.join("oversized.manifest.json"),
+            vec![b' '; MAX_MANIFEST_BYTES + 16],
+        )
+        .unwrap();
+        let fresh_store = CatalogStore::open_in_memory().unwrap();
+        let rec_count = fresh_store
+            .reconstruct_from_storage("synology-1", &backend, "DB2WORM")
+            .await
+            .unwrap();
+        assert_eq!(
+            rec_count, 1,
+            "only manifests with an existing non-empty archive may be reconstructed"
+        );
+
+        // Cover PostgreSQL `database_summaries` (`Full` anchor & non-`Full` -> `None`)
+        let mut pg_full = mk_manifest_at("pg_app", BackupKind::Full, Utc::now(), 2048, false);
+        pg_full.engine = DatabaseEngine::PostgreSql;
+        pg_full.mssql_lsn = None;
+        fresh_store
+            .record_backup("synology-1", "DB2WORM/pg_app/FULL/pg.7z", &pg_full)
+            .unwrap();
+        let mut pg_log_only = mk_manifest_at("pg_no_full", BackupKind::Log, Utc::now(), 512, false);
+        pg_log_only.engine = DatabaseEngine::PostgreSql;
+        pg_log_only.mssql_lsn = None;
+        fresh_store
+            .record_backup("synology-1", "DB2WORM/pg_no_full/LOG/pg.7z", &pg_log_only)
+            .unwrap();
+        let pg_sums = fresh_store.database_summaries().unwrap();
+        assert!(
+            pg_sums
+                .iter()
+                .any(|s| s.database_name == "pg_app" && s.recoverable_until_utc.is_some())
+        );
+        assert!(
+            pg_sums
+                .iter()
+                .any(|s| s.database_name == "pg_no_full" && s.recoverable_until_utc.is_none())
+        );
+
+        // Cover CatalogStore::open parent-creation error & empty reconstruct subdir
+        let blocker = nas_dir.join("not_a_dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert!(CatalogStore::open(&blocker.join("catalog.db")).is_err());
+        assert_eq!(
+            fresh_store
+                .reconstruct_from_storage("synology-1", &backend, "DB2WORM_MISSING_SUBDIR")
+                .await
+                .unwrap(),
+            0
         );
     }
 
@@ -1023,11 +1170,12 @@ mod tests {
                 .unwrap(),
             Some(8 * GIB)
         );
+        // Unknown `source_id` must NOT borrow another distinct server's FULL size (#121)!
         assert_eq!(
             store
                 .latest_full_original_size("eazybusiness", Some("mssql:srv-c:1433:-:eazybusiness"))
                 .unwrap(),
-            Some(8 * GIB)
+            None
         );
         assert_eq!(
             store.latest_full_original_size("unknown", None).unwrap(),
@@ -1081,6 +1229,67 @@ mod tests {
         let (pruned_audit, pruned_deleted) = store.prune_old_records(90, 90, now).unwrap();
         assert_eq!(pruned_audit, 1);
         assert_eq!(pruned_deleted, 1);
+
+        // Cover retention fresh-FULL clamp boundary (`MAX_POLICY_DAYS * 24` kills `* -> +` and `* -> /` mutants;
+        // MAX_POLICY_DAYS = 365_000, so 365_000 + 24 = 365_024 < 500_000 < 365_000 * 24 = 8_760_000)
+        let ancient_full = mk_manifest_at(
+            "long_ret",
+            BackupKind::Full,
+            now - Duration::hours(500_000),
+            1024,
+            false,
+        );
+        let very_old_full = mk_manifest_at(
+            "long_ret",
+            BackupKind::Full,
+            now - Duration::hours(600_000),
+            1024,
+            false,
+        );
+        let long_policy = RetentionPolicy {
+            retention_days: 22_000,
+            worm_lock_days: 30,
+            require_fresh_full_hours: 1_000_000,
+        };
+        let long_plan = plan_retention(&[very_old_full, ancient_full], &long_policy, now);
+        assert!(
+            !long_plan.aborted_no_fresh_full,
+            "500,000h-old FULL must satisfy require_fresh_full_hours=1,000,000 (clamped at MAX_POLICY_DAYS*24)"
+        );
+        assert_eq!(long_plan.deletable.len(), 1);
+
+        // Exercise remaining CatalogStore query & update paths (including case-insensitive fallback)
+        assert_eq!(
+            store
+                .update_worm_level(old_m.backup_id, "nas", WormProtectionLevel::Verified)
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .latest_full_original_size("nonexistent_db", None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .latest_full_original_size("EAZYBUSINESS", Some("mssql:srv-a:1433:-:eazybusiness"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .latest_full_original_size("EAZYBUSINESS", None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!store.list_backups(None, 10).unwrap().is_empty());
+        assert!(
+            store
+                .list_backups(Some("nonexistent_db"), 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     trait TempHelper {

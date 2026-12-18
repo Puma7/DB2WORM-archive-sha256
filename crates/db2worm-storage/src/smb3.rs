@@ -18,12 +18,14 @@ use smb::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 
-use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path};
+use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path, temp_download_path};
 use crate::error::StorageError;
 
-/// SMB3 streaming block size (1 MiB, standard SMB 3.0+ large-MTU chunk for WAN/Tailscale throughput;
-/// `smb` negotiates/slices partial writes cleanly, #105).
-const SMB_IO_CHUNK_BYTES: usize = 1024 * 1024;
+/// SMB3 streaming block size (64 KiB = 1 SMB2 credit).
+/// `smb 0.13`'s `File::write_block` / `read_block` do not slice requests to the server's
+/// negotiated `max_read_size`/`max_write_size`; 1 MiB requests require 16 credits and can
+/// deadlock on Samba/NAS configurations granting fewer credits (#120).
+const SMB_IO_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_SMB_TIMEOUT_SECS: u64 = 30;
 /// MS-ERREF `STATUS_CANNOT_DELETE` (0xC0000121) — frequently returned by WORM / immutable shares.
 const NTSTATUS_CANNOT_DELETE: u32 = 0xC000_0121;
@@ -177,23 +179,40 @@ impl StorageBackend for Smb3StorageBackend {
             }
             current.push_str(segment);
             let target = self.share_root.clone().with_path(&current);
-            let args = FileCreateArgs::default()
-                .with_disposition(CreateDisposition::OpenIf)
+            // Open existing ancestors with read-only permissions first so read-only intermediate
+            // directories succeed; only request create/add_subdirectory when missing (#120).
+            let open_existing = FileCreateArgs::default()
+                .with_disposition(CreateDisposition::Open)
                 .with_attributes(FileAttributes::new().with_directory(true))
                 .with_options(CreateOptions::new().with_directory_file(true))
                 .with_desired_access(
                     DirAccessMask::new()
                         .with_list_directory(true)
-                        .with_add_subdirectory(true)
-                        .with_add_file(true)
                         .with_synchronize(true)
                         .into(),
                 );
-            let resource = self
-                .client
-                .create_file(&target, &args)
-                .await
-                .map_err(|err| map_smb_error(&current, err))?;
+            let resource = match self.client.create_file(&target, &open_existing).await {
+                Ok(res) => res,
+                Err(err) if is_not_found(&err) => {
+                    let create_args = FileCreateArgs::default()
+                        .with_disposition(CreateDisposition::OpenIf)
+                        .with_attributes(FileAttributes::new().with_directory(true))
+                        .with_options(CreateOptions::new().with_directory_file(true))
+                        .with_desired_access(
+                            DirAccessMask::new()
+                                .with_list_directory(true)
+                                .with_add_subdirectory(true)
+                                .with_add_file(true)
+                                .with_synchronize(true)
+                                .into(),
+                        );
+                    self.client
+                        .create_file(&target, &create_args)
+                        .await
+                        .map_err(|e| map_smb_error(&current, e))?
+                }
+                Err(err) => return Err(map_smb_error(&current, err)),
+            };
             close_resource(resource).await;
         }
         Ok(())
@@ -265,10 +284,7 @@ impl StorageBackend for Smb3StorageBackend {
         // Open local file BEFORE creating remote `.part` so missing sources never leave empty locked files (#50).
         let mut reader = tokio::fs::File::open(local_path).await?;
         let (win_rel, target) = self.unc_for(rel_dest)?;
-        let args = FileCreateArgs::make_create_new(
-            FileAttributes::new().with_archive(true),
-            CreateOptions::new().with_non_directory_file(true),
-        );
+        let args = make_create_new_write_only();
         let resource = self
             .client
             .create_file(&target, &args)
@@ -332,10 +348,7 @@ impl StorageBackend for Smb3StorageBackend {
 
     async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
         let (win_rel, target) = self.unc_for(rel_dest)?;
-        let args = FileCreateArgs::make_create_new(
-            FileAttributes::new().with_archive(true),
-            CreateOptions::new().with_non_directory_file(true),
-        );
+        let args = make_create_new_write_only();
         let resource = self
             .client
             .create_file(&target, &args)
@@ -390,6 +403,72 @@ impl StorageBackend for Smb3StorageBackend {
         read_res
     }
 
+    async fn read_bytes_capped(
+        &self,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        let (win_rel, target) = self.unc_for(rel_path)?;
+        let args = FileCreateArgs::make_open_existing(
+            FileAccessMask::new()
+                .with_file_read_data(true)
+                .with_file_read_attributes(true)
+                .with_synchronize(true),
+        );
+        let resource = self
+            .client
+            .create_file(&target, &args)
+            .await
+            .map_err(|err| map_smb_error(&win_rel, err))?;
+
+        let file = match resource {
+            Resource::File(f) => f,
+            other => {
+                close_resource(other).await;
+                return Err(StorageError::InvalidPath(format!(
+                    "'{win_rel}' is not a file"
+                )));
+            }
+        };
+
+        let read_res: Result<Vec<u8>, StorageError> = async {
+            if let Ok(len) = file.get_len().await
+                && len > max_bytes as u64
+            {
+                return Err(StorageError::RemoteManifestInvalid {
+                    path: win_rel.clone(),
+                    detail: format!(
+                        "remote file size ({len} B) exceeds {max_bytes} byte safety limit"
+                    ),
+                });
+            }
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; SMB_IO_CHUNK_BYTES];
+            let mut offset: u64 = 0;
+            loop {
+                let n = file
+                    .read_block(&mut buf, offset, None, false)
+                    .await
+                    .map_err(|err| map_io_error(&win_rel, err))?;
+                if n == 0 {
+                    break;
+                }
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(StorageError::RemoteManifestInvalid {
+                        path: win_rel.clone(),
+                        detail: format!("remote file exceeded {max_bytes} byte safety limit"),
+                    });
+                }
+                out.extend_from_slice(&buf[..n]);
+                offset = offset.saturating_add(n as u64);
+            }
+            Ok(out)
+        }
+        .await;
+        let _ = file.close().await;
+        read_res
+    }
+
     async fn read_file_to_local(
         &self,
         rel_path: &str,
@@ -418,11 +497,16 @@ impl StorageBackend for Smb3StorageBackend {
             }
         };
 
+        let tmp_dest = temp_download_path(local_dest);
         let stream_res: Result<u64, StorageError> = async {
             if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let mut writer = tokio::fs::File::create(local_dest).await?;
+            let mut writer = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_dest)
+                .await?;
             let mut buf = vec![0u8; SMB_IO_CHUNK_BYTES];
             let mut offset: u64 = 0;
             loop {
@@ -437,10 +521,15 @@ impl StorageBackend for Smb3StorageBackend {
                 offset = offset.saturating_add(n as u64);
             }
             writer.sync_all().await?;
+            drop(writer);
+            tokio::fs::rename(&tmp_dest, local_dest).await?;
             Ok(offset)
         }
         .await;
         let _ = file.close().await;
+        if stream_res.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+        }
         stream_res
     }
 
@@ -552,10 +641,14 @@ impl StorageBackend for Smb3StorageBackend {
             file_name: to_win.as_str().into(),
         };
 
-        let res = file
-            .set_info(rename_info)
-            .await
-            .map_err(|err| map_smb_error(&from_win, err));
+        let res = file.set_info(rename_info).await.map_err(|err| {
+            let err_path = if extract_status(&err) == Some(Status::ObjectNameCollision as u32) {
+                &to_win
+            } else {
+                &from_win
+            };
+            map_smb_error(err_path, err)
+        });
         let _ = file.close().await;
         res
     }
@@ -619,6 +712,21 @@ impl StorageBackend for Smb3StorageBackend {
     async fn close(&self) -> Result<(), StorageError> {
         Smb3StorageBackend::close(self).await
     }
+}
+
+/// Minimal write-only `CreateDisposition::Create` args (avoiding `GENERIC_ALL`, which strict
+/// WORM/append-only SMB shares can reject, #120).
+fn make_create_new_write_only() -> FileCreateArgs {
+    FileCreateArgs::default()
+        .with_disposition(CreateDisposition::Create)
+        .with_attributes(FileAttributes::new().with_archive(true))
+        .with_options(CreateOptions::new().with_non_directory_file(true))
+        .with_desired_access(
+            FileAccessMask::new()
+                .with_file_write_data(true)
+                .with_file_write_attributes(true)
+                .with_synchronize(true),
+        )
 }
 
 async fn write_all_and_close(
@@ -741,17 +849,112 @@ fn map_io_error(path: &str, err: std::io::Error) -> StorageError {
             detail: err.to_string(),
         };
     }
-    // `smb` wraps NTSTATUS write/flush errors inside `io::ErrorKind::Other`; classify them accurately (#50).
-    if let Some(inner) = err.get_ref().and_then(|e| e.downcast_ref::<smb::Error>())
-        && let Some(code) = extract_status(inner)
-        && (code == Status::AccessDenied as u32
-            || code == NTSTATUS_CANNOT_DELETE
-            || code == NTSTATUS_MEDIA_WRITE_PROTECTED)
+    // `smb` wraps NTSTATUS write/flush errors inside `io::ErrorKind::Other`; classify both typed
+    // downcasts and stringified NTSTATUS errors (`smb 0.13` converts `smb::Error` via `.to_string()`, #120).
+    if let Some(inner) = err.get_ref().and_then(|e| e.downcast_ref::<smb::Error>()) {
+        if let Some(code) = extract_status(inner) {
+            if code == Status::AccessDenied as u32
+                || code == NTSTATUS_CANNOT_DELETE
+                || code == NTSTATUS_MEDIA_WRITE_PROTECTED
+            {
+                return StorageError::AccessDenied {
+                    path: path.to_string(),
+                    detail: inner.to_string(),
+                };
+            }
+            if code == Status::ObjectNameCollision as u32 {
+                return StorageError::AlreadyExists(path.to_string());
+            }
+            if code == Status::ObjectNameNotFound as u32
+                || code == Status::ObjectPathNotFound as u32
+            {
+                return StorageError::NotFound(path.to_string());
+            }
+        }
+        if matches!(inner, smb::Error::MissingPermissions(_)) {
+            return StorageError::AccessDenied {
+                path: path.to_string(),
+                detail: inner.to_string(),
+            };
+        }
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    if [
+        "accessdenied",
+        "access_denied",
+        "access denied",
+        "0xc0000022",
+        "c0000022",
+        "cannot_delete",
+        "cannotdelete",
+        "0xc0000121",
+        "c0000121",
+        "media_write_protected",
+        "mediawriteprotected",
+        "0xc00000a2",
+        "c00000a2",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
     {
         return StorageError::AccessDenied {
             path: path.to_string(),
-            detail: inner.to_string(),
+            detail: err.to_string(),
         };
     }
+    if lower.contains("objectnamecollision")
+        || lower.contains("object_name_collision")
+        || lower.contains("0xc0000035")
+    {
+        return StorageError::AlreadyExists(path.to_string());
+    }
+    if lower.contains("objectnamenotfound")
+        || lower.contains("objectpathnotfound")
+        || lower.contains("0xc0000034")
+        || lower.contains("0xc000003a")
+    {
+        return StorageError::NotFound(path.to_string());
+    }
     StorageError::Io(err)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod smb3_tests {
+    use super::*;
+
+    #[test]
+    fn map_io_error_classifies_stringified_ntstatus_worm_errors() {
+        assert_eq!(SMB_IO_CHUNK_BYTES, 64 * 1024);
+        for msg in [
+            "ReceivedErrorMessage(AccessDenied, ...)",
+            "UnexpectedMessageStatus(0xC0000022)",
+            "STATUS_CANNOT_DELETE (0xC0000121)",
+            "STATUS_MEDIA_WRITE_PROTECTED (0xc00000a2)",
+        ] {
+            let err = std::io::Error::other(msg);
+            assert!(
+                matches!(
+                    map_io_error("DB2WORM\\a.7z", err),
+                    StorageError::AccessDenied { .. }
+                ),
+                "message '{msg}' must map to AccessDenied"
+            );
+        }
+        assert!(matches!(
+            map_io_error(
+                "DB2WORM\\a.7z",
+                std::io::Error::other("ObjectNameCollision")
+            ),
+            StorageError::AlreadyExists(_)
+        ));
+        assert!(matches!(
+            map_io_error("DB2WORM\\a.7z", std::io::Error::other("0xC0000034")),
+            StorageError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_io_error("DB2WORM\\a.7z", std::io::Error::other("network reset")),
+            StorageError::Io(_)
+        ));
+    }
 }

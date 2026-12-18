@@ -48,7 +48,7 @@ pub fn find_tailscale_binary() -> Option<PathBuf> {
         } else {
             "tailscale"
         };
-        for dir in std::env::split_paths(&path_var) {
+        for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
             let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);

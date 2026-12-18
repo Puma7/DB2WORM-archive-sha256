@@ -60,9 +60,49 @@ pub trait StorageBackend: Send + Sync {
         rel_dest: &str,
     ) -> Result<u64, StorageError>;
 
+    /// Streams `local_path` to `rel_dest` while optionally verifying that the exact bytes
+    /// transmitted match `expected_sha256` (lowercase hex) before finalizing publication (#120).
+    async fn write_file_from_local_checked(
+        &self,
+        local_path: &Path,
+        rel_dest: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<u64, StorageError> {
+        let _ = expected_sha256;
+        self.write_file_from_local(local_path, rel_dest).await
+    }
+
     async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError>;
 
     async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError>;
+
+    /// Reads a remote file into memory only up to `max_bytes`, checking remote size before
+    /// allocating to prevent OOM on rogue/corrupt manifest files (#120).
+    async fn read_bytes_capped(
+        &self,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        if let Some(sz) = self.file_size(rel_path).await?
+            && sz > max_bytes as u64
+        {
+            return Err(StorageError::RemoteManifestInvalid {
+                path: rel_path.to_string(),
+                detail: format!("remote file size ({sz} B) exceeds {max_bytes} byte safety limit"),
+            });
+        }
+        let bytes = self.read_bytes(rel_path).await?;
+        if bytes.len() > max_bytes {
+            return Err(StorageError::RemoteManifestInvalid {
+                path: rel_path.to_string(),
+                detail: format!(
+                    "remote file size ({} B) exceeds {max_bytes} byte safety limit",
+                    bytes.len()
+                ),
+            });
+        }
+        Ok(bytes)
+    }
 
     /// Streams a remote object directly into `local_dest` without buffering the whole archive in RAM (#27).
     async fn read_file_to_local(
@@ -75,7 +115,25 @@ pub trait StorageBackend: Send + Sync {
         if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(local_dest, &bytes).await?;
+        let tmp_dest = temp_download_path(local_dest);
+        let write_res: Result<(), std::io::Error> = async {
+            use tokio::io::AsyncWriteExt as _;
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_dest)
+                .await?;
+            f.write_all(&bytes).await?;
+            f.sync_all().await?;
+            drop(f);
+            tokio::fs::rename(&tmp_dest, local_dest).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_res {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(StorageError::Io(err));
+        }
         Ok(len)
     }
 
@@ -132,5 +190,19 @@ pub trait StorageBackend: Send + Sync {
     /// Cleanly releases underlying network sessions (e.g., SMB3 tree disconnect/logoff, #105).
     async fn close(&self) -> Result<(), StorageError> {
         Ok(())
+    }
+}
+
+/// Builds a unique sibling `.dl.<id>.tmp` path so interrupted downloads never leave a truncated
+/// destination file behind (#120).
+pub(crate) fn temp_download_path(local_dest: &Path) -> std::path::PathBuf {
+    let fname = local_dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    let tmp_name = format!(".{fname}.dl.{}.tmp", db2worm_core::BackupId::new());
+    match local_dest.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => std::path::PathBuf::from(tmp_name),
     }
 }

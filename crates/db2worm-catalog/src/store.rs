@@ -196,7 +196,10 @@ impl CatalogStore {
 
         match migrate_res {
             Ok(()) => {
-                self.conn.execute_batch("COMMIT;")?;
+                if let Err(err) = retry_on_sqlite_busy(|| self.conn.execute_batch("COMMIT;")) {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    return Err(err.into());
+                }
                 Ok(())
             }
             Err(err) => {
@@ -300,7 +303,10 @@ impl CatalogStore {
 
         match batch_res {
             Ok(count) => {
-                self.conn.execute_batch("COMMIT;")?;
+                if let Err(err) = retry_on_sqlite_busy(|| self.conn.execute_batch("COMMIT;")) {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    return Err(err.into());
+                }
                 Ok(count)
             }
             Err(err) => {
@@ -342,9 +348,13 @@ impl CatalogStore {
         deleted_keep_days: i64,
         now_utc: DateTime<Utc>,
     ) -> Result<(usize, usize), CatalogError> {
-        let audit_cutoff = (now_utc - chrono::Duration::days(audit_keep_days.max(1))).to_rfc3339();
-        let deleted_cutoff_epoch =
-            (now_utc - chrono::Duration::days(deleted_keep_days.max(1))).timestamp();
+        const MAX_KEEP_DAYS: i64 = 365_000;
+        let audit_cutoff = (now_utc
+            - chrono::Duration::days(audit_keep_days.clamp(1, MAX_KEEP_DAYS)))
+        .to_rfc3339();
+        let deleted_cutoff_epoch = (now_utc
+            - chrono::Duration::days(deleted_keep_days.clamp(1, MAX_KEEP_DAYS)))
+        .timestamp();
         let audit_pruned = self.conn.execute(
             "DELETE FROM audit_events WHERE timestamp_utc < ?1",
             params![audit_cutoff],
@@ -371,8 +381,9 @@ impl CatalogStore {
         Ok(updated)
     }
 
-    /// Lists all `active` and `pending_delete` backups for a target database without a hard 10k row cap
-    /// so high-frequency LOG histories never hide older expired backups from retention (#30).
+    /// Lists ONLY `active` backups for a target database without a hard 10k row cap so high-frequency
+    /// LOG histories never hide older expired backups, and already-pruned `pending_delete` rows can
+    /// NEVER satisfy restore-chain or fresh-FULL safety anchors (#30, #121).
     pub fn list_backups_for_retention(
         &self,
         database_name: &str,
@@ -383,7 +394,7 @@ impl CatalogStore {
              FROM backups
              WHERE database_name = ?1
                AND target_id = ?2
-               AND lifecycle_state IN ('active', 'pending_delete')
+               AND lifecycle_state = 'active'
              ORDER BY created_at_epoch ASC",
         )?;
         let rows = stmt.query_map(params![database_name, target_id], parse_backup_row)?;
@@ -490,42 +501,64 @@ impl CatalogStore {
     }
 
     /// Returns the `original_size_bytes` of the most recent active FULL backup for `database_name`
-    /// without a 32-row window cap so `DiskGuard` never underestimates daily FULL size after many LOGs (#98).
+    /// using `idx_backups_active_db_time` first (with case-insensitive fallback) without a 32-row cap
+    /// across servers and without cross-pollinating distinct `source_id`s (#98, #121).
     pub fn latest_full_original_size(
         &self,
         database_name: &str,
         source_id: Option<&str>,
     ) -> Result<Option<u64>, CatalogError> {
-        let mut stmt = self.conn.prepare(
+        // Fast indexed query on exact `database_name` first; fall back to case-insensitive scan only
+        // if no matching active FULL exists under the exact casing.
+        for sql in [
+            "SELECT manifest_json FROM backups
+             WHERE database_name = ?1
+               AND lifecycle_state = 'active'
+               AND backup_kind = 'FULL'
+             ORDER BY created_at_epoch DESC",
             "SELECT manifest_json FROM backups
              WHERE LOWER(database_name) = LOWER(?1)
-               AND backup_kind = 'FULL'
                AND lifecycle_state = 'active'
-             ORDER BY created_at_epoch DESC
-             LIMIT 32",
-        )?;
-        let rows = stmt.query_map(params![database_name], |r| r.get::<_, String>(0))?;
-        let mut fallback: Option<u64> = None;
-        for json_res in rows {
-            let json = json_res?;
-            let Ok(m) = serde_json::from_str::<BackupManifest>(&json) else {
-                continue;
-            };
-            if fallback.is_none() {
-                fallback = Some(m.original_size_bytes);
-            }
-            if let Some(wanted) = source_id {
-                if m.source_id
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
-                {
+               AND backup_kind = 'FULL'
+             ORDER BY created_at_epoch DESC",
+        ] {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map(params![database_name], |r| r.get::<_, String>(0))?;
+            let mut legacy_untagged: Option<u64> = None;
+            let mut saw_any = false;
+            for json_res in rows {
+                let json = json_res?;
+                let Ok(m) = serde_json::from_str::<BackupManifest>(&json) else {
+                    continue;
+                };
+                saw_any = true;
+                if let Some(wanted) = source_id {
+                    match m
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(src) if src.eq_ignore_ascii_case(wanted) => {
+                            return Ok(Some(m.original_size_bytes));
+                        }
+                        None if legacy_untagged.is_none() => {
+                            legacy_untagged = Some(m.original_size_bytes);
+                        }
+                        _ => {}
+                    }
+                } else {
                     return Ok(Some(m.original_size_bytes));
                 }
-            } else {
-                return Ok(Some(m.original_size_bytes));
+            }
+            if legacy_untagged.is_some() {
+                return Ok(legacy_untagged);
+            }
+            if saw_any && source_id.is_none() {
+                return Ok(None);
             }
         }
-        Ok(fallback)
+        Ok(None)
     }
 
     /// Computes per-database dashboard summaries ("Recoverable up to HH:MM", WORM level, totals).
@@ -708,15 +741,25 @@ impl CatalogStore {
     ) -> Result<Vec<AuditEvent>, CatalogError> {
         let lim = i64::try_from(limit).unwrap_or(i64::MAX);
         let pattern = search_query
-            .map(|q| format!("%{}%", q.trim()))
-            .filter(|p| p != "%%");
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| {
+                let escaped = q
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            });
 
         let mut out = Vec::new();
         if let Some(like) = pattern {
             let mut stmt = self.conn.prepare(
                 "SELECT timestamp_utc, operation_id, action, outcome, error_code, detail
                  FROM audit_events
-                 WHERE action LIKE ?1 OR detail LIKE ?1 OR operation_id LIKE ?1
+                 WHERE action LIKE ?1 ESCAPE '\\'
+                    OR detail LIKE ?1 ESCAPE '\\'
+                    OR operation_id LIKE ?1 ESCAPE '\\'
+                    OR COALESCE(error_code, '') LIKE ?1 ESCAPE '\\'
                  ORDER BY id DESC
                  LIMIT ?2",
             )?;
@@ -764,7 +807,14 @@ impl CatalogStore {
                         continue;
                     }
                 };
-                for file in entries {
+                // Index non-empty sibling files first so orphaned `.manifest.json` files whose
+                // archives were already deleted (`pending_delete` / pruned) are never resurrected (#121).
+                let existing_archives: std::collections::HashSet<&str> = entries
+                    .iter()
+                    .filter(|e| !e.is_dir && e.size_bytes > 0)
+                    .map(|e| e.name.as_str())
+                    .collect();
+                for file in &entries {
                     if file.is_dir || !file.name.ends_with(MANIFEST_FILE_SUFFIX) {
                         continue;
                     }
@@ -773,7 +823,10 @@ impl CatalogStore {
                         continue;
                     }
                     let manifest_rel = join_rel(&tier_rel, &file.name);
-                    let raw = match backend.read_bytes(&manifest_rel).await {
+                    let raw = match backend
+                        .read_bytes_capped(&manifest_rel, MAX_MANIFEST_BYTES)
+                        .await
+                    {
                         Ok(b) if b.len() <= MAX_MANIFEST_BYTES => b,
                         Ok(b) => {
                             warn!(path = %manifest_rel, bytes = b.len(), "Skipping oversized manifest payload during catalog reconstruction (#105)");
@@ -784,7 +837,13 @@ impl CatalogStore {
                             continue;
                         }
                     };
-                    let text = String::from_utf8_lossy(&raw);
+                    let text = match String::from_utf8(raw) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            warn!(path = %manifest_rel, error = %err, "Skipping non-UTF-8 manifest during catalog reconstruction");
+                            continue;
+                        }
+                    };
                     let manifest = match BackupManifest::from_json(&text) {
                         Ok(m) => m,
                         Err(err) => {
@@ -792,6 +851,14 @@ impl CatalogStore {
                             continue;
                         }
                     };
+                    if !existing_archives.contains(manifest.archive_file_name.as_str()) {
+                        warn!(
+                            path = %manifest_rel,
+                            archive = %manifest.archive_file_name,
+                            "Skipping orphaned manifest with missing or empty archive during catalog reconstruction (#121)"
+                        );
+                        continue;
+                    }
                     let archive_rel = join_rel(&tier_rel, &manifest.archive_file_name);
                     collected.push((archive_rel, manifest));
                 }
@@ -891,9 +958,13 @@ fn compute_honest_recoverable_until(
         DatabaseEngine::MsSql => {
             let mut headers = Vec::new();
             let mut has_any_lsn = false;
-            let mut worm_by_archive = std::collections::HashMap::new();
+            let mut worm_by_archive: std::collections::HashMap<&str, WormProtectionLevel> =
+                std::collections::HashMap::new();
             for (m, worm) in items {
-                worm_by_archive.insert(m.archive_file_name.as_str(), *worm);
+                worm_by_archive
+                    .entry(m.archive_file_name.as_str())
+                    .and_modify(|existing| *existing = weakest_worm_level(*existing, *worm))
+                    .or_insert(*worm);
                 if let Some(lsn) = &m.mssql_lsn {
                     has_any_lsn = true;
                     if let (Ok(first), Ok(last), Ok(cp), Ok(db_lsn)) = (

@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path};
+use crate::backend::{RemoteEntry, StorageBackend, normalize_rel_path, temp_download_path};
 use crate::error::StorageError;
 
 const LOCAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -55,14 +55,14 @@ impl LocalStorageBackend {
             .is_ok_and(|guard| guard.contains(norm_path))
     }
 
-    /// Resolves `rel_path` under `self.root` and rejects any symlink along existing components (#50).
-    fn resolve(&self, rel_path: &str) -> Result<(String, PathBuf), StorageError> {
+    /// Resolves `rel_path` under `self.root` and rejects any symlink along existing components (#50, #120).
+    async fn resolve(&self, rel_path: &str) -> Result<(String, PathBuf), StorageError> {
         let norm = normalize_rel_path(rel_path)?;
         let mut current = self.root.clone();
         if !norm.is_empty() {
             for segment in norm.split('/') {
                 current.push(segment);
-                match std::fs::symlink_metadata(&current) {
+                match tokio::fs::symlink_metadata(&current).await {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         return Err(StorageError::InvalidPath(format!(
                             "symlink component rejected inside storage root: '{norm}'"
@@ -93,7 +93,7 @@ fn map_local_io(norm_path: &str, err: std::io::Error) -> StorageError {
 #[async_trait]
 impl StorageBackend for LocalStorageBackend {
     async fn ensure_dir(&self, rel_dir: &str) -> Result<(), StorageError> {
-        let (norm, full) = self.resolve(rel_dir)?;
+        let (norm, full) = self.resolve(rel_dir).await?;
         tokio::fs::create_dir_all(&full)
             .await
             .map_err(|err| map_local_io(&norm, err))?;
@@ -101,14 +101,13 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>, StorageError> {
-        let (norm, full) = self.resolve(rel_dir)?;
-        if !full.exists() {
-            return Ok(Vec::new());
-        }
+        let (norm, full) = self.resolve(rel_dir).await?;
+        let mut rd = match tokio::fs::read_dir(&full).await {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(map_local_io(&norm, err)),
+        };
         let mut entries = Vec::new();
-        let mut rd = tokio::fs::read_dir(&full)
-            .await
-            .map_err(|err| map_local_io(&norm, err))?;
         while let Some(entry) = rd.next_entry().await? {
             let meta = match tokio::fs::symlink_metadata(entry.path()).await {
                 Ok(m) => m,
@@ -138,7 +137,7 @@ impl StorageBackend for LocalStorageBackend {
     ) -> Result<u64, StorageError> {
         // Open source file FIRST so a missing local file never creates an empty remote `.part` (#50).
         let mut reader = tokio::fs::File::open(local_path).await?;
-        let (norm, full) = self.resolve(rel_dest)?;
+        let (norm, full) = self.resolve(rel_dest).await?;
         if let Some(parent) = full.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -186,7 +185,7 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     async fn write_bytes(&self, rel_dest: &str, data: &[u8]) -> Result<(), StorageError> {
-        let (norm, full) = self.resolve(rel_dest)?;
+        let (norm, full) = self.resolve(rel_dest).await?;
         if let Some(parent) = full.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -198,14 +197,17 @@ impl StorageBackend for LocalStorageBackend {
             .open(&full)
             .await
             .map_err(|err| map_local_io(&norm, err))?;
-        if let Err(err) = dest.write_all(data).await {
+        let write_res: Result<(), std::io::Error> = async {
+            dest.write_all(data).await?;
+            dest.sync_all().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_res {
             drop(dest);
             let _ = tokio::fs::remove_file(&full).await;
             return Err(map_local_io(&norm, err));
         }
-        dest.sync_all()
-            .await
-            .map_err(|err| map_local_io(&norm, err))?;
         if self.auto_lock_on_write && !norm.ends_with(db2worm_core::PART_FILE_SUFFIX) {
             self.lock_path(&norm)?;
         }
@@ -213,10 +215,47 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     async fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
-        let (norm, full) = self.resolve(rel_path)?;
+        let (norm, full) = self.resolve(rel_path).await?;
         tokio::fs::read(&full)
             .await
             .map_err(|err| map_local_io(&norm, err))
+    }
+
+    async fn read_bytes_capped(
+        &self,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        let (norm, full) = self.resolve(rel_path).await?;
+        let file = tokio::fs::File::open(&full)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+        let meta = file
+            .metadata()
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+        if meta.len() > max_bytes as u64 {
+            return Err(StorageError::RemoteManifestInvalid {
+                path: norm,
+                detail: format!(
+                    "remote file size ({} B) exceeds {max_bytes} byte safety limit",
+                    meta.len()
+                ),
+            });
+        }
+        let mut limited = file.take((max_bytes as u64).saturating_add(1));
+        let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(max_bytes));
+        limited
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|err| map_local_io(&norm, err))?;
+        if buf.len() > max_bytes {
+            return Err(StorageError::RemoteManifestInvalid {
+                path: norm,
+                detail: format!("remote file exceeded {max_bytes} byte safety limit during read"),
+            });
+        }
+        Ok(buf)
     }
 
     async fn read_file_to_local(
@@ -224,30 +263,45 @@ impl StorageBackend for LocalStorageBackend {
         rel_path: &str,
         local_dest: &Path,
     ) -> Result<u64, StorageError> {
-        let (norm, full) = self.resolve(rel_path)?;
+        let (norm, full) = self.resolve(rel_path).await?;
         let mut reader = tokio::fs::File::open(&full)
             .await
             .map_err(|err| map_local_io(&norm, err))?;
         if let Some(parent) = local_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut writer = tokio::fs::File::create(local_dest).await?;
-        let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
-        let mut total: u64 = 0;
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
+        let tmp_dest = temp_download_path(local_dest);
+        let copy_res: Result<u64, StorageError> = async {
+            let mut writer = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_dest)
+                .await?;
+            let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES];
+            let mut total: u64 = 0;
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).await?;
+                total = total.saturating_add(n as u64);
             }
-            writer.write_all(&buf[..n]).await?;
-            total = total.saturating_add(n as u64);
+            writer.sync_all().await?;
+            drop(writer);
+            tokio::fs::rename(&tmp_dest, local_dest).await?;
+            Ok(total)
         }
-        writer.sync_all().await?;
-        Ok(total)
+        .await;
+        if let Err(err) = copy_res {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(err);
+        }
+        copy_res
     }
 
     async fn compute_remote_sha256(&self, rel_path: &str) -> Result<(String, u64), StorageError> {
-        let (norm, full) = self.resolve(rel_path)?;
+        let (norm, full) = self.resolve(rel_path).await?;
         let mut reader = tokio::fs::File::open(&full)
             .await
             .map_err(|err| map_local_io(&norm, err))?;
@@ -266,7 +320,7 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     async fn file_size(&self, rel_path: &str) -> Result<Option<u64>, StorageError> {
-        let (_, full) = self.resolve(rel_path)?;
+        let (_, full) = self.resolve(rel_path).await?;
         match tokio::fs::symlink_metadata(&full).await {
             Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
             Ok(_) => Ok(None),
@@ -276,8 +330,8 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     async fn rename_no_replace(&self, from_rel: &str, to_rel: &str) -> Result<(), StorageError> {
-        let (from_norm, from_full) = self.resolve(from_rel)?;
-        let (to_norm, to_full) = self.resolve(to_rel)?;
+        let (from_norm, from_full) = self.resolve(from_rel).await?;
+        let (to_norm, to_full) = self.resolve(to_rel).await?;
         if self.is_locked(&from_norm) || self.is_locked(&to_norm) {
             return Err(StorageError::AccessDenied {
                 path: from_norm,
@@ -289,7 +343,9 @@ impl StorageBackend for LocalStorageBackend {
                 .await
                 .map_err(|err| map_local_io(&to_norm, err))?;
         }
-        // Atomic no-replace publication using `hard_link` + `remove_file` (#50).
+        // Atomic no-replace publication using `hard_link` + `remove_file` (#50), with safe fallback
+        // for filesystems without hard-link support (e.g. FAT32/exFAT USB drives returning EPERM or
+        // Windows ERROR_INVALID_FUNCTION, #120).
         match tokio::fs::hard_link(&from_full, &to_full).await {
             Ok(()) => {
                 if let Err(err) = tokio::fs::remove_file(&from_full).await {
@@ -300,13 +356,11 @@ impl StorageBackend for LocalStorageBackend {
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 return Err(StorageError::AlreadyExists(to_norm));
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::Unsupported | ErrorKind::CrossesDevices
-                ) =>
-            {
-                if to_full.exists() {
+            Err(err) if is_hardlink_unsupported(&err) => {
+                if tokio::fs::try_exists(&to_full)
+                    .await
+                    .map_err(|e| map_local_io(&to_norm, e))?
+                {
                     return Err(StorageError::AlreadyExists(to_norm));
                 }
                 tokio::fs::rename(&from_full, &to_full)
@@ -322,7 +376,7 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     async fn overwrite_existing(&self, rel_path: &str, data: &[u8]) -> Result<(), StorageError> {
-        let (norm, full) = self.resolve(rel_path)?;
+        let (norm, full) = self.resolve(rel_path).await?;
         if self.is_locked(&norm) {
             return Err(StorageError::AccessDenied {
                 path: norm,
@@ -346,7 +400,7 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     async fn delete_file(&self, rel_path: &str) -> Result<(), StorageError> {
-        let (norm, full) = self.resolve(rel_path)?;
+        let (norm, full) = self.resolve(rel_path).await?;
         if self.is_locked(&norm) {
             return Err(StorageError::AccessDenied {
                 path: norm,
@@ -357,6 +411,21 @@ impl StorageBackend for LocalStorageBackend {
             .await
             .map_err(|err| map_local_io(&norm, err))
     }
+}
+
+fn is_hardlink_unsupported(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::Unsupported | ErrorKind::CrossesDevices | ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(1) {
+        // ERROR_INVALID_FUNCTION (FAT32 / exFAT on Windows)
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -410,6 +479,50 @@ mod local_tests {
             Err(StorageError::AlreadyExists(_))
         ));
         assert_eq!(backend.read_bytes("sub/to.7z").await.unwrap(), b"old");
+
+        // Cover `read_bytes_capped`, `read_file_to_local`, `compute_remote_sha256`, `overwrite_existing`,
+        // missing dir/file paths, and `is_hardlink_unsupported`.
+        assert!(matches!(
+            backend.read_bytes_capped("sub/to.7z", 2).await,
+            Err(StorageError::RemoteManifestInvalid { .. })
+        ));
+        assert_eq!(
+            backend.read_bytes_capped("sub/to.7z", 10).await.unwrap(),
+            b"old"
+        );
+        assert!(matches!(
+            backend
+                .read_file_to_local("sub/missing.7z", &dir.path().join("out.7z"))
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend.compute_remote_sha256("sub/missing.7z").await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(backend.list_dir("no_such_dir").await.unwrap().is_empty());
+        assert!(matches!(
+            backend.delete_file("sub/missing.7z").await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend.overwrite_existing("sub/missing.7z", b"x").await,
+            Err(StorageError::NotFound(_))
+        ));
+        backend
+            .overwrite_existing("sub/to.7z", b"updated")
+            .await
+            .unwrap();
+        assert_eq!(backend.read_bytes("sub/to.7z").await.unwrap(), b"updated");
+        let (sha, len) = backend.compute_remote_sha256("sub/to.7z").await.unwrap();
+        assert_eq!(len, 7);
+        assert_eq!(sha.len(), 64);
+        assert!(is_hardlink_unsupported(&std::io::Error::from(
+            ErrorKind::Unsupported
+        )));
+        assert!(!is_hardlink_unsupported(&std::io::Error::from(
+            ErrorKind::NotFound
+        )));
 
         // On Unix (including Linux CI coverage), verify symlink escape is blocked in resolve & list_dir (#50).
         #[cfg(unix)]

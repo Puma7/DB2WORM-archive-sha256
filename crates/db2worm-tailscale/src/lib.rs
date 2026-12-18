@@ -148,6 +148,13 @@ pub fn evaluate_status_json(
     }
 
     let self_dns_name = raw.self_node.as_ref().and_then(|n| n.dns_name.clone());
+    match raw.self_node.as_ref() {
+        None => errors.push("Tailscale status JSON is missing the local 'Self' node.".to_string()),
+        Some(self_node) if self_node.online != Some(true) => {
+            errors.push("Local Tailscale node ('Self') is offline.".to_string());
+        }
+        Some(_) => {}
+    }
     let self_expiry_res =
         parse_expiry(raw.self_node.as_ref().and_then(|n| n.key_expiry.as_deref()));
     let self_key_expiry = match self_expiry_res {
@@ -290,7 +297,10 @@ fn check_key_expiry(
             "{label}: Tailscale node key expired on {}!",
             exp.to_rfc3339()
         ));
-    } else if exp <= now_utc + Duration::days(warning_days) {
+    } else if let Some(warn_delta) = Duration::try_days(warning_days.clamp(0, 36_500))
+        && let Some(warn_cutoff) = now_utc.checked_add_signed(warn_delta)
+        && exp <= warn_cutoff
+    {
         let days_left = (exp - now_utc).num_days();
         warnings.push(format!(
             "{label}: Tailscale node key expires in {days_left} days ({}) — disable Key Expiry!",
@@ -408,6 +418,29 @@ mod tests {
         let rep_off = evaluate_status_json(&cfg, target, &offline, Some(true), now, false).unwrap();
         assert!(!rep_off.passed);
         assert!(rep_off.errors.iter().any(|e| e.contains("offline")));
+
+        // Offline or missing local `Self` node must fail closed (#120)
+        let self_offline = SAMPLE_STATUS_OK.replace(
+            r#""TailscaleIPs": ["100.64.0.20"],
+            "Online": true"#,
+            r#""TailscaleIPs": ["100.64.0.20"],
+            "Online": false"#,
+        );
+        let rep_self_off =
+            evaluate_status_json(&cfg, target, &self_offline, Some(true), now, false).unwrap();
+        assert!(!rep_self_off.passed);
+        assert!(rep_self_off.errors.iter().any(|e| e.contains("Self")));
+
+        let no_self = r#"{"BackendState":"Running","Peer":{}}"#;
+        let rep_no_self =
+            evaluate_status_json(&cfg, target, no_self, Some(true), now, false).unwrap();
+        assert!(!rep_no_self.passed);
+        assert!(
+            rep_no_self
+                .errors
+                .iter()
+                .any(|e| e.contains("missing the local 'Self'"))
+        );
 
         let lan_ip = IpAddr::from_str("192.168.178.20").unwrap();
         let rep_lan =
