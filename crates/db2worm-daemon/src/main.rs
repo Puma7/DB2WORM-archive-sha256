@@ -2300,23 +2300,28 @@ mod tests {
             health.headers().get("x-content-type-options").unwrap(),
             "nosniff"
         );
+        assert_eq!(
+            health.headers().get("referrer-policy").unwrap(),
+            "same-origin"
+        );
         assert_eq!(health.headers().get("cache-control").unwrap(), "no-store");
         assert!(health.headers().contains_key("content-security-policy"));
 
-        // 1b. /assets/app.css is publicly cacheable with ETag & 304 Not Modified (#104)
+        // 1b. /assets/app.css revalidates unversioned requests (no stale Edge cache) and serves
+        // immutable 1-year caching when requested with matching ?v=<hash> cache-buster (#104).
         let css = client
             .get(format!("{base}/assets/app.css"))
             .send()
             .await
             .unwrap();
         assert_eq!(css.status(), reqwest::StatusCode::OK);
-        assert!(
+        assert_eq!(
             css.headers()
                 .get("cache-control")
                 .unwrap()
                 .to_str()
-                .unwrap()
-                .contains("max-age=3600")
+                .unwrap(),
+            "no-cache"
         );
         let etag = css
             .headers()
@@ -2325,9 +2330,25 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
+        let css_ver = etag.trim_matches('"').to_string();
         assert!(css.text().await.unwrap().contains("--bg:"));
+        let css_versioned = client
+            .get(format!("{base}/assets/app.css?v={css_ver}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(css_versioned.status(), reqwest::StatusCode::OK);
+        assert!(
+            css_versioned
+                .headers()
+                .get("cache-control")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
         let css_304 = client
-            .get(format!("{base}/assets/app.css"))
+            .get(format!("{base}/assets/app.css?v={css_ver}"))
             .header(reqwest::header::IF_NONE_MATCH, &etag)
             .send()
             .await
@@ -2849,6 +2870,118 @@ mod tests {
             "doctor should accept vault-stored DB2WORM_7Z_PASSWORD: {:?}",
             doc_rep.checks
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_ui_edge_origin_null_and_dark_mode_persistence_work() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig::for_config_path(&cfg_path, Some(data_dir));
+        cfg.databases.clear();
+        cfg.save(&cfg_path).unwrap();
+
+        let store = CatalogStore::open_in_memory().unwrap();
+        let state = Arc::new(AppState::new(cfg, store, cfg_path));
+        let csrf = state.csrf_token.clone();
+        let router = build_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Edge / privacy mode `Origin: null` + `Sec-Fetch-Site: same-origin` + valid CSRF
+        //    must succeed when saving a secret to the vault.
+        let allowed_null = client
+            .post(format!("{base}/api/secrets/save"))
+            .header("origin", "null")
+            .header("sec-fetch-site", "same-origin")
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "key": "DB2WORM_SMB_PASSWORD",
+                "value": "Edge-SameOrigin-Null-Secret-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed_null.status(), reqwest::StatusCode::OK);
+        let allowed_json: serde_json::Value = allowed_null.json().await.unwrap();
+        assert_eq!(allowed_json["ok"], true);
+        assert_eq!(allowed_json["source"], "vault");
+
+        // 2. `Origin: null` WITHOUT `Sec-Fetch-Site: same-origin` (missing, `none`, or `cross-site`)
+        //    and non-matching real origins MUST stay strictly blocked (403).
+        for (origin, sfs) in [
+            ("null", None),
+            ("null", Some("none")),
+            ("null", Some("cross-site")),
+            ("https://evil.example", Some("same-origin")),
+        ] {
+            let mut req = client
+                .post(format!("{base}/api/secrets/save"))
+                .header("origin", origin)
+                .header("x-db2worm-csrf", &csrf);
+            if let Some(site) = sfs {
+                req = req.header("sec-fetch-site", site);
+            }
+            let resp = req
+                .json(&serde_json::json!({
+                    "csrf_token": csrf,
+                    "key": "DB2WORM_SMB_PASSWORD",
+                    "value": "Must-Be-Blocked"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "expected 403 for Origin={origin} Sec-Fetch-Site={sfs:?}"
+            );
+        }
+
+        // 3. Rendered HTML contains versioned `/assets/app.css?v=...`, FOUC-free localStorage sync,
+        //    and safe `current_path`-anchored `.js-pref-toggle` (never POST path 405).
+        let settings_resp = client
+            .get(format!("{base}/settings?lang=de&theme=dark"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            settings_resp.headers().get("referrer-policy").unwrap(),
+            "same-origin"
+        );
+        let settings_html = settings_resp.text().await.unwrap();
+        assert!(settings_html.contains(r#"data-theme="dark""#));
+        assert!(settings_html.contains("/assets/app.css?v="));
+        assert!(settings_html.contains("db2worm_theme"));
+        assert!(settings_html.contains("link.getAttribute('href')"));
+
+        // 4. POST form handlers preserve Dark Mode via ?lang=&theme= query params even when a
+        //    browser blocks cookies completely (zero Cookie header sent).
+        let post_no_cookie = client
+            .post(format!("{base}/settings/updates/save?lang=de&theme=dark"))
+            .header("origin", "null")
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&update_channel=prerelease"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_no_cookie.status(), reqwest::StatusCode::OK);
+        let post_html = post_no_cookie.text().await.unwrap();
+        assert!(post_html.contains(r#"data-theme="dark""#));
+        assert!(post_html.contains(r#"<meta name="color-scheme" content="dark" />"#));
+        assert!(post_html.contains(r#"href="/settings?lang=de&theme=light""#));
 
         server.abort();
     }
