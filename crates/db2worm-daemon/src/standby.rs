@@ -4268,5 +4268,153 @@ mod tests {
                 .unwrap_err()
                 .contains("collides with source physical path")
         );
+
+        // Cover safe verification DB naming, disambiguation, state store corrupt load,
+        // promoted-task scheduling fence, and TransitionToStandby / already-existing check DB guards.
+        let long_pg = "a".repeat(70);
+        let pg_check =
+            build_safe_verification_db_name(&long_pg, DatabaseEngine::PostgreSql, "_DB2WORM_Check");
+        assert!(pg_check.len() <= 63 && !pg_check.eq_ignore_ascii_case(&long_pg));
+        let empty_suf = build_safe_verification_db_name("!!!", DatabaseEngine::MsSql, "");
+        assert!(empty_suf.len() <= 128 && !empty_suf.is_empty());
+
+        let disamb = disambiguate_standby_targets(
+            true,
+            None,
+            &[
+                ("srv1:erp".to_string(), "erp".to_string()),
+                ("srv2:erp".to_string(), "erp".to_string()),
+            ],
+        );
+        assert_eq!(disamb.len(), 2);
+        assert_ne!(
+            disamb[0].to_ascii_lowercase(),
+            disamb[1].to_ascii_lowercase()
+        );
+        let prefixed = disambiguate_standby_targets(
+            true,
+            Some("mirror"),
+            &[("srv1:erp".to_string(), "erp".to_string())],
+        );
+        assert_eq!(prefixed, vec!["mirror_erp".to_string()]);
+
+        // Corrupt standby_state.json logs warning and falls back to empty state cleanly
+        let bad_dir = tempdir().unwrap();
+        std::fs::write(bad_dir.path().join("standby_state.json"), "{corrupt").unwrap();
+        assert!(StandbyStateStore::load(bad_dir.path()).entries.is_empty());
+
+        // Promoted standby entries pause automatic scheduling
+        let now = Utc::now();
+        let mut promoted_store = StandbyStateStore::default();
+        let mut p_entry =
+            StandbyDbState::empty(&task.id, "alpha", "alpha", "alpha", DatabaseEngine::MsSql);
+        p_entry.promoted_at_utc = Some(now);
+        promoted_store.upsert(p_entry);
+        assert!(!standby_task_is_due(&task, &promoted_store, None, now));
+
+        // Failed CHECKDB cooldown suppresses immediate retry and allows retry after cooldown expires
+        let mut cd_entry =
+            StandbyDbState::empty(&task.id, "beta", "beta", "beta", DatabaseEngine::MsSql);
+        cd_entry.last_attempted_checkdb_full_guid = Some("guid-1".to_string());
+        cd_entry.last_attempted_checkdb_utc = Some(now - chrono::Duration::minutes(10));
+        assert!(!should_run_checkdb(
+            &task,
+            Some(&cd_entry),
+            "guid-1",
+            false,
+            now
+        ));
+        cd_entry.last_attempted_checkdb_utc =
+            Some(now - chrono::Duration::hours(FAILED_CHECKDB_COOLDOWN_HOURS + 1));
+        assert!(should_run_checkdb(
+            &task,
+            Some(&cd_entry),
+            "guid-1",
+            false,
+            now
+        ));
+
+        // TransitionToStandby live execution path (DB already Restoring, task switched to Standby)
+        let mut standby_mode_task = task.clone();
+        standby_mode_task.restore_mode = RestoreMirrorMode::Standby;
+        standby_mode_task.verify_checkdb = false;
+        let run_tr = execute_standby_task_with_executor_opt(
+            &standby_mode_task,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(run_tr.failed_dbs.is_empty(), "{:?}", run_tr.failed_dbs);
+
+        // Leftover verification DB from a prior crash is cleanly dropped before CHECKDB (#114)
+        let alpha_check =
+            build_safe_verification_db_name("db_alpha", DatabaseEngine::MsSql, "_DB2WORM_Check");
+        executor
+            .db_states
+            .lock()
+            .unwrap()
+            .insert(alpha_check.to_ascii_lowercase(), TargetDbState::Online);
+        let run_cleanup = execute_standby_task_with_executor_opt(
+            &task,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            true,
+            OperationId::new(),
+        )
+        .await;
+        assert!(
+            run_cleanup.failed_dbs.is_empty(),
+            "{:?}",
+            run_cleanup.failed_dbs
+        );
+        assert!(
+            executor
+                .dropped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&alpha_check)),
+            "stale check DB must be dropped before re-verifying"
+        );
+
+        // Previously mirrored target DB found ONLINE MUST refuse overwrite (`RefusedPromotedOrOnline`, #113)
+        executor
+            .db_states
+            .lock()
+            .unwrap()
+            .insert("db_alpha".to_string(), TargetDbState::Online);
+        let run_refused = execute_standby_task_with_executor_opt(
+            &task,
+            &mssql_conn,
+            &backend,
+            None,
+            &catalog,
+            &data_dir,
+            None,
+            &executor,
+            false,
+            OperationId::new(),
+        )
+        .await;
+        assert!(
+            run_refused
+                .failed_dbs
+                .iter()
+                .any(|(db, _)| db.eq_ignore_ascii_case("db_alpha")),
+            "online standby DB must refuse automatic overwrite: {:?}",
+            run_refused.failed_dbs
+        );
     }
 }
