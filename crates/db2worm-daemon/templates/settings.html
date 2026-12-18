@@ -29,8 +29,10 @@
   <a href="#section-alerts">3. {% if is_de %}Alarme &amp; Oberfläche{% else %}Alerts &amp; UI{% endif %}</a>
   <a href="#section-worm-test">4. {% if is_de %}WORM-Schnelltest{% else %}WORM Quick Test{% endif %}</a>
   <a href="#section-databases">5. {% if is_de %}Datenbanken{% else %}Databases{% endif %}</a>
-  <a href="#section-actions">6. {% if is_de %}Aktionen &amp; Umstellung{% else %}Actions &amp; Cutover{% endif %}</a>
-  <a href="#section-service">7. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
+  <a href="#section-cutover">6. {% if is_de %}Produktion &amp; Aktionen{% else %}Production &amp; Actions{% endif %}</a>
+  <a href="#section-vault">7. {% if is_de %}Passwort-Tresor{% else %}Secret Vault{% endif %}</a>
+  <a href="#section-updates">8. {% if is_de %}Software-Updates{% else %}Software Updates{% endif %}</a>
+  <a href="#section-service">9. {% if is_de %}Dienst &amp; Konfiguration{% else %}Service &amp; Config{% endif %}</a>
 </div>
 
 <!-- SERVER IDENTITY, HEALTH CHECKS & SMTP EMAIL -->
@@ -42,8 +44,14 @@
         {% if is_de %}Hostname, Zeitzone, lokale Festplatten-Warnung, Server-Down-Alarme sowie optionaler SMTP-Versand für Job-Bestätigungen &amp; Alarme.{% else %}Host name, timezone, local drive space alert threshold, server-down / DB health checks, and optional SMTP email delivery.{% endif %}
       </div>
     </div>
-    <span class="badge {% if smtp_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
-      {% if smtp_password_env_set %}✓ DB2WORM_SMTP_PASSWORD OK{% else %}{% if is_de %}DB2WORM_SMTP_PASSWORD optional{% else %}DB2WORM_SMTP_PASSWORD optional{% endif %}{% endif %}
+    <span id="badge-secret-smtp" class="badge {% if smtp_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+      {% if smtp_secret_source == "vault" %}
+        {% if is_de %}✓ SMTP-Passwort im Tresor{% else %}✓ SMTP Password in Vault{% endif %}
+      {% else if smtp_secret_source == "env" %}
+        ✓ DB2WORM_SMTP_PASSWORD (Env)
+      {% else %}
+        {% if is_de %}SMTP-Passwort optional{% else %}SMTP Password optional{% endif %}
+      {% endif %}
     </span>
   </div>
   <form method="post" action="/settings/server/save">
@@ -103,6 +111,17 @@
           <label class="field-label" for="smtp_to">{% if is_de %}Empfänger (kommagetrennt){% else %}Recipients (comma-separated){% endif %}</label>
           <input id="smtp_to" type="text" name="smtp_to" value="{{ cfg_smtp_to }}" placeholder="admin@example.com, ops@example.com" />
         </div>
+      </div>
+      <div class="vault-inline-box">
+        <label class="field-label" for="vault_smtp_pw">
+          {% if is_de %}SMTP-Passwort sicher im verschlüsselten Tresor hinterlegen (<code>DB2WORM_SMTP_PASSWORD</code>){% else %}Store SMTP Password in Encrypted Vault (<code>DB2WORM_SMTP_PASSWORD</code>){% endif %}
+        </label>
+        <div class="pw-input-row">
+          <input id="vault_smtp_pw" type="password" autocomplete="new-password" placeholder="{% if is_de %}Neues SMTP-Passwort eingeben…{% else %}Enter SMTP password to store encrypted…{% endif %}" />
+          <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_smtp_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+          <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="DB2WORM_SMTP_PASSWORD" data-input-id="vault_smtp_pw" data-result-id="smtp-vault-result" data-badge-id="badge-secret-smtp">{% if is_de %}Sicher speichern{% else %}Save to Vault{% endif %}</button>
+        </div>
+        <div id="smtp-vault-result" class="inline-result" role="status" aria-live="polite"></div>
       </div>
     </div>
     <div class="btn-row">
@@ -204,8 +223,15 @@
           <input id="conn_user" type="text" name="username" placeholder="sa / postgres" />
         </div>
         <div class="field">
-          <label class="field-label" for="conn_pw_env">{% if is_de %}Passwort-Env-Variable{% else %}Password Env Var{% endif %}</label>
+          <label class="field-label" for="conn_pw_env">{% if is_de %}Passwort-Name (Tresor / Env){% else %}Password Key (Vault / Env){% endif %}</label>
           <input id="conn_pw_env" type="text" name="password_env" placeholder="DB2WORM_DB_PASSWORD" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="conn_vault_pw">
+            {% if is_de %}DB-Passwort sicher im Tresor speichern (optional){% else %}Save DB Password to Vault (optional){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wird beim Speichern der Verbindung AES-256-GCM verschlüsselt im lokalen Tresor abgelegt (niemals im Klartext in db2worm.toml).{% else %}Encrypted via AES-256-GCM in the local secret vault when saving this connection (never written to db2worm.toml).{% endif %}">?</span>
+          </label>
+          <input id="conn_vault_pw" type="password" name="vault_password" autocomplete="new-password" placeholder="{% if is_de %}Optional, verschlüsselt im Tresor{% else %}Optional, encrypted in vault{% endif %}" />
         </div>
         <div class="field">
           <label class="field-label" for="conn_pw_once">{% if is_de %}Einmal-Passwort für Test (RAM){% else %}One-Time Test Password (RAM){% endif %}</label>
@@ -240,13 +266,19 @@
           {% if is_de %}Wähle dein NAS oder S3-Ziel und prüfe die Verbindung direkt vor dem Speichern.{% else %}Configure your NAS or S3 WORM target and verify connectivity live before saving.{% endif %}
         </div>
       </div>
-      <span class="badge {% if smb_password_env_set || s3_keys_env_set || active_storage_type == "local" %}badge-ok{% else %}badge-warn{% endif %}">
+      <span id="badge-secret-storage-top" class="badge {% if storage_secret_ready %}badge-ok{% else %}badge-warn{% endif %}">
         {% if active_storage_type == "local" %}
           {% if is_de %}Lokaler Pfad aktiv{% else %}Local Path Active{% endif %}
         {% else if active_storage_type == "s3" %}
-          {% if s3_keys_env_set %}✓ S3 Keys Env OK{% else %}{% if is_de %}S3 Env-Variablen fehlen{% else %}S3 Env Vars Missing{% endif %}{% endif %}
+          {% if s3_keys_env_set %}✓ S3 Keys OK{% else %}{% if is_de %}S3 Keys fehlen{% else %}S3 Keys Missing{% endif %}{% endif %}
         {% else %}
-          {% if smb_password_env_set %}✓ DB2WORM_SMB_PASSWORD OK{% else %}{% if is_de %}DB2WORM_SMB_PASSWORD nicht gesetzt{% else %}DB2WORM_SMB_PASSWORD not set{% endif %}{% endif %}
+          {% if smb_secret_source == "vault" %}
+            {% if is_de %}✓ SMB-Passwort im Tresor{% else %}✓ SMB Password in Vault{% endif %}
+          {% else if smb_secret_source == "env" %}
+            ✓ DB2WORM_SMB_PASSWORD (Env)
+          {% else %}
+            {% if is_de %}SMB-Passwort nicht gesetzt{% else %}SMB Password not set{% endif %}
+          {% endif %}
         {% endif %}
       </span>
     </div>
@@ -312,15 +344,17 @@
     <div id="panel-storage-smb" class="sub-panel {% if active_storage_type != "smb" %}hidden{% endif %}">
       <div class="sub-panel-title">
         <span>{% if is_de %}SMB3 / NAS-Zugangsdaten{% else %}SMB3 / NAS Credentials{% endif %}</span>
-        <span class="badge {% if smb_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
-          {% if smb_password_env_set %}
-            {% if is_de %}✓ DB2WORM_SMB_PASSWORD im System gesetzt{% else %}✓ DB2WORM_SMB_PASSWORD set in environment{% endif %}
+        <span id="badge-secret-smb" class="badge {% if smb_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+          {% if smb_secret_source == "vault" %}
+            {% if is_de %}✓ Gespeichert im verschlüsselten Tresor{% else %}✓ Saved in Encrypted Vault{% endif %}
+          {% else if smb_secret_source == "env" %}
+            {% if is_de %}✓ Gesetzt via Umgebungsvariable (Env){% else %}✓ Set via Environment Variable{% endif %}
           {% else %}
-            {% if is_de %}Für Dauerbetrieb: Umgebungsvariable DB2WORM_SMB_PASSWORD setzen{% else %}For unattended service: set DB2WORM_SMB_PASSWORD env var{% endif %}
+            {% if is_de %}Noch kein SMB-Passwort gespeichert{% else %}No SMB password stored yet{% endif %}
           {% endif %}
         </span>
       </div>
-      <div class="field-grid-3">
+      <div class="field-grid-2">
         <div class="field">
           <label class="field-label" for="smb_unc">
             SMB UNC Share
@@ -335,13 +369,21 @@
           </label>
           <input id="smb_username" type="text" name="smb_username" value="{{ cfg_smb_username }}" placeholder="sqlbackup" />
         </div>
-        <div class="field">
-          <label class="field-label" for="storage_smb_password_once">
-            {% if is_de %}SMB-Passwort (Einmal-Test, nur im RAM){% else %}SMB Password (One-Time Test, RAM only){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Aus Sicherheitsgründen speichert DB2WORM keine Passwörter im Klartext in db2worm.toml. Gib hier optional dein Passwort für den sofortigen Verbindungstest & WORM-Test ein; für geplante Hintergrund-Backups setze DB2WORM_SMB_PASSWORD als System-/Dienst-Umgebungsvariable.{% else %}By design, DB2WORM never writes plaintext passwords into db2worm.toml. Enter your SMB password here for immediate connection & WORM testing; for unattended background backups set DB2WORM_SMB_PASSWORD as a service environment variable.{% endif %}">?</span>
-          </label>
-          <input id="storage_smb_password_once" type="password" autocomplete="off" placeholder="{% if is_de %}Leer lassen = nutzt DB2WORM_SMB_PASSWORD{% else %}Leave blank to use DB2WORM_SMB_PASSWORD{% endif %}" oninput="syncSmbTestPw(this.value)" />
+      </div>
+      <div class="vault-inline-box">
+        <label class="field-label" for="storage_smb_password_once">
+          {% if is_de %}SMB-Passwort (sicher im verschlüsselten Tresor hinterlegen oder nur für Einmal-Test nutzen){% else %}SMB Password (store securely in Encrypted Vault or use once for testing){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Klicke auf 'Passwort sicher speichern', um das SMB-Passwort AES-256-GCM verschlüsselt in secrets.enc.json (nur SYSTEM/Administratoren) für automatische Hintergrund-Backups zu hinterlegen — niemals im Klartext in db2worm.toml. Ohne Speichern wird das Feld nur im RAM für Verbindungstest & WORM-Test genutzt.{% else %}Click 'Save to Vault' to encrypt and store the SMB password via AES-256-GCM in secrets.enc.json (restricted to SYSTEM/Administrators) for unattended backups — never plaintext in db2worm.toml. Without saving, it is used in RAM only for testing.{% endif %}">?</span>
+        </label>
+        <div class="pw-input-row">
+          <input id="storage_smb_password_once" type="password" autocomplete="new-password" placeholder="{% if smb_password_env_set %}{% if is_de %}Bereits hinterlegt — neues Passwort zum Überschreiben eingeben{% else %}Already configured — enter a new password to rotate{% endif %}{% else %}{% if is_de %}NAS / SMB-Passwort eingeben…{% else %}Enter NAS / SMB password…{% endif %}{% endif %}" oninput="syncSmbTestPw(this.value)" />
+          <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="storage_smb_password_once" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+          <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="DB2WORM_SMB_PASSWORD" data-input-id="storage_smb_password_once" data-result-id="smb-vault-result" data-badge-id="badge-secret-smb">{% if is_de %}Passwort sicher speichern{% else %}Save to Vault{% endif %}</button>
+          {% if smb_secret_source == "vault" %}
+          <button type="button" class="btn-danger btn-sm js-delete-vault-secret" data-secret-key="DB2WORM_SMB_PASSWORD" data-result-id="smb-vault-result" data-badge-id="badge-secret-smb">{% if is_de %}Löschen{% else %}Remove{% endif %}</button>
+          {% endif %}
         </div>
+        <div id="smb-vault-result" class="inline-result" role="status" aria-live="polite"></div>
       </div>
     </div>
 
@@ -349,11 +391,11 @@
     <div id="panel-storage-s3" class="sub-panel {% if active_storage_type != "s3" %}hidden{% endif %}">
       <div class="sub-panel-title">
         <span>S3 Object Lock</span>
-        <span class="badge {% if s3_keys_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+        <span id="badge-secret-s3" class="badge {% if s3_keys_env_set %}badge-ok{% else %}badge-warn{% endif %}">
           {% if s3_keys_env_set %}
-            {% if is_de %}✓ DB2WORM_S3_ACCESS_KEY &amp; SECRET_KEY gesetzt{% else %}✓ DB2WORM_S3_ACCESS_KEY &amp; SECRET_KEY set{% endif %}
+            {% if is_de %}✓ S3 Access &amp; Secret Key konfiguriert{% else %}✓ S3 Access &amp; Secret Key configured{% endif %}
           {% else %}
-            {% if is_de %}Bitte DB2WORM_S3_ACCESS_KEY &amp; DB2WORM_S3_SECRET_KEY als Umgebungsvariablen setzen{% else %}Set DB2WORM_S3_ACCESS_KEY &amp; DB2WORM_S3_SECRET_KEY in environment{% endif %}
+            {% if is_de %}S3 Access/Secret Key noch nicht hinterlegt{% else %}S3 Access/Secret Key not configured yet{% endif %}
           {% endif %}
         </span>
       </div>
@@ -379,6 +421,25 @@
           </label>
           <input id="s3_bucket" type="text" name="s3_bucket" value="{{ cfg_s3_bucket }}" placeholder="db2worm-immutable" />
         </div>
+      </div>
+      <div class="vault-inline-box">
+        <div class="field-grid-2">
+          <div class="field">
+            <label class="field-label" for="vault_s3_ak">{{ s3_ak_env }} ({{ s3_ak_source }})</label>
+            <div class="pw-input-row">
+              <input id="vault_s3_ak" type="password" autocomplete="new-password" placeholder="Access Key ID…" />
+              <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="{{ s3_ak_env }}" data-input-id="vault_s3_ak" data-result-id="s3-vault-result" data-badge-id="badge-secret-s3">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="vault_s3_sk">{{ s3_sk_env }} ({{ s3_sk_source }})</label>
+            <div class="pw-input-row">
+              <input id="vault_s3_sk" type="password" autocomplete="new-password" placeholder="Secret Access Key…" />
+              <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="{{ s3_sk_env }}" data-input-id="vault_s3_sk" data-result-id="s3-vault-result" data-badge-id="badge-secret-s3">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
+            </div>
+          </div>
+        </div>
+        <div id="s3-vault-result" class="inline-result" role="status" aria-live="polite"></div>
       </div>
     </div>
 
@@ -414,8 +475,14 @@
           {% if is_de %}Alle Uhrzeiten in UTC. DB2WORM startet geplante Sicherungen vollautomatisch im Hintergrund.{% else %}All times are in UTC. DB2WORM automatically executes scheduled backups in the background.{% endif %}
         </div>
       </div>
-      <span class="badge {% if seven_zip_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
-        {% if seven_zip_password_env_set %}✓ DB2WORM_7Z_PASSWORD OK{% else %}{% if is_de %}DB2WORM_7Z_PASSWORD nicht gesetzt{% else %}DB2WORM_7Z_PASSWORD not set{% endif %}{% endif %}
+      <span id="badge-secret-7z" class="badge {% if seven_zip_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
+        {% if seven_zip_secret_source == "vault" %}
+          {% if is_de %}✓ 7-Zip-Schlüssel im Tresor{% else %}✓ 7-Zip Key in Vault{% endif %}
+        {% else if seven_zip_secret_source == "env" %}
+          ✓ DB2WORM_7Z_PASSWORD (Env)
+        {% else %}
+          {% if is_de %}DB2WORM_7Z_PASSWORD nicht gesetzt{% else %}DB2WORM_7Z_PASSWORD not set{% endif %}
+        {% endif %}
       </span>
     </div>
 
@@ -557,6 +624,19 @@
       </div>
     </div>
 
+    <div class="vault-inline-box">
+      <label class="field-label" for="vault_7z_pw">
+        {% if is_de %}7-Zip-Archiv-Passwort (<code>DB2WORM_7Z_PASSWORD</code>) sicher im Tresor hinterlegen{% else %}Store 7-Zip Archive Encryption Password (<code>DB2WORM_7Z_PASSWORD</code>) in Vault{% endif %}
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Dieses Passwort schützt deine verschlüsselten 7-Zip-Backup-Archive auf dem WORM-NAS (AES-256 + Header-Verschlüsselung). Bewahre unbedingt eine Offline-Kopie im Passwortmanager/Tresor auf!{% else %}Protects your encrypted 7-Zip backup archives on the WORM NAS (AES-256 + header encryption). Always keep an off-server recovery copy!{% endif %}">?</span>
+      </label>
+      <div class="pw-input-row">
+        <input id="vault_7z_pw" type="password" autocomplete="new-password" placeholder="{% if seven_zip_password_env_set %}{% if is_de %}Bereits hinterlegt — neues Passwort zum Rotieren eingeben{% else %}Already configured — enter a new key to rotate{% endif %}{% else %}{% if is_de %}Starkes 7-Zip-Verschlüsselungspasswort eingeben…{% else %}Enter strong 7-Zip encryption password…{% endif %}{% endif %}" />
+        <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_7z_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+        <button type="button" class="btn-success btn-sm js-save-vault-secret" data-secret-key="DB2WORM_7Z_PASSWORD" data-input-id="vault_7z_pw" data-result-id="sz-vault-result" data-badge-id="badge-secret-7z">{% if is_de %}Sicher speichern{% else %}Save to Vault{% endif %}</button>
+      </div>
+      <div id="sz-vault-result" class="inline-result" role="status" aria-live="polite"></div>
+    </div>
+
     <label class="check-row" style="margin-top:12px;">
       <input type="checkbox" name="recovery_key_confirmed" value="true"{% if cfg_recovery_key_confirmed %} checked{% endif %} />
       <span>
@@ -587,18 +667,18 @@
           <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Standard-Oberflächensprache für Dashboard, Meldungen und Diagnose.{% else %}Default UI language for dashboard, alerts, and diagnostics.{% endif %}">?</span>
         </label>
         <select id="locale" name="locale">
-          <option value="en"{% if cfg_locale == "en" %} selected{% endif %}>English (en)</option>
-          <option value="de"{% if cfg_locale == "de" %} selected{% endif %}>Deutsch (de)</option>
+          <option value="en"{% if lang == "en" %} selected{% endif %}>English (en)</option>
+          <option value="de"{% if lang == "de" %} selected{% endif %}>Deutsch (de)</option>
         </select>
       </div>
       <div class="field">
         <label class="field-label" for="theme">
           {% if is_de %}Standard-Design{% else %}Default Theme{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Helles (Standard) oder dunkles Farbschema.{% else %}Light (default) or Dark color theme.{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Helles (Standard) oder dunkles Farbschema. Bleibt beim Speichern erhalten.{% else %}Light (default) or Dark color theme. Preserved across saves.{% endif %}">?</span>
         </label>
         <select id="theme" name="theme">
-          <option value="light"{% if cfg_theme == "light" %} selected{% endif %}>{% if is_de %}Hell (Light){% else %}Light{% endif %}</option>
-          <option value="dark"{% if cfg_theme == "dark" %} selected{% endif %}>{% if is_de %}Dunkel (Dark){% else %}Dark{% endif %}</option>
+          <option value="light"{% if theme == "light" %} selected{% endif %}>{% if is_de %}Hell (Light){% else %}Light{% endif %}</option>
+          <option value="dark"{% if theme == "dark" %} selected{% endif %}>{% if is_de %}Dunkel (Dark){% else %}Dark{% endif %}</option>
         </select>
       </div>
       <div class="field">
@@ -919,42 +999,240 @@
     </div>
   </div>
 
-  <div class="sub-panel" style="margin-top:18px;">
+  <div class="sub-panel" id="section-cutover" style="margin-top:18px;">
     <div class="sub-panel-title">
       <span>{{ heading_cutover }}</span>
       <span class="badge {% if cfg_mode == "production" %}badge-ok{% else %}badge-warn{% endif %}">{{ mode_label }}</span>
     </div>
-    <p class="small muted" style="margin-bottom:10px;">
-      {% if is_de %}Sichere 3-Schritt-Umstellung von Test auf Produktion: Führt automatisch eine reguläre Vollsicherung (FULL) und das erste Transaktionsprotokoll (LOG) aus und schaltet erst bei Erfolg um (bei Fehler automatisches Rollback auf Test).{% else %}Safe 3-step switch from Test to Production: automatically runs a regular FULL and first LOG backup and activates Production only if both succeed (automatic rollback to Test on failure).{% endif %}
+    <p class="small muted" style="margin-bottom:8px;">
+      {% if is_de %}
+        Im <strong>TEST</strong>-Modus erstellt DB2WORM ausschließlich <code>COPY_ONLY FULL</code>-Sicherungen (keine LOG-Ketten-Konflikte mit vorhandenen Tools). Im <strong>PRODUCTION</strong>-Modus laufen vollständige <code>FULL + DIFF + LOG</code>-Ketten sowie automatische Wiederherstellungstests.
+      {% else %}
+        In <strong>TEST</strong> mode, DB2WORM only takes <code>COPY_ONLY FULL</code> backups so it never interferes with an existing tool. In <strong>PRODUCTION</strong> mode, full <code>FULL + DIFF + LOG</code> chains and scheduled restore tests run automatically.
+      {% endif %}
     </p>
+
+    <div class="checklist-grid">
+      <div class="checklist-item">
+        <span class="badge {% if has_enabled_targets %}badge-ok{% else %}badge-warn{% endif %}">{% if has_enabled_targets %}✓{% else %}!{% endif %}</span>
+        <span>{% if is_de %}Mind. 1 aktive DB oder Backup-Job{% else %}At least 1 enabled DB or Job{% endif %}</span>
+      </div>
+      <div class="checklist-item">
+        <span class="badge {% if storage_secret_ready %}badge-ok{% else %}badge-warn{% endif %}">{% if storage_secret_ready %}✓{% else %}!{% endif %}</span>
+        <span>{% if is_de %}Zielspeicher-Zugangsdaten bereit{% else %}Storage credentials ready{% endif %}</span>
+      </div>
+      <div class="checklist-item">
+        <span class="badge {% if !cfg_encrypt_archives || seven_zip_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">{% if !cfg_encrypt_archives || seven_zip_password_env_set %}✓{% else %}!{% endif %}</span>
+        <span>{% if is_de %}7-Zip-Schlüssel hinterlegt{% else %}7-Zip encryption key set{% endif %}</span>
+      </div>
+      <div class="checklist-item">
+        <span class="badge {% if !cfg_encrypt_archives || cfg_recovery_key_confirmed %}badge-ok{% else %}badge-warn{% endif %}">{% if !cfg_encrypt_archives || cfg_recovery_key_confirmed %}✓{% else %}!{% endif %}</span>
+        <span>{% if is_de %}Recovery-Key in Abschn. 2 bestätigt{% else %}Recovery key confirmed in Sec. 2{% endif %}</span>
+      </div>
+    </div>
+
+    {% if cfg_mode == "production" %}
+    <div class="alert alert-ok" style="margin-bottom:12px;">
+      <strong>{% if is_de %}Produktivbetrieb ist aktiv (PRODUCTION).{% else %}Production mode is active (PRODUCTION).{% endif %}</strong>
+    </div>
     <form method="post" action="/actions/cutover">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-      <label class="check-row">
-        <input type="checkbox" name="nas_restore_verified" value="true" />
-        <span>{% if is_de %}Wiederherstellungstest vom NAS wurde erfolgreich durchgeführt{% else %}NAS restore test verified{% endif %}</span>
-      </label>
-      <label class="check-row">
-        <input type="checkbox" name="foreign_tool_disabled" value="true" />
-        <span>{% if is_de %}Konkurrierendes Backup-Tool (z. B. SqlBak) wurde deaktiviert{% else %}Competing backup tool (e.g., SqlBak) disabled{% endif %}</span>
-      </label>
-      <div class="field" style="max-width:300px; margin-top:8px;">
-        <label class="field-label" for="minutes_since_foreign">
-          {% if is_de %}Minuten seit letztem Fremd-Backup{% else %}Minutes since last foreign backup{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Sicherheitsabstand, damit keine parallelen Log-Backups zweier Tools die LSN-Kette zerreißen.{% else %}Safety buffer ensuring no concurrent foreign LOG backup breaks the SQL Server LSN chain.{% endif %}">?</span>
-        </label>
-        <input id="minutes_since_foreign" type="number" name="minutes_since_foreign" min="0" value="15" />
-      </div>
+      <input type="hidden" name="switch_to_test" value="true" />
       <div class="btn-row">
-        <button type="submit" class="btn-success" data-tip="{% if is_de %}Startet die geführte 3-Schritt-Umstellung auf den Produktionsbetrieb{% else %}Executes the guided 3-step cutover into Production mode{% endif %}">{{ btn_cutover }}</button>
+        <button type="submit" class="btn-secondary">
+          {% if is_de %}Zurück in den TEST-Modus wechseln{% else %}Switch back to TEST Mode{% endif %}
+        </button>
       </div>
     </form>
+    {% else %}
+    <div class="field-grid-2" style="align-items:start;">
+      <div class="vault-inline-box" style="margin-top:0;">
+        <h4 style="margin-top:0;">{% if is_de %}Option A: Neuer Server / Direkt in Produktion{% else %}Option A: Fresh Server / Direct Production{% endif %}</h4>
+        <p class="small muted" style="margin-bottom:10px;">
+          {% if is_de %}Wähle diese Option, wenn auf diesem Server kein anderes Backup-Tool (wie SqlBak) parallel läuft und du direkt produktiv testen bzw. sichern möchtest.{% else %}Choose this when no other backup tool (such as SqlBak) is running on this server and you want to activate Production immediately.{% endif %}
+        </p>
+        <form method="post" action="/actions/cutover">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <input type="hidden" name="direct_fresh_server" value="true" />
+          <label class="check-row">
+            <input type="checkbox" name="fresh_server_confirmed" value="true" required />
+            <span>{% if is_de %}Bestätigt: Kein konkurrierendes Backup-Tool läuft auf diesem Server{% else %}Confirmed: No competing backup tool is active on this server{% endif %}</span>
+          </label>
+          <div class="btn-row">
+            <button type="submit" class="btn-success">
+              {% if is_de %}Direkt in Produktivbetrieb wechseln{% else %}Activate Production Directly{% endif %}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div class="vault-inline-box" style="margin-top:0;">
+        <h4 style="margin-top:0;">{% if is_de %}Option B: Geführte 3-Schritt-Umstellung (Migration){% else %}Option B: Guided 3-Step Cutover (Migration){% endif %}</h4>
+        <p class="small muted" style="margin-bottom:10px;">
+          {% if is_de %}Für die Umstellung von SqlBak oder einem anderen Backup-Tool: Führt sofort reguläres FULL + erstes LOG aus und schaltet erst bei Erfolg um (automatisches Rollback bei Fehler).{% else %}For migrating off SqlBak or another tool: runs a live regular FULL and first LOG immediately and activates Production only if both succeed (auto-rollback on error).{% endif %}
+        </p>
+        <form method="post" action="/actions/cutover">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <label class="check-row">
+            <input type="checkbox" name="nas_restore_verified" value="true" />
+            <span>{% if is_de %}Wiederherstellungstest vom NAS wurde erfolgreich durchgeführt{% else %}NAS restore test verified{% endif %}</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" name="foreign_tool_disabled" value="true" />
+            <span>{% if is_de %}Konkurrierendes Backup-Tool (z. B. SqlBak) wurde deaktiviert{% else %}Competing backup tool (e.g., SqlBak) disabled{% endif %}</span>
+          </label>
+          <div class="field" style="max-width:260px; margin-top:8px;">
+            <label class="field-label" for="minutes_since_foreign">
+              {% if is_de %}Minuten seit letztem Fremd-Backup{% else %}Minutes since last foreign backup{% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Sicherheitsabstand (mind. 15 Min.), damit keine parallelen Log-Backups zweier Tools die LSN-Kette zerreißen.{% else %}Safety buffer (min 15 min) ensuring no concurrent foreign LOG backup breaks the SQL Server LSN chain.{% endif %}">?</span>
+            </label>
+            <input id="minutes_since_foreign" type="number" name="minutes_since_foreign" min="0" value="15" />
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn-secondary">{{ btn_cutover }}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    {% endif %}
   </div>
 </div>
 
-<!-- SECTION 7: COLLAPSIBLE SERVICE & CONFIG PANELS -->
+<!-- SECTION 7: ENCRYPTED LOCAL SECRET VAULT -->
+<div class="card" id="section-vault">
+  <div class="card-header">
+    <div>
+      <h2>7. {% if is_de %}Verschlüsselter Passwort-Tresor (Secret Vault){% else %}Encrypted Secret Vault{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Speichert SMB-, S3-, 7-Zip-, Datenbank- und SMTP-Passwörter AES-256-GCM verschlüsselt in <code>{{ vault_file_display }}</code> — niemals im Klartext in <code>db2worm.toml</code> oder Logs. System-Umgebungsvariablen haben weiterhin Vorrang.{% else %}Stores SMB, S3, 7-Zip, database, and SMTP passwords encrypted with AES-256-GCM in <code>{{ vault_file_display }}</code> — never plaintext in <code>db2worm.toml</code> or logs. Process environment variables always take precedence.{% endif %}
+      </div>
+    </div>
+    <span class="badge badge-info" id="vault-count-badge">{{ vault_keys.len() }} {% if is_de %}gespeichert{% else %}stored{% endif %}</span>
+  </div>
+
+  <div id="vault-keys-list" class="table-wrap" style="margin-bottom:14px;">
+    <table>
+      <thead>
+        <tr>
+          <th>{% if is_de %}Schlüsselname{% else %}Secret Key Name{% endif %}</th>
+          <th>{% if is_de %}Status{% else %}Status{% endif %}</th>
+          <th>{% if is_de %}Aktion{% else %}Action{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody id="vault-keys-tbody">
+        {% if vault_keys.is_empty() %}
+        <tr>
+          <td colspan="3" class="muted small">
+            {% if is_de %}Noch keine Passwörter im lokalen Tresor gespeichert. Du kannst Passwörter oben direkt bei SMB/S3/7-Zip/SMTP oder unten als benutzerdefinierten Schlüssel hinterlegen.{% else %}No secrets saved in the local vault yet. Store passwords directly in the Storage / Encryption / SMTP cards above or add any custom key below.{% endif %}
+          </td>
+        </tr>
+        {% else %}
+        {% for k in vault_keys %}
+        <tr>
+          <td class="cell-mono"><strong>{{ k }}</strong></td>
+          <td><span class="badge badge-ok">{% if is_de %}AES-256-GCM verschlüsselt{% else %}AES-256-GCM encrypted{% endif %}</span></td>
+          <td class="cell-nowrap">
+            <button type="button" class="btn btn-danger btn-sm js-delete-vault-secret" data-secret-key="{{ k }}" data-result-id="custom-vault-result">{% if is_de %}Entfernen{% else %}Remove{% endif %}</button>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="sub-panel">
+    <div class="sub-panel-title"><span>{% if is_de %}Passwort / Schlüssel hinzufügen oder rotieren{% else %}Add or Rotate Any Secret Key{% endif %}</span></div>
+    <div class="field-grid-2">
+      <div class="field">
+        <label class="field-label" for="vault_custom_key">{% if is_de %}Schlüsselname{% else %}Secret Key Name{% endif %}</label>
+        <input id="vault_custom_key" type="text" list="vault-known-keys" placeholder="DB2WORM_SMB_PASSWORD" autocorrect="off" autocapitalize="none" spellcheck="false" />
+        <datalist id="vault-known-keys">
+          <option value="DB2WORM_SMB_PASSWORD"></option>
+          <option value="DB2WORM_7Z_PASSWORD"></option>
+          <option value="DB2WORM_DB_PASSWORD"></option>
+          <option value="DB2WORM_SMTP_PASSWORD"></option>
+          <option value="DB2WORM_S3_ACCESS_KEY"></option>
+          <option value="DB2WORM_S3_SECRET_KEY"></option>
+        </datalist>
+      </div>
+      <div class="field">
+        <label class="field-label" for="vault_custom_value">{% if is_de %}Passwort / Wert{% else %}Secret Value{% endif %}</label>
+        <div class="pw-input-row">
+          <input id="vault_custom_value" type="password" autocomplete="new-password" placeholder="{% if is_de %}Geheimnis eingeben…{% else %}Enter secret value…{% endif %}" />
+          <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="vault_custom_value" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+          <button type="button" class="btn-success btn-sm" id="btn-save-custom-vault">{% if is_de %}Im Tresor speichern{% else %}Save to Vault{% endif %}</button>
+        </div>
+      </div>
+    </div>
+    <div id="custom-vault-result" class="inline-result" role="status" aria-live="polite"></div>
+  </div>
+</div>
+
+<!-- SECTION 8: MANUAL SOFTWARE UPDATER -->
+<div class="card" id="section-updates">
+  <div class="card-header">
+    <div>
+      <h2>8. {% if is_de %}Software-Updates (Manuell, SHA-256 verifiziert){% else %}Software Updates (Manual, SHA-256 Verified){% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Kein stilles Nach-Hause-Telefonieren: DB2WORM prüft GitHub Releases (<code>{{ cfg_update_repo }}</code>) ausschließlich auf deinen Klick und verifiziert jedes Paket gegen <code>SHA256SUMS.txt</code>.{% else %}No silent phoning home: DB2WORM checks GitHub Releases (<code>{{ cfg_update_repo }}</code>) only when you click Check, and verifies every package against <code>SHA256SUMS.txt</code>.{% endif %}
+      </div>
+    </div>
+    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+      <span class="badge badge-info">v{{ current_version }}</span>
+      <span class="badge badge-ok">{{ install_mode_label }}</span>
+    </div>
+  </div>
+
+  <form method="post" action="/settings/updates/save">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <fieldset class="radio-fieldset">
+      <legend>{% if is_de %}Release-Kanal wählen{% else %}Select Release Channel{% endif %}</legend>
+      <div class="radio-card-group">
+        <label class="radio-card">
+          <input type="radio" name="update_channel" value="stable"{% if cfg_update_channel == "stable" %} checked{% endif %} />
+          <div>
+            <strong>Stable ({% if is_de %}Empfohlen{% else %}Recommended{% endif %})</strong>
+            <div class="small muted">{% if is_de %}Nur finale, getestete Vollversionen (z. B. v1.0.0, v1.1.0). Keine Pre-Releases.{% else %}Final stable releases only (e.g. v1.0.0, v1.1.0). Skips pre-releases.{% endif %}</div>
+          </div>
+        </label>
+        <label class="radio-card">
+          <input type="radio" name="update_channel" value="prerelease"{% if cfg_update_channel == "prerelease" %} checked{% endif %} />
+          <div>
+            <strong>Release Candidate / Pre-Release</strong>
+            <div class="small muted">{% if is_de %}Inklusive aktueller <code>-rc.*</code>-Vorabversionen zum frühen Testen neuer Funktionen.{% else %}Includes latest <code>-rc.*</code> pre-releases for early testing of new features.{% endif %}</div>
+          </div>
+        </label>
+      </div>
+    </fieldset>
+    <div class="btn-row">
+      <button type="submit" class="btn-secondary">{% if is_de %}Kanal speichern{% else %}Save Channel{% endif %}</button>
+      <button type="button" id="btn-check-updates">{% if is_de %}Nach Updates suchen{% else %}Check for Updates{% endif %}</button>
+    </div>
+  </form>
+
+  <div id="update-check-result" class="inline-result" role="status" aria-live="polite"></div>
+  <div id="update-details-panel" class="sub-panel hidden" style="margin-top:12px;">
+    <div class="sub-panel-title">
+      <span id="update-latest-title">—</span>
+      <span id="update-latest-badge" class="badge badge-info">—</span>
+    </div>
+    <div id="update-meta-line" class="small muted"></div>
+    <pre id="update-notes-box" class="update-notes-pre hidden"></pre>
+    <div class="btn-row">
+      <button type="button" class="btn-success hidden" id="btn-apply-update">
+        {% if is_de %}Herunterladen, SHA-256 prüfen &amp; installieren{% else %}Download, Verify SHA-256 &amp; Install{% endif %}
+      </button>
+      <a id="update-release-link" class="btn btn-secondary btn-sm hidden" href="#" target="_blank" rel="noopener noreferrer">GitHub Release →</a>
+    </div>
+    <div id="update-apply-result" class="inline-result" role="status" aria-live="polite"></div>
+  </div>
+</div>
+
+<!-- SECTION 9: COLLAPSIBLE SERVICE & CONFIG PANELS -->
 <div id="section-service">
   <details class="card-details">
-    <summary>{% if is_de %}7. Aktive Konfiguration (db2worm.toml, ohne Passwörter){% else %}7. Active Configuration (db2worm.toml, sanitized, no passwords){% endif %}</summary>
+    <summary>{% if is_de %}9. Aktive Konfiguration (db2worm.toml, ohne Passwörter){% else %}9. Active Configuration (db2worm.toml, sanitized, no passwords){% endif %}</summary>
     <pre>{{ config_toml }}</pre>
   </details>
   <details class="card-details">
@@ -1307,7 +1585,7 @@
           instance_name: document.getElementById('conn_instance').value,
           username: document.getElementById('conn_user').value,
           password_env: document.getElementById('conn_pw_env').value,
-          password_once: document.getElementById('conn_pw_once').value,
+          password_once: document.getElementById('conn_pw_once').value || document.getElementById('conn_vault_pw')?.value || '',
           windows_auth: document.getElementById('conn_win_auth').checked,
           encrypt_connection: document.getElementById('conn_encrypt').checked,
           trust_server_certificate: document.getElementById('conn_trust').checked
@@ -1321,5 +1599,266 @@
       btn.disabled = false;
     }
   }
+
+  /* Accessible password visibility toggle (no inline onclick) */
+  document.addEventListener('click', function (ev) {
+    const toggleBtn = ev.target.closest('.js-toggle-pw');
+    if (toggleBtn) {
+      const input = document.getElementById(toggleBtn.getAttribute('data-target') || '');
+      if (!input) return;
+      const showing = input.type === 'text';
+      input.type = showing ? 'password' : 'text';
+      toggleBtn.setAttribute('aria-pressed', showing ? 'false' : 'true');
+      toggleBtn.textContent = showing ? (IS_DE ? 'Anzeigen' : 'Show') : (IS_DE ? 'Verbergen' : 'Hide');
+      return;
+    }
+
+    const saveBtn = ev.target.closest('.js-save-vault-secret');
+    if (saveBtn) {
+      const key = saveBtn.getAttribute('data-secret-key') || '';
+      const inputId = saveBtn.getAttribute('data-input-id') || '';
+      const resultId = saveBtn.getAttribute('data-result-id') || 'custom-vault-result';
+      const badgeId = saveBtn.getAttribute('data-badge-id') || '';
+      saveVaultSecret(saveBtn, key, inputId, resultId, badgeId);
+      return;
+    }
+
+    const delBtn = ev.target.closest('.js-delete-vault-secret');
+    if (delBtn) {
+      const key = delBtn.getAttribute('data-secret-key') || '';
+      const resultId = delBtn.getAttribute('data-result-id') || 'custom-vault-result';
+      const badgeId = delBtn.getAttribute('data-badge-id') || '';
+      deleteVaultSecret(delBtn, key, resultId, badgeId);
+    }
+  });
+
+  document.getElementById('btn-save-custom-vault')?.addEventListener('click', function () {
+    const key = (document.getElementById('vault_custom_key')?.value || '').trim();
+    saveVaultSecret(this, key, 'vault_custom_value', 'custom-vault-result', '');
+  });
+
+  function refreshVaultKeysTable(keys) {
+    const badge = document.getElementById('vault-count-badge');
+    if (badge) badge.textContent = keys.length + (IS_DE ? ' gespeichert' : ' stored');
+    const tbody = document.getElementById('vault-keys-tbody');
+    if (!tbody) return;
+    tbody.textContent = '';
+    if (!keys.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 3;
+      td.className = 'muted small';
+      td.textContent = IS_DE
+        ? 'Noch keine Passwörter im lokalen Tresor gespeichert.'
+        : 'No secrets saved in the local vault yet.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    keys.forEach(function (k) {
+      const tr = document.createElement('tr');
+      const tdKey = document.createElement('td');
+      tdKey.className = 'cell-mono';
+      const strong = document.createElement('strong');
+      strong.textContent = k;
+      tdKey.appendChild(strong);
+      const tdStatus = document.createElement('td');
+      const sp = document.createElement('span');
+      sp.className = 'badge badge-ok';
+      sp.textContent = IS_DE ? 'AES-256-GCM verschlüsselt' : 'AES-256-GCM encrypted';
+      tdStatus.appendChild(sp);
+      const tdAct = document.createElement('td');
+      tdAct.className = 'cell-nowrap';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-danger btn-sm js-delete-vault-secret';
+      btn.setAttribute('data-secret-key', k);
+      btn.setAttribute('data-result-id', 'custom-vault-result');
+      btn.textContent = IS_DE ? 'Entfernen' : 'Remove';
+      tdAct.appendChild(btn);
+      tr.appendChild(tdKey);
+      tr.appendChild(tdStatus);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function updateSecretBadge(badgeId, source) {
+    if (!badgeId) return;
+    const el = document.getElementById(badgeId);
+    if (!el) return;
+    if (source === 'vault' || source === 'env') {
+      el.className = 'badge badge-ok';
+      el.textContent = source === 'vault'
+        ? (IS_DE ? '✓ Gespeichert im verschlüsselten Tresor' : '✓ Saved in Encrypted Vault')
+        : (IS_DE ? '✓ Gesetzt via Umgebungsvariable (Env)' : '✓ Set via Environment Variable');
+    } else {
+      el.className = 'badge badge-warn';
+      el.textContent = IS_DE ? 'Nicht gesetzt' : 'Not set';
+    }
+  }
+
+  async function saveVaultSecret(btn, key, inputId, resultId, badgeId) {
+    const input = document.getElementById(inputId);
+    const val = input ? input.value : '';
+    if (!key) {
+      showInlineResult(resultId, false, IS_DE ? 'Bitte Schlüsselnamen eingeben.' : 'Please enter a secret key name.', []);
+      return;
+    }
+    if (!val || !val.trim()) {
+      showInlineResult(resultId, false, IS_DE ? 'Bitte zuerst ein Passwort eingeben.' : 'Please enter a password first.', []);
+      return;
+    }
+    btn.disabled = true;
+    showInlineResult(resultId, null, IS_DE ? 'Verschlüssele & speichere im Tresor…' : 'Encrypting & saving to vault…', []);
+    try {
+      const resp = await fetch('/api/secrets/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({ csrf_token: CSRF_TOKEN, key: key, value: val })
+      });
+      const data = await parseJsonResponse(resp);
+      showInlineResult(resultId, !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+      if (data.ok) {
+        if (input) input.value = '';
+        if (key === 'DB2WORM_SMB_PASSWORD') {
+          syncSmbTestPw('');
+          updateSecretBadge('badge-secret-storage-top', data.source);
+        }
+        updateSecretBadge(badgeId, data.source);
+        if (Array.isArray(data.vault_keys)) refreshVaultKeysTable(data.vault_keys);
+      }
+    } catch (e) {
+      showInlineResult(resultId, false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function deleteVaultSecret(btn, key, resultId, badgeId) {
+    btn.disabled = true;
+    showInlineResult(resultId, null, IS_DE ? 'Entferne aus Tresor…' : 'Removing from vault…', []);
+    try {
+      const resp = await fetch('/api/secrets/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({ csrf_token: CSRF_TOKEN, key: key })
+      });
+      const data = await parseJsonResponse(resp);
+      showInlineResult(resultId, !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+      if (data.ok) {
+        updateSecretBadge(badgeId, data.source);
+        if (key === 'DB2WORM_SMB_PASSWORD') {
+          updateSecretBadge('badge-secret-smb', data.source);
+          updateSecretBadge('badge-secret-storage-top', data.source);
+        }
+        if (Array.isArray(data.vault_keys)) refreshVaultKeysTable(data.vault_keys);
+      }
+    } catch (e) {
+      showInlineResult(resultId, false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* Manual Software Updater */
+  let lastCheckedUpdateTag = null;
+  function selectedUpdateChannel() {
+    const checked = document.querySelector('input[name="update_channel"]:checked');
+    return checked ? checked.value : 'stable';
+  }
+
+  document.getElementById('btn-check-updates')?.addEventListener('click', async function () {
+    const btn = this;
+    const ch = selectedUpdateChannel();
+    btn.disabled = true;
+    lastCheckedUpdateTag = null;
+    document.getElementById('update-details-panel')?.classList.add('hidden');
+    showInlineResult('update-check-result', null, IS_DE ? 'Prüfe GitHub Releases (' + ch + ')…' : 'Checking GitHub Releases (' + ch + ')…', []);
+    try {
+      const resp = await fetch('/api/updates/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({ csrf_token: CSRF_TOKEN, channel: ch })
+      });
+      const data = await parseJsonResponse(resp);
+      if (!data.ok || !data.result) {
+        showInlineResult('update-check-result', false, data.error || 'Update check failed', ['op=' + (data.operation_id || '')]);
+        return;
+      }
+      const r = data.result;
+      showInlineResult('update-check-result', true, r.summary, ['op=' + data.operation_id]);
+      if (r.latest_tag) {
+        lastCheckedUpdateTag = r.latest_tag;
+        const panel = document.getElementById('update-details-panel');
+        document.getElementById('update-latest-title').textContent = (r.latest_name || r.latest_tag);
+        const badge = document.getElementById('update-latest-badge');
+        badge.className = 'badge ' + (r.update_available ? 'badge-warn' : 'badge-ok');
+        badge.textContent = r.update_available
+          ? (r.is_prerelease ? 'Release Candidate' : 'Stable Update')
+          : (IS_DE ? 'Aktuell' : 'Up to date');
+        const sizeMb = r.asset_size_bytes ? (r.asset_size_bytes / (1024 * 1024)).toFixed(1) + ' MB' : '—';
+        document.getElementById('update-meta-line').textContent =
+          (r.asset_name || (IS_DE ? 'Kein passendes Paket' : 'No matching asset')) +
+          ' · ' + sizeMb +
+          ' · SHA256SUMS.txt: ' + (r.sha256sums_available ? '✓' : '✗') +
+          (r.published_at ? ' · ' + r.published_at : '');
+        const notesEl = document.getElementById('update-notes-box');
+        if (r.release_notes) {
+          notesEl.textContent = r.release_notes;
+          notesEl.classList.remove('hidden');
+        } else {
+          notesEl.classList.add('hidden');
+        }
+        const applyBtn = document.getElementById('btn-apply-update');
+        applyBtn.classList.toggle('hidden', !r.can_auto_install);
+        const relLink = document.getElementById('update-release-link');
+        if (r.release_url) {
+          relLink.href = r.release_url;
+          relLink.classList.remove('hidden');
+        } else {
+          relLink.classList.add('hidden');
+        }
+        panel.classList.remove('hidden');
+      }
+    } catch (e) {
+      showInlineResult('update-check-result', false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btn-apply-update')?.addEventListener('click', async function () {
+    const btn = this;
+    const ch = selectedUpdateChannel();
+    btn.disabled = true;
+    showInlineResult('update-apply-result', null, IS_DE ? 'Lade Release herunter & prüfe SHA-256…' : 'Downloading release & verifying SHA-256…', []);
+    try {
+      const resp = await fetch('/api/updates/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+        body: JSON.stringify({
+          csrf_token: CSRF_TOKEN,
+          channel: ch,
+          expected_tag: lastCheckedUpdateTag
+        })
+      });
+      const data = await parseJsonResponse(resp);
+      if (!data.ok || !data.result) {
+        showInlineResult('update-apply-result', false, data.error || 'Update failed', ['op=' + (data.operation_id || '')]);
+        return;
+      }
+      const r = data.result;
+      showInlineResult('update-apply-result', true, r.next_step, [
+        'Tag: ' + r.tag + ' (' + r.asset_name + ')',
+        'SHA-256: ' + r.sha256,
+        'op=' + data.operation_id
+      ]);
+    } catch (e) {
+      showInlineResult('update-apply-result', false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 </script>
 {% endblock %}

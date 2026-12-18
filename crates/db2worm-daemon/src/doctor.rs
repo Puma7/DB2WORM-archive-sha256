@@ -5,8 +5,8 @@ use db2worm_archiver::{
     MIN_SAFE_SEVEN_ZIP_VERSION, SevenZipArchiver, SevenZipConfig, is_known_vulnerable_version,
 };
 use db2worm_core::{
-    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, Locale, OperationId, SecretString,
-    check_available_space, required_staging_bytes,
+    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, Locale, OperationId, check_available_space,
+    required_staging_bytes,
 };
 use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
 use db2worm_db_postgres::{
@@ -294,9 +294,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     }
 
     // 5. Storage target: write + read-back small probe object under `_worm_probes` (#64, #70)
-    let smb_pw = std::env::var("DB2WORM_SMB_PASSWORD")
-        .ok()
-        .map(SecretString::new);
+    let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
     let assessment = cfg.storage.vendor_profile.assess(locale);
     if !network_gate_ok {
         checks.push(DoctorCheck {
@@ -365,9 +363,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     let check_env_missing = |env_name: &str, missing: &mut Vec<String>| {
         let trimmed = env_name.trim();
         if !trimmed.is_empty()
-            && std::env::var(trimmed)
-                .ok()
-                .is_none_or(|v| v.trim().is_empty())
+            && !crate::secrets::secret_source(&cfg.data_dir, trimmed).is_configured()
         {
             missing.push(trimmed.to_string());
         }
@@ -437,7 +433,7 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
             name: "secrets".to_string(),
             status: CheckStatus::Fail,
             detail: format!(
-                "Missing or blank required secret env var(s): {}",
+                "Missing or blank required secret(s) (env or Secret Vault): {}",
                 missing_required_secrets.join(", ")
             ),
         });
@@ -445,17 +441,17 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
         checks.push(DoctorCheck {
             name: "secrets".to_string(),
             status: CheckStatus::Ok,
-            detail: "All required secret environment variables are present (values redacted)"
+            detail: "All required secrets are configured via env or encrypted Secret Vault (values redacted)"
                 .to_string(),
         });
     }
 
     // 7. Live per-database, multi-server connection & standby restore-task checks (#64, #102)
     for db in cfg.databases.iter().filter(|d| d.enabled) {
-        checks.push(check_database_target(db, cfg.mode).await);
+        checks.push(check_database_target(db, cfg.mode, &cfg.data_dir).await);
     }
     for conn in cfg.connections.iter().filter(|c| c.enabled) {
-        checks.push(check_connection_target(conn).await);
+        checks.push(check_connection_target(conn, &cfg.data_dir).await);
     }
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
         let target_ok = cfg
@@ -492,11 +488,17 @@ pub async fn run_doctor(cfg: &DaemonConfig, locale: Locale) -> DoctorReport {
     }
 }
 
-async fn check_database_target(db: &DatabaseTargetConfig, mode: OperatingMode) -> DoctorCheck {
+async fn check_database_target(
+    db: &DatabaseTargetConfig,
+    mode: OperatingMode,
+    data_dir: &std::path::Path,
+) -> DoctorCheck {
     let check_name = format!("db:{}", db.name);
     match db.engine {
         DatabaseEngine::MsSql => {
-            let producer = MsSqlBackupProducer::new(db.clone());
+            let mut opts = crate::producers::ProducerExecutionOptions::from_legacy_target(db);
+            opts.secrets_data_dir = Some(data_dir.to_path_buf());
+            let producer = MsSqlBackupProducer::with_options(db.clone(), opts);
             let mut ms_cfg = match producer.build_client_config() {
                 Ok(c) => c,
                 Err(err) => {
@@ -600,20 +602,19 @@ async fn check_database_target(db: &DatabaseTargetConfig, mode: OperatingMode) -
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(env_name) => match std::env::var(env_name) {
-                    Ok(raw) if !raw.is_empty() => Some(SecretString::new(raw)),
-                    _ => {
+                Some(env_name) => match crate::secrets::resolve_secret(data_dir, env_name) {
+                    Some(secret) => Some(secret),
+                    None => {
                         return DoctorCheck {
                             name: check_name,
                             status: CheckStatus::Fail,
-                            detail: format!("Missing PostgreSQL password env var '{env_name}'"),
+                            detail: format!(
+                                "Missing PostgreSQL password '{env_name}' (env or Secret Vault)"
+                            ),
                         };
                     }
                 },
-                None => std::env::var("DB2WORM_DB_PASSWORD")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(SecretString::new),
+                None => crate::secrets::resolve_secret(data_dir, "DB2WORM_DB_PASSWORD"),
             };
             let mut pg_cfg = PgConfig::new(
                 db.host.clone(),
@@ -702,7 +703,10 @@ async fn check_database_target(db: &DatabaseTargetConfig, mode: OperatingMode) -
     }
 }
 
-async fn check_connection_target(conn: &DbmsConnectionConfig) -> DoctorCheck {
+async fn check_connection_target(
+    conn: &DbmsConnectionConfig,
+    data_dir: &std::path::Path,
+) -> DoctorCheck {
     let check_name = format!("conn:{}", conn.id);
     match conn.engine {
         DatabaseEngine::MsSql => {
@@ -717,25 +721,27 @@ async fn check_connection_target(conn: &DbmsConnectionConfig) -> DoctorCheck {
                         detail: "SQL Login selected but username is empty".to_string(),
                     };
                 }
-                let pw_raw = match conn
+                let pw = match conn
                     .password_env
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(env_name) => match std::env::var(env_name) {
-                        Ok(raw) if !raw.is_empty() => raw,
-                        _ => {
+                    Some(env_name) => match crate::secrets::resolve_secret(data_dir, env_name) {
+                        Some(secret) => secret,
+                        None => {
                             return DoctorCheck {
                                 name: check_name,
                                 status: CheckStatus::Fail,
-                                detail: format!("Missing MS SQL password env var '{env_name}'"),
+                                detail: format!(
+                                    "Missing MS SQL password '{env_name}' (env or Secret Vault)"
+                                ),
                             };
                         }
                     },
-                    None => match std::env::var("DB2WORM_DB_PASSWORD") {
-                        Ok(raw) if !raw.is_empty() => raw,
-                        _ => {
+                    None => match crate::secrets::resolve_secret(data_dir, "DB2WORM_DB_PASSWORD") {
+                        Some(secret) => secret,
+                        None => {
                             return DoctorCheck {
                                 name: check_name,
                                 status: CheckStatus::Fail,
@@ -747,7 +753,7 @@ async fn check_connection_target(conn: &DbmsConnectionConfig) -> DoctorCheck {
                 };
                 MsSqlAuth::SqlLogin {
                     username: user,
-                    password: SecretString::new(pw_raw),
+                    password: pw,
                 }
             };
             let mut ms_cfg = MsSqlConfig {
@@ -798,20 +804,19 @@ async fn check_connection_target(conn: &DbmsConnectionConfig) -> DoctorCheck {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(env_name) => match std::env::var(env_name) {
-                    Ok(raw) if !raw.is_empty() => Some(SecretString::new(raw)),
-                    _ => {
+                Some(env_name) => match crate::secrets::resolve_secret(data_dir, env_name) {
+                    Some(secret) => Some(secret),
+                    None => {
                         return DoctorCheck {
                             name: check_name,
                             status: CheckStatus::Fail,
-                            detail: format!("Missing PostgreSQL password env var '{env_name}'"),
+                            detail: format!(
+                                "Missing PostgreSQL password '{env_name}' (env or Secret Vault)"
+                            ),
                         };
                     }
                 },
-                None => std::env::var("DB2WORM_DB_PASSWORD")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(SecretString::new),
+                None => crate::secrets::resolve_secret(data_dir, "DB2WORM_DB_PASSWORD"),
             };
             let mut pg_cfg = PgConfig::new(
                 conn.host.clone(),

@@ -214,14 +214,16 @@ pub async fn open_configured_storage(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("DB2WORM_S3_SECRET_KEY");
-        let access_key = std::env::var(ak_env).map_err(|_| {
+        let access_key = crate::secrets::resolve_secret(&cfg.data_dir, ak_env)
+            .map(|s| s.expose().to_string())
+            .ok_or_else(|| {
+                PipelineError::InvalidStorageConfig(format!(
+                    "S3 access key '{ak_env}' is missing (set env var or save in Settings -> Secret Vault)."
+                ))
+            })?;
+        let secret_key = crate::secrets::resolve_secret(&cfg.data_dir, sk_env).ok_or_else(|| {
             PipelineError::InvalidStorageConfig(format!(
-                "S3 access key env var '{ak_env}' is missing."
-            ))
-        })?;
-        let secret_key = std::env::var(sk_env).map_err(|_| {
-            PipelineError::InvalidStorageConfig(format!(
-                "S3 secret key env var '{sk_env}' is missing."
+                "S3 secret key '{sk_env}' is missing (set env var or save in Settings -> Secret Vault)."
             ))
         })?;
         let lock_mode = cfg
@@ -238,7 +240,7 @@ pub async fn open_configured_storage(
             bucket: bucket.to_string(),
             prefix: String::new(),
             access_key_id: access_key,
-            secret_access_key: SecretString::new(secret_key),
+            secret_access_key: secret_key,
             object_lock_mode: lock_mode,
             retention_days: cfg.storage.worm_lock_days,
             allow_insecure_http: false,
