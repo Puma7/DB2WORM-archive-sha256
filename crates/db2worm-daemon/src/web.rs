@@ -31,9 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::JobCoordinator;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode, Theme};
-use crate::executor::{
-    execute_named_backup_job, execute_scheduled_action_with_options, save_observed_worm_level,
-};
+use crate::executor::{execute_scheduled_action_with_options, save_observed_worm_level};
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
     CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig, JobNotificationConfig,
@@ -697,7 +695,6 @@ struct JobEditorView {
     archive_format: String,
     compression_level: u8,
     compression_priority: String,
-    split_volume_mb: String,
     filename_template: String,
     custom_7z_switches: String,
     encrypt: bool,
@@ -1267,10 +1264,12 @@ async fn dashboard_handler(
         .collect();
 
     let nas_assessment = cfg.storage.vendor_profile.assess(locale);
-    let zero_db_warning = if !cfg.databases.iter().any(|d| d.enabled) {
+    let zero_db_warning = if !cfg.databases.iter().any(|d| d.enabled)
+        && !cfg.jobs.iter().any(|j| j.enabled)
+    {
         match locale {
-            Locale::En => "WARNING: Zero enabled databases configured — no scheduled backups are running. Add a target under Settings.".to_string(),
-            Locale::De => "WARNUNG: Keine aktivierten Datenbanken konfiguriert — es laufen keine geplanten Backups. Ziel unter Einstellungen hinzufügen.".to_string(),
+            Locale::En => "WARNING: Zero enabled databases configured (and no enabled backup jobs) — no scheduled backups are running. Add a target under Settings or Backup Jobs.".to_string(),
+            Locale::De => "WARNUNG: Keine aktivierten Datenbanken konfiguriert (und keine aktiven Backup-Jobs) — es laufen keine geplanten Backups. Ziel unter Einstellungen oder Backup-Jobs hinzufügen.".to_string(),
         }
     } else {
         String::new()
@@ -2663,6 +2662,7 @@ fn build_mssql_ui_config(conn: &ResolvedDbConn) -> Result<MsSqlConfig, String> {
         port: conn.port,
         instance_name: conn.instance_name.clone(),
         auth,
+        encrypt_connection: true,
         trust_server_certificate: conn.trust_server_certificate,
         ca_cert_path: None,
         hostname_in_certificate: None,
@@ -3199,7 +3199,8 @@ async fn cutover_action_handler(
     }
 
     let enabled_dbs: Vec<_> = current.databases.iter().filter(|d| d.enabled).collect();
-    if enabled_dbs.is_empty() {
+    let enabled_jobs: Vec<_> = current.jobs.iter().filter(|j| j.enabled).collect();
+    if enabled_dbs.is_empty() && enabled_jobs.is_empty() {
         let msg = format!(
             "Cutover blocked: at least one enabled database target is required before activating Production mode (op={op_id})."
         );
@@ -4406,11 +4407,6 @@ fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
             CompressionPriority::High => "high",
         }
         .to_string(),
-        split_volume_mb: job
-            .compression
-            .split_volume_mb
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
         filename_template: job.compression.filename_template.clone(),
         custom_7z_switches: job.compression.custom_7z_switches.join(" "),
         encrypt: job.compression.encrypt,
@@ -4902,23 +4898,42 @@ async fn run_backup_job_handler(
     }
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let cfg = state.config_snapshot();
+    if !cfg
+        .jobs
+        .iter()
+        .any(|j| j.id.eq_ignore_ascii_case(id.trim()))
+    {
+        let msg = match cfg.locale {
+            Locale::De => format!("Backup-Job '{id}' existiert nicht in der Konfiguration."),
+            Locale::En => format!("Backup job '{id}' does not exist in configuration."),
+        };
+        return render_backup_jobs_page(
+            &cfg,
+            &state.csrf_token,
+            cfg.locale,
+            cfg.theme,
+            None,
+            false,
+            msg,
+            true,
+        )
+        .into_response();
+    }
     let action = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
-    let op_id = OperationId::new();
-    let bg_state = Arc::clone(&state);
-    let bg_id = id.clone();
-    tokio::spawn(async move {
-        let snap = bg_state.config_snapshot();
-        let _ = execute_named_backup_job(&snap, &bg_state.catalog, &bg_id, action).await;
-    });
+    // Route through JobCoordinator so execution_lock, /jobs/{id}, /health running_jobs,
+    // graceful shutdown drain, and OperationId stay unified (#88).
+    let op_id = state
+        .coordinator
+        .spawn_named_job(Arc::clone(&state), id.clone(), action);
     let msg = match cfg.locale {
         Locale::De => format!(
-            "Backup-Job '{id}' wurde im Hintergrund gestartet ({action:?}, op={op_id}). Ergebnisse erscheinen unter Verlauf."
+            "Backup-Job '{id}' wurde im Hintergrund gestartet ({action:?}, op={op_id}). Status unter /jobs/{op_id} oder Verlauf."
         ),
         Locale::En => format!(
-            "Backup job '{id}' started in the background ({action:?}, op={op_id}). Inspect History for progress."
+            "Backup job '{id}' started in the background ({action:?}, op={op_id}). Inspect /jobs/{op_id} or History for progress."
         ),
     };
     render_backup_jobs_page(

@@ -108,7 +108,11 @@ impl MsSqlClient {
         if let Some(instance) = &cfg.instance_name {
             tcfg.instance_name(instance);
         }
-        tcfg.encryption(EncryptionLevel::Required);
+        tcfg.encryption(if cfg.encrypt_connection {
+            EncryptionLevel::Required
+        } else {
+            EncryptionLevel::Off
+        });
         if cfg.trust_server_certificate {
             tcfg.trust_cert();
         } else if let Some(ca_path) = &cfg.ca_cert_path {

@@ -4,9 +4,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, SecretString, translate};
 use db2worm_daemon::{
-    CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, execute_scheduled_action,
-    render_systemd_unit, render_windows_service_commands, run_daemon_server, run_doctor,
-    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
+    CheckStatus, DaemonConfig, OperatingMode, ScheduledAction, execute_named_backup_job,
+    execute_scheduled_action, render_systemd_unit, render_windows_service_commands,
+    run_daemon_server, run_doctor, service::start_windows_service, upload_worm_test_file,
+    validate_action_for_mode,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -49,6 +50,9 @@ enum Commands {
         /// Action to execute: `full`, `diff`, `log`, or `restore-test`.
         #[arg(long, default_value = "full")]
         action: String,
+        /// Optional named backup job ID from `[[jobs]]` (#88).
+        #[arg(long)]
+        job: Option<String>,
     },
     /// Runs a non-destructive pre-flight audit of all 6 DB2WORM security & reliability barriers.
     Doctor {
@@ -152,6 +156,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
         Commands::RunOnce {
             config: cfg_path,
             action,
+            job,
         } => {
             let cfg = DaemonConfig::load(&cfg_path)?;
             let sched_action = match action.trim().to_ascii_lowercase().as_str() {
@@ -180,7 +185,11 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
-            let summary = execute_scheduled_action(&cfg, &cat, sched_action).await;
+            let summary = if let Some(job_id) = job.as_deref().filter(|s| !s.trim().is_empty()) {
+                execute_named_backup_job(&cfg, &cat, job_id, sched_action).await
+            } else {
+                execute_scheduled_action(&cfg, &cat, sched_action).await
+            };
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {
                 return Err(format!(
@@ -1923,12 +1932,27 @@ mod tests {
             .unwrap();
         assert!(bad_sw.contains("Rejected 7-Zip switches"));
 
+        // Multi-volume split_volume_mb MUST be rejected to avoid truncated WORM archives (#90)!
+        let bad_split = client
+            .post(format!("{base}/backup-jobs/save"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "csrf_token={csrf}&name=SplitJob&connection_id=local-sql-wawi&split_volume_mb=4096"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(bad_split.contains("Rejected backup job"));
+
         // Valid full Backup Job saved cleanly!
         let job_saved = client
             .post(format!("{base}/backup-jobs/save"))
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!(
-                "csrf_token={csrf}&name=ERP+Nightly&enabled=true&connection_id=local-sql-wawi&selection_mode=selected&selected_databases_csv=eazybusiness%2C+Mandant_1&destination_label=primary-nas&local_backup_copy_dir=D%3A%5CLocalCopy&full_interval_hours=24&full_hour_utc=1&full_minute_utc=5&diff_enabled=true&diff_interval_hours=4&diff_start_hour_utc=5&diff_end_hour_utc=21&diff_minute_utc=5&log_enabled=true&log_interval_minutes=10&log_offset_minute=5&run_weekdays=1&run_weekdays=3&run_weekdays=5&days_of_month_csv=1%2C15&run_missed_backups=true&notify_on_failure=true&notify_on_success=true&send_email_confirmation=true&archive_format=seven_zip&compression_level=5&compression_priority=below_normal&split_volume_mb=4096&filename_template=%7Bdb%7D_%7Bkind%7D_%7Btimestamp%7D&custom_7z_switches=-m0%3Dlzma2+-mmt%3D4&encrypt=true&scripts_enabled=true&before_backup_sql=CHECKPOINT%3B&one_db_at_a_time=true&subfolder_per_database=true&checksum=true&verify_after_backup=true&ignore_offline_databases=true&sql_compression=server_default&broken_chain_behavior=make_full_backup"
+                "csrf_token={csrf}&name=ERP+Nightly&enabled=true&connection_id=local-sql-wawi&selection_mode=selected&selected_databases_csv=eazybusiness%2C+Mandant_1&destination_label=primary-nas&local_backup_copy_dir=D%3A%5CLocalCopy&full_interval_hours=24&full_hour_utc=1&full_minute_utc=5&diff_enabled=true&diff_interval_hours=4&diff_start_hour_utc=5&diff_end_hour_utc=21&diff_minute_utc=5&log_enabled=true&log_interval_minutes=10&log_offset_minute=5&run_weekdays=1&run_weekdays=3&run_weekdays=5&days_of_month_csv=1%2C15&run_missed_backups=true&notify_on_failure=true&notify_on_success=true&send_email_confirmation=true&archive_format=seven_zip&compression_level=5&compression_priority=below_normal&filename_template=%7Bdb%7D_%7Bkind%7D_%7Btimestamp%7D&custom_7z_switches=-m0%3Dlzma2+-mmt%3D4&encrypt=true&scripts_enabled=true&before_backup_sql=CHECKPOINT%3B&one_db_at_a_time=true&subfolder_per_database=true&checksum=true&verify_after_backup=true&ignore_offline_databases=true&sql_compression=server_default&broken_chain_behavior=make_full_backup"
             ))
             .send()
             .await
@@ -1941,8 +1965,21 @@ mod tests {
         assert_eq!(reloaded_job.jobs.len(), 1);
         assert_eq!(reloaded_job.jobs[0].schedule.run_weekdays, vec![1, 3, 5]);
         assert_eq!(reloaded_job.jobs[0].schedule.days_of_month, vec![1, 15]);
-        assert_eq!(reloaded_job.jobs[0].compression.split_volume_mb, Some(4096));
+        assert_eq!(reloaded_job.jobs[0].compression.split_volume_mb, None);
         assert!(reloaded_job.jobs[0].options.ignore_offline_databases);
+
+        // Missing job ID on POST /backup-jobs/run returns error; real job registers in JobCoordinator (#88)!
+        let bad_run = client
+            .post(format!("{base}/backup-jobs/run"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id=does-not-exist"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(bad_run.contains("does not exist"));
 
         // Automated Restore / Warm-Standby Mirror Task save + live preview!
         let rt_save = client

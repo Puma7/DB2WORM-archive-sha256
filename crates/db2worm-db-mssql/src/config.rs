@@ -29,6 +29,8 @@ pub struct MsSqlConfig {
     /// Optional SQL Server named instance (e.g. `WAWI` for `MSSQL$WAWI`).
     pub instance_name: Option<String>,
     pub auth: MsSqlAuth,
+    /// Require TLS encryption for the entire TDS connection (`true` by default; `false` uses `EncryptionLevel::Off`, #89).
+    pub encrypt_connection: bool,
     /// Trust self-signed SQL Server TLS certificates. Defaults to `false` (verify cert/CA, #48).
     pub trust_server_certificate: bool,
     /// Optional path to a custom CA certificate (PEM/DER) for SQL Server TLS verification (#48).
@@ -60,6 +62,7 @@ impl MsSqlConfig {
                 username: username.into(),
                 password,
             },
+            encrypt_connection: true,
             trust_server_certificate: false,
             ca_cert_path: None,
             hostname_in_certificate: None,
@@ -80,6 +83,7 @@ impl MsSqlConfig {
             port,
             instance_name,
             auth: MsSqlAuth::WindowsIntegrated,
+            encrypt_connection: true,
             trust_server_certificate: false,
             ca_cert_path: None,
             hostname_in_certificate: None,

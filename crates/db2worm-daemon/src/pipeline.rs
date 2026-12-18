@@ -14,7 +14,7 @@ use db2worm_core::{
     AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, DiskGuardConfig,
     MANIFEST_SCHEMA_VERSION, MsSqlLsnMetadata, NetworkProfile, OperationId, PgGlobalsStatus,
     SecretString, WormProtectionLevel, check_available_space, required_staging_bytes,
-    sanitize_identifier,
+    sanitize_identifier, sha256_file,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, build_mssql_plan_from_manifests,
@@ -33,6 +33,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::config::DaemonConfig;
+use crate::jobs::{ArchiveFormat, render_backup_filename};
 
 #[derive(Debug, Error)]
 pub enum PipelineError {
@@ -61,6 +62,9 @@ pub enum PipelineError {
 
     #[error("Backup producer failed: {0}")]
     Producer(String),
+
+    #[error("Database skipped because it is not ONLINE: {0}")]
+    DatabaseSkippedOffline(String),
 
     #[error("Remote verification failed before local cleanup for '{0}'")]
     RemoteVerificationFailed(String),
@@ -641,9 +645,40 @@ impl Drop for ConditionalStagingGuard {
     }
 }
 
+/// Per-job pipeline overrides threaded from `BackupJobConfig` (#89).
+#[derive(Debug, Clone)]
+pub struct PipelineExecutionOptions {
+    pub operation_id: Option<OperationId>,
+    pub staging_root_override: Option<PathBuf>,
+    pub archive_format: ArchiveFormat,
+    pub filename_template: Option<String>,
+    pub job_id_slug: Option<String>,
+    pub host_label: Option<String>,
+    pub subfolder_per_database: bool,
+    pub local_backup_copy_dir: Option<PathBuf>,
+    /// Skip redundant per-DB `check_network_gate` / `replay_pending_uploads` when already verified by caller batch.
+    pub preflight_already_verified: bool,
+}
+
+impl Default for PipelineExecutionOptions {
+    fn default() -> Self {
+        Self {
+            operation_id: None,
+            staging_root_override: None,
+            archive_format: ArchiveFormat::SevenZip,
+            filename_template: None,
+            job_id_slug: None,
+            host_label: None,
+            subfolder_per_database: true,
+            local_backup_copy_dir: None,
+            preflight_already_verified: false,
+        }
+    }
+}
+
 /// Runs the complete end-to-end DB2WORM backup pipeline:
-/// Network Gate -> Dynamic DiskGuard -> DB Backup -> Hash-Verified 7-Zip AES-256 (-mhe=on) ->
-/// Atomic WORM Upload -> Dual-Check Staging Cleanup -> SQLite Catalog -> Chain/WORM-Aware Retention.
+/// Network Gate -> Dynamic DiskGuard -> DB Backup -> Hash-Verified 7-Zip/ZIP (or Raw) ->
+/// Atomic WORM Upload -> Optional Local Mirror Copy -> Dual-Check Staging Cleanup -> SQLite Catalog -> Retention.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_backup_pipeline(
     cfg: &DaemonConfig,
@@ -659,21 +694,68 @@ pub async fn execute_backup_pipeline(
     observed_worm_level: WormProtectionLevel,
     disk_guard: &DiskGuardConfig,
 ) -> Result<BackupJobOutcome, PipelineError> {
-    let op_id = OperationId::new();
+    execute_backup_pipeline_with_options(
+        cfg,
+        producer,
+        Some(archiver),
+        backend,
+        catalog,
+        database_name,
+        backup_kind,
+        copy_only,
+        estimated_db_bytes,
+        archive_password,
+        observed_worm_level,
+        disk_guard,
+        &PipelineExecutionOptions::default(),
+    )
+    .await
+}
+
+/// Full-featured pipeline entrypoint supporting per-job staging, archive format (`7z` / `zip` / `none`),
+/// filename templates, secondary local backup copies, and batch preflight deduplication (#89).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_backup_pipeline_with_options(
+    cfg: &DaemonConfig,
+    producer: &dyn BackupProducer,
+    archiver: Option<&SevenZipArchiver>,
+    backend: &dyn StorageBackend,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    backup_kind: BackupKind,
+    copy_only: bool,
+    estimated_db_bytes: u64,
+    archive_password: Option<&SecretString>,
+    observed_worm_level: WormProtectionLevel,
+    disk_guard: &DiskGuardConfig,
+    opts: &PipelineExecutionOptions,
+) -> Result<BackupJobOutcome, PipelineError> {
+    let op_id = opts.operation_id.unwrap_or_default();
 
     // 1. Network Pre-Flight Gate (TailscaleStrict or OfflineLan)
-    check_network_gate(cfg).await?;
+    if !opts.preflight_already_verified {
+        check_network_gate(cfg).await?;
+    }
 
-    // 1b. Fail-closed encryption gate BEFORE touching database or staging disk (#58)
-    if cfg.encrypt_archives && archive_password.is_none_or(|p| p.expose().trim().is_empty()) {
-        return Err(PipelineError::MissingArchivePassword);
+    // 1b. Fail-closed encryption gate BEFORE touching database or staging disk (#58, #89)
+    if cfg.encrypt_archives {
+        if opts.archive_format == ArchiveFormat::None {
+            return Err(PipelineError::UnencryptedArchiveRejected);
+        }
+        if archive_password.is_none_or(|p| p.expose().trim().is_empty()) {
+            return Err(PipelineError::MissingArchivePassword);
+        }
     }
 
     // 1c. Before taking a new regular LOG, replay any previously interrupted LOG segment for this DB (#20)!
-    if backup_kind == BackupKind::Log && !copy_only {
+    if !opts.preflight_already_verified
+        && backup_kind == BackupKind::Log
+        && !copy_only
+        && let Some(arch) = archiver
+    {
         replay_pending_uploads(
             cfg,
-            archiver,
+            arch,
             backend,
             catalog,
             Some(database_name),
@@ -683,8 +765,12 @@ pub async fn execute_backup_pipeline(
         .await?;
     }
 
-    // 2. Dynamic DiskGuard check on local staging directory
-    let staging_dir = cfg.data_dir.join("staging").join(op_id.to_string());
+    // 2. Dynamic DiskGuard check on local staging directory (honoring per-job temp_staging_dir, #89)
+    let staging_base = opts
+        .staging_root_override
+        .clone()
+        .unwrap_or_else(|| cfg.data_dir.join("staging"));
+    let staging_dir = staging_base.join(op_id.to_string());
     std::fs::create_dir_all(&staging_dir)?;
     let mut staging_guard = ConditionalStagingGuard::new(staging_dir.clone());
     let required = required_staging_bytes(estimated_db_bytes, backup_kind, disk_guard);
@@ -743,28 +829,86 @@ pub async fn execute_backup_pipeline(
         None
     };
 
-    // 4. Hash-verified 7-Zip AES-256 (-mhe=on) compression & self-test
-    let archive_file_name = format!(
-        "{}_{}_{}_{}.7z",
-        sanitize_identifier(&produced.database_name),
-        produced.backup_kind.as_str(),
-        now.format("%Y%m%dT%H%M%SZ"),
-        backup_id
-    );
-    let local_archive_path = staging_dir.join(&archive_file_name);
-    let packed = archiver
-        .compress_files(
-            &produced.local_file_path,
-            &produced.sidecar_files,
-            &local_archive_path,
-            archive_password,
+    // 4. Hash-verified 7-Zip/ZIP compression (or raw unarchived native file when ArchiveFormat::None, #89)
+    let base_stem = if let Some(ref tmpl) = opts.filename_template {
+        let rendered = render_backup_filename(
+            tmpl,
+            &produced.database_name,
+            produced.backup_kind,
+            opts.host_label
+                .as_deref()
+                .unwrap_or(&cfg.server.server_name),
+            opts.job_id_slug.as_deref().unwrap_or("job"),
+            now,
+        );
+        format!("{rendered}_{backup_id}")
+    } else {
+        format!(
+            "{}_{}_{}_{backup_id}",
+            sanitize_identifier(&produced.database_name),
+            produced.backup_kind.as_str(),
+            now.format("%Y%m%dT%H%M%SZ"),
         )
-        .await?;
-
-    // Second defense-in-depth barrier: never upload plaintext when encryption is required (#58)
-    if cfg.encrypt_archives && !packed.encrypted {
-        return Err(PipelineError::UnencryptedArchiveRejected);
-    }
+    };
+    let (
+        archive_file_name,
+        local_archive_path,
+        packed_size,
+        packed_sha256,
+        packed_encrypted,
+        packed_header_encrypted,
+        packed_level,
+    ) = match opts.archive_format {
+        ArchiveFormat::None => {
+            if cfg.encrypt_archives {
+                return Err(PipelineError::UnencryptedArchiveRejected);
+            }
+            let native_ext = Path::new(&produced.original_file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("bak");
+            let fname = format!("{base_stem}.{native_ext}");
+            let native_path = produced.local_file_path.clone();
+            let hash_path = native_path.clone();
+            let (sha, size) = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
+                .await
+                .map_err(|e| PipelineError::Producer(format!("Hash task join failed: {e}")))??;
+            (fname, native_path, size, sha, false, false, 0u8)
+        }
+        ArchiveFormat::SevenZip | ArchiveFormat::Zip => {
+            let arch = archiver.ok_or_else(|| {
+                PipelineError::Producer(
+                    "7-Zip archiver is required for 7z/zip archive format".to_string(),
+                )
+            })?;
+            let ext = match opts.archive_format {
+                ArchiveFormat::Zip => "zip",
+                ArchiveFormat::SevenZip | ArchiveFormat::None => "7z",
+            };
+            let fname = format!("{base_stem}.{ext}");
+            let out_path = staging_dir.join(&fname);
+            let packed = arch
+                .compress_files(
+                    &produced.local_file_path,
+                    &produced.sidecar_files,
+                    &out_path,
+                    archive_password,
+                )
+                .await?;
+            if cfg.encrypt_archives && !packed.encrypted {
+                return Err(PipelineError::UnencryptedArchiveRejected);
+            }
+            (
+                fname,
+                packed.archive_path,
+                packed.archive_size_bytes,
+                packed.archive_sha256,
+                packed.encrypted,
+                packed.header_encrypted,
+                packed.compression_level,
+            )
+        }
+    };
 
     let honest_worm = cfg.storage.vendor_profile.clamp_level(observed_worm_level);
     let manifest = BackupManifest {
@@ -777,13 +921,13 @@ pub async fn execute_backup_pipeline(
         created_at_utc: now,
         created_at_epoch: now.timestamp(),
         archive_file_name,
-        archive_size_bytes: packed.archive_size_bytes,
-        archive_sha256: packed.archive_sha256,
+        archive_size_bytes: packed_size,
+        archive_sha256: packed_sha256,
         original_file_name: produced.original_file_name,
         original_size_bytes: produced.original_size_bytes,
-        encrypted: packed.encrypted,
-        header_encrypted: packed.header_encrypted,
-        compression_level: packed.compression_level,
+        encrypted: packed_encrypted,
+        header_encrypted: packed_header_encrypted,
+        compression_level: packed_level,
         server_free_bytes: disk.available_bytes,
         worm_level_at_upload: honest_worm,
         mssql_lsn: produced.mssql_lsn,
@@ -801,6 +945,27 @@ pub async fn execute_backup_pipeline(
     // 5. Atomic WORM-safe upload (.part -> remote size verify -> rename -> .manifest.json)
     let uploaded =
         upload_backup_atomic(backend, &cfg.storage.subdir, &local_archive_path, &manifest).await?;
+
+    // 5b. Optional secondary local backup folder copy (atomic sibling copy before staging cleanup, #89)
+    if let Some(ref local_copy_root) = opts.local_backup_copy_dir {
+        let dest_dir = if opts.subfolder_per_database {
+            local_copy_root
+                .join(sanitize_identifier(&manifest.database_name))
+                .join(manifest.backup_kind.as_str())
+        } else {
+            local_copy_root.join(manifest.backup_kind.as_str())
+        };
+        std::fs::create_dir_all(&dest_dir)?;
+        let dest_archive = dest_dir.join(&manifest.archive_file_name);
+        std::fs::copy(&local_archive_path, &dest_archive)?;
+        let dest_manifest = dest_dir.join(manifest.manifest_file_name());
+        std::fs::write(&dest_manifest, manifest.to_pretty_json()?)?;
+        info!(
+            operation_id = %op_id,
+            dest = %dest_archive.display(),
+            "Copied verified backup & manifest to secondary local backup folder (#89)"
+        );
+    }
 
     // 6. Dual-Check local staging cleanup (confirm remote archive & manifest size before delete!)
     let remote_archive_size = backend.file_size(&uploaded.archive_rel_path).await?;

@@ -35,6 +35,8 @@ pub struct PgConfig {
     pub password: Option<SecretString>,
     /// Defaults to `"require"` (blocks silent TLS downgrade, #48).
     pub ssl_mode: String,
+    /// Optional custom CA certificate path passed via `PGSSLROOTCERT` (#89).
+    pub ca_cert_path: Option<PathBuf>,
     pub pg_bin_dir: Option<PathBuf>,
     /// Upper timeout for PostgreSQL CLI commands before killing the child process (#60).
     pub command_timeout_secs: u64,
@@ -54,6 +56,7 @@ impl PgConfig {
             username: username.into(),
             password,
             ssl_mode: "require".to_string(),
+            ca_cert_path: None,
             pg_bin_dir: None,
             command_timeout_secs: DEFAULT_PG_COMMAND_TIMEOUT_SECS,
         }
@@ -350,6 +353,9 @@ pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabas
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(ca) = &cfg.ca_cert_path {
+        cmd.env("PGSSLROOTCERT", ca);
+    }
     if let Some(secret) = &cfg.password
         && !secret.is_empty()
     {
@@ -430,6 +436,9 @@ async fn run_pg_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(ca) = &cfg.ca_cert_path {
+        cmd.env("PGSSLROOTCERT", ca);
+    }
 
     // Pass password ONLY via process environment for network commands (never on CLI arguments or offline verify, #54).
     if include_password

@@ -9,7 +9,7 @@ pub mod service;
 pub mod standby;
 pub mod web;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +29,10 @@ pub use config::{
 };
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use executor::{
-    ActionRunSummary, execute_named_backup_job, execute_scheduled_action,
-    execute_scheduled_action_with_options, load_observed_worm_level, save_observed_worm_level,
+    ActionRunSummary, JobExecutionOptions, execute_named_backup_job,
+    execute_named_backup_job_with_op_id, execute_scheduled_action,
+    execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
+    load_observed_worm_level, save_observed_worm_level,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -42,12 +44,16 @@ pub use jobs::{
 };
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, PendingUploadRecord, PipelineError,
-    ProducedBackup, StorageTestUploadReport, check_network_gate, cleanup_expired_worm_probes,
-    cleanup_stale_restore_test_dirs, execute_automated_restore_test, execute_backup_pipeline,
-    list_pending_uploads, open_configured_storage, replay_pending_uploads, upload_worm_test_file,
+    PipelineExecutionOptions, ProducedBackup, StorageTestUploadReport, check_network_gate,
+    cleanup_expired_worm_probes, cleanup_stale_restore_test_dirs, execute_automated_restore_test,
+    execute_backup_pipeline, execute_backup_pipeline_with_options, list_pending_uploads,
+    open_configured_storage, replay_pending_uploads, upload_worm_test_file,
     upload_worm_test_file_to_backend,
 };
-pub use producers::{MsSqlBackupProducer, PostgresBackupProducer, build_producer};
+pub use producers::{
+    MsSqlBackupProducer, PostgresBackupProducer, ProducerExecutionOptions, build_producer,
+    build_producer_with_options,
+};
 pub use scheduler::{
     CutoverError, CutoverPhase, CutoverPreconditions, CutoverStateMachine,
     MIN_FOREIGN_QUIET_MINUTES, ScheduledAction, due_actions_at, due_actions_in_range,
@@ -75,16 +81,31 @@ pub struct BackgroundJobStatus {
     pub summary: Option<ActionRunSummary>,
 }
 
-/// Daemon-owned background job coordinator (#13, #60, #61, #62):
-/// - Owns manual & scheduled backup jobs so closing a browser tab never aborts an active run.
-/// - Serializes execution per job lock so overlapping manual & scheduled actions never collide.
+const MAX_RETAINED_COORDINATOR_JOBS: usize = 256;
+
+struct RunningCountGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for RunningCountGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Daemon-owned background job coordinator (#13, #60, #61, #62, #88, #104):
+/// - Owns manual & scheduled backup jobs (legacy & named `[[jobs]]`) so closing a browser tab never aborts an active run.
+/// - Serializes execution per job lock and coalesces duplicate queued `(scope, action)` dispatches.
+/// - Caps retained job statuses (256) with O(1) lookup and RAII `running_count` drop guard.
 /// - Exposes last scheduler tick timestamp and running job count to `/health`.
 /// - Drains in-flight jobs cleanly on `SIGINT`/`SIGTERM` shutdown.
 pub struct JobCoordinator {
     execution_lock: Arc<tokio::sync::Mutex<()>>,
-    jobs: Mutex<HashMap<OperationId, BackgroundJobStatus>>,
+    jobs: Mutex<HashMap<String, BackgroundJobStatus>>,
+    job_order: Mutex<VecDeque<String>>,
+    queued_keys: Mutex<HashMap<String, OperationId>>,
     last_tick_utc: Mutex<Option<DateTime<Utc>>>,
-    running_count: AtomicUsize,
+    running_count: Arc<AtomicUsize>,
 }
 
 impl Default for JobCoordinator {
@@ -99,9 +120,16 @@ impl JobCoordinator {
         Self {
             execution_lock: Arc::new(tokio::sync::Mutex::new(())),
             jobs: Mutex::new(HashMap::new()),
+            job_order: Mutex::new(VecDeque::new()),
+            queued_keys: Mutex::new(HashMap::new()),
             last_tick_utc: Mutex::new(None),
-            running_count: AtomicUsize::new(0),
+            running_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[must_use]
+    pub fn execution_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.execution_lock)
     }
 
     pub fn record_tick(&self, now: DateTime<Utc>) {
@@ -121,68 +149,192 @@ impl JobCoordinator {
 
     #[must_use]
     pub fn job_status(&self, id: OperationId) -> Option<BackgroundJobStatus> {
-        self.jobs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&id)
-            .cloned()
+        self.job_status_by_str(&id.to_string())
     }
 
     #[must_use]
     pub fn job_status_by_str(&self, id: &str) -> Option<BackgroundJobStatus> {
-        let trimmed = id.trim();
         self.jobs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|job| job.operation_id.to_string() == trimmed)
+            .get(id.trim())
             .cloned()
     }
 
-    /// Spawns a daemon-owned background job that survives HTTP client disconnects (#61).
-    pub fn spawn_action(&self, state: Arc<AppState>, action: ScheduledAction) -> OperationId {
-        let op_id = OperationId::new();
-        {
-            let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-            g.insert(
-                op_id,
-                BackgroundJobStatus {
-                    operation_id: op_id,
-                    action,
-                    state: "running".to_string(),
-                    started_at_utc: Utc::now(),
-                    finished_at_utc: None,
-                    summary: None,
-                },
-            );
+    fn record_job_entry(&self, op_id: OperationId, status: BackgroundJobStatus) {
+        let key = op_id.to_string();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut order = self.job_order.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.insert(key.clone(), status);
+        order.push_back(key);
+        while order.len() > MAX_RETAINED_COORDINATOR_JOBS {
+            if let Some(oldest) = order.front() {
+                let can_evict = jobs
+                    .get(oldest)
+                    .is_none_or(|entry| entry.finished_at_utc.is_some());
+                if can_evict {
+                    if let Some(evicted) = order.pop_front() {
+                        jobs.remove(&evicted);
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
+    }
+
+    fn finish_job_entry(&self, op_id: OperationId, summary: ActionRunSummary) {
+        let final_state = if summary.failed_dbs.is_empty() {
+            "completed"
+        } else {
+            "failed"
+        };
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&op_id.to_string()) {
+            entry.state = final_state.to_string();
+            entry.finished_at_utc = Some(Utc::now());
+            entry.summary = Some(summary);
+        }
+    }
+
+    /// Spawns a daemon-owned legacy scheduled action that survives HTTP client disconnects (#61, #88).
+    pub fn spawn_action(&self, state: Arc<AppState>, action: ScheduledAction) -> OperationId {
+        let dedup_key = format!("legacy:{action:?}");
+        if let Some(existing) = self
+            .queued_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&dedup_key)
+            .copied()
+        {
+            return existing;
+        }
+        let op_id = OperationId::new();
+        self.queued_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(dedup_key.clone(), op_id);
+        self.record_job_entry(
+            op_id,
+            BackgroundJobStatus {
+                operation_id: op_id,
+                action,
+                state: "queued".to_string(),
+                started_at_utc: Utc::now(),
+                finished_at_utc: None,
+                summary: None,
+            },
+        );
         self.running_count.fetch_add(1, Ordering::SeqCst);
+        let run_guard = RunningCountGuard {
+            counter: Arc::clone(&self.running_count),
+        };
         let exec_lock = Arc::clone(&self.execution_lock);
         tokio::spawn(async move {
+            let _run_guard = run_guard;
             let _guard = exec_lock.lock().await;
-            let cfg_snap = state.config_snapshot();
-            let summary = execute_scheduled_action(&cfg_snap, &state.catalog, action).await;
-            let final_state = if summary.failed_dbs.is_empty() {
-                "completed"
-            } else {
-                "failed"
-            };
-            {
-                let mut g = state
-                    .coordinator
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if let Some(entry) = g.get_mut(&op_id) {
-                    entry.state = final_state.to_string();
-                    entry.finished_at_utc = Some(Utc::now());
-                    entry.summary = Some(summary);
-                }
-            }
             state
                 .coordinator
-                .running_count
-                .fetch_sub(1, Ordering::SeqCst);
+                .queued_keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&dedup_key);
+            if let Some(entry) = state
+                .coordinator
+                .jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(&op_id.to_string())
+            {
+                entry.state = "running".to_string();
+            }
+            let cfg_snap = state.config_snapshot();
+            let opts = JobExecutionOptions {
+                operation_id: Some(op_id),
+                ..JobExecutionOptions::default()
+            };
+            let summary = execute_scheduled_action_with_job_options(
+                &cfg_snap,
+                &state.catalog,
+                action,
+                false,
+                &opts,
+            )
+            .await;
+            state.coordinator.finish_job_entry(op_id, summary);
+        });
+        op_id
+    }
+
+    /// Spawns a daemon-owned named `[[jobs]]` execution serialized on `execution_lock`, tracked in
+    /// `/jobs/{id}` & `/health`, and drained cleanly on shutdown (#88).
+    pub fn spawn_named_job(
+        &self,
+        state: Arc<AppState>,
+        job_id: String,
+        action: ScheduledAction,
+    ) -> OperationId {
+        let dedup_key = format!("job:{}:{action:?}", job_id.trim().to_ascii_lowercase());
+        if let Some(existing) = self
+            .queued_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&dedup_key)
+            .copied()
+        {
+            return existing;
+        }
+        let op_id = OperationId::new();
+        self.queued_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(dedup_key.clone(), op_id);
+        self.record_job_entry(
+            op_id,
+            BackgroundJobStatus {
+                operation_id: op_id,
+                action,
+                state: "queued".to_string(),
+                started_at_utc: Utc::now(),
+                finished_at_utc: None,
+                summary: None,
+            },
+        );
+        self.running_count.fetch_add(1, Ordering::SeqCst);
+        let run_guard = RunningCountGuard {
+            counter: Arc::clone(&self.running_count),
+        };
+        let exec_lock = Arc::clone(&self.execution_lock);
+        tokio::spawn(async move {
+            let _run_guard = run_guard;
+            let _guard = exec_lock.lock().await;
+            state
+                .coordinator
+                .queued_keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&dedup_key);
+            if let Some(entry) = state
+                .coordinator
+                .jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(&op_id.to_string())
+            {
+                entry.state = "running".to_string();
+            }
+            let cfg_snap = state.config_snapshot();
+            let summary = execute_named_backup_job_with_op_id(
+                &cfg_snap,
+                &state.catalog,
+                &job_id,
+                action,
+                op_id,
+            )
+            .await;
+            state.coordinator.finish_job_entry(op_id, summary);
         });
         op_id
     }
@@ -260,7 +412,7 @@ pub async fn run_daemon_server_with_ready(
     let bind_addr = cfg.bind_addr.clone();
     let state = Arc::new(AppState::new_with_token(cfg, store, cfg_path, admin_token));
 
-    // Background minute-tick scheduler (deterministic UTC, coalesced catch-up via due_actions_in_range, #13, #60)
+    // Background minute-tick scheduler (deterministic UTC, coalesced catch-up for both `[[jobs]]` & legacy `schedule`, #13, #60, #88)
     let sched_state = Arc::clone(&state);
     let mut sched_shutdown = shutdown_rx.clone();
     let sched_handle = tokio::spawn(async move {
@@ -272,17 +424,38 @@ pub async fn run_daemon_server_with_ready(
                     let now = Utc::now();
                     sched_state.coordinator.record_tick(now);
                     let cfg_snap = sched_state.config_snapshot();
-                    let actions = match last_evaluated {
-                        Some(prev) => due_actions_in_range(&cfg_snap.schedule, cfg_snap.mode, prev, now),
-                        None => due_actions_at(&cfg_snap.schedule, cfg_snap.mode, now),
-                    };
-                    last_evaluated = Some(now);
-                    for action in actions {
-                        info!(?action, "Dispatching scheduled backup action via JobCoordinator");
-                        let _ = sched_state
-                            .coordinator
-                            .spawn_action(Arc::clone(&sched_state), action);
+
+                    // Evaluate every enabled named backup job (`[[jobs]]`, #88).
+                    for job in cfg_snap.jobs.iter().filter(|j| j.enabled) {
+                        let job_actions = match last_evaluated {
+                            Some(prev) => due_job_actions_in_range(&job.schedule, cfg_snap.mode, prev, now),
+                            None => due_job_actions_at(&job.schedule, cfg_snap.mode, now),
+                        };
+                        for action in job_actions {
+                            info!(job_id = %job.id, job_name = %job.name, ?action, "Dispatching scheduled named backup job via JobCoordinator");
+                            let _ = sched_state.coordinator.spawn_named_job(
+                                Arc::clone(&sched_state),
+                                job.id.clone(),
+                                action,
+                            );
+                        }
                     }
+
+                    // Evaluate legacy top-level `schedule` only when legacy `[[databases]]` exist OR no `[[jobs]]` exist (#88).
+                    let run_legacy = !cfg_snap.databases.is_empty() || cfg_snap.jobs.is_empty();
+                    if run_legacy {
+                        let actions = match last_evaluated {
+                            Some(prev) => due_actions_in_range(&cfg_snap.schedule, cfg_snap.mode, prev, now),
+                            None => due_actions_at(&cfg_snap.schedule, cfg_snap.mode, now),
+                        };
+                        for action in actions {
+                            info!(?action, "Dispatching scheduled legacy backup action via JobCoordinator");
+                            let _ = sched_state
+                                .coordinator
+                                .spawn_action(Arc::clone(&sched_state), action);
+                        }
+                    }
+                    last_evaluated = Some(now);
                 }
                 _ = sched_shutdown.changed() => {
                     if *sched_shutdown.borrow() {

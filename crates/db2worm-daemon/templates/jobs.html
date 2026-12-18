@@ -394,10 +394,10 @@
         </div>
         <div class="field">
           <label class="field-label" for="split_volume_mb">
-            {% if is_de %}In Volumes teilen (MiB, optional){% else %}Split into Volumes (MiB, optional){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Teilt sehr große Archive in Teilpakete fester Größe (z. B. 4096 = 4 GiB pro Teilpaket via -v4096m). Leer = eine Datei.{% else %}Splits huge archives into fixed-size volumes (e.g. 4096 = 4 GiB parts via -v4096m). Blank = single file.{% endif %}">?</span>
+            {% if is_de %}In Volumes teilen (derzeit deaktiviert){% else %}Split into Volumes (disabled){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Multi-Volume-Splitting ist zum Schutz vor unvollständigen WORM-Archiven deaktiviert. SMB3-Streaming und S3-Multipart unterstützen beliebig große Einzelarchive.{% else %}Multi-volume splitting is disabled to guarantee WORM single-archive integrity. SMB3 streaming and S3 Multipart handle arbitrarily large single archives natively.{% endif %}">?</span>
           </label>
-          <input id="split_volume_mb" type="number" name="split_volume_mb" min="1" value="{{ editing.split_volume_mb }}" placeholder="4096" />
+          <input id="split_volume_mb" type="text" disabled value="{% if is_de %}Einzelarchiv-Streaming (SMB3 / S3 Multipart){% else %}Single-archive streaming (SMB3 / S3 Multipart){% endif %}" />
         </div>
       </div>
 

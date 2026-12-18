@@ -4,14 +4,50 @@ use async_trait::async_trait;
 use db2worm_core::{
     BackupKind, DatabaseEngine, PgGlobalsStatus, SecretString, sanitize_identifier,
 };
-use db2worm_db_mssql::{MsSqlClient, MsSqlConfig, evaluate_database_readiness};
+use db2worm_db_mssql::{
+    MsSqlBackupOptions, MsSqlClient, MsSqlConfig, SqlCompressionArg, evaluate_database_readiness,
+};
 use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, dump_database_and_verify, dump_globals_with_fallback,
 };
 use tracing::{info, warn};
 
 use crate::config::DatabaseTargetConfig;
+use crate::jobs::{BrokenChainBehavior, SqlServerCompressionMode};
 use crate::pipeline::{BackupProducer, PipelineError, ProducedBackup};
+
+/// Runtime per-job execution overrides passed to database backup producers (#89).
+#[derive(Debug, Clone)]
+pub struct ProducerExecutionOptions {
+    pub encrypt_connection: bool,
+    pub checksum: bool,
+    pub verify_after_backup: bool,
+    pub sql_compression: SqlServerCompressionMode,
+    pub ignore_offline_databases: bool,
+    pub broken_chain_behavior: BrokenChainBehavior,
+    pub before_backup_sql: Option<String>,
+    pub after_backup_sql: Option<String>,
+}
+
+impl ProducerExecutionOptions {
+    #[must_use]
+    pub fn from_legacy_target(target: &DatabaseTargetConfig) -> Self {
+        Self {
+            encrypt_connection: true,
+            checksum: true,
+            verify_after_backup: true,
+            sql_compression: if target.sql_compress {
+                SqlServerCompressionMode::Compress
+            } else {
+                SqlServerCompressionMode::DoNotCompress
+            },
+            ignore_offline_databases: false,
+            broken_chain_behavior: BrokenChainBehavior::GenerateWarning,
+            before_backup_sql: None,
+            after_backup_sql: None,
+        }
+    }
+}
 
 /// Computes a stable source identity (`engine:host:port:instance:db`) so same-name or
 /// normalization-colliding databases across hosts never merge into one timeline (#14).
@@ -60,11 +96,17 @@ pub fn resolve_mssql_staging_paths(
 /// Live Microsoft SQL Server backup producer (`BACKUP` + `RESTORE VERIFYONLY` + `RESTORE HEADERONLY` + `FILELISTONLY`).
 pub struct MsSqlBackupProducer {
     target: DatabaseTargetConfig,
+    options: ProducerExecutionOptions,
 }
 
 impl MsSqlBackupProducer {
     pub fn new(target: DatabaseTargetConfig) -> Self {
-        Self { target }
+        let options = ProducerExecutionOptions::from_legacy_target(&target);
+        Self { target, options }
+    }
+
+    pub fn with_options(target: DatabaseTargetConfig, options: ProducerExecutionOptions) -> Self {
+        Self { target, options }
     }
 
     pub fn build_client_config(&self) -> Result<MsSqlConfig, PipelineError> {
@@ -100,6 +142,7 @@ impl MsSqlBackupProducer {
                 SecretString::new(raw_pw),
             )
         };
+        cfg.encrypt_connection = self.options.encrypt_connection;
         cfg.trust_server_certificate = self.target.trust_server_certificate;
         cfg.ca_cert_path = self.target.ca_cert_path.clone();
         Ok(cfg)
@@ -124,11 +167,25 @@ impl BackupProducer for MsSqlBackupProducer {
         let dbs = client.discover_databases().await.map_err(|e| {
             PipelineError::Producer(format!("MS SQL discover_databases failed: {e}"))
         })?;
+        let mut effective_kind = backup_kind;
         if let Some(db_info) = dbs
             .iter()
             .find(|d| d.name.eq_ignore_ascii_case(database_name))
         {
-            evaluate_database_readiness(db_info, backup_kind)
+            if self.options.ignore_offline_databases
+                && !db_info.state.eq_ignore_ascii_case("ONLINE")
+            {
+                info!(
+                    database = database_name,
+                    state = %db_info.state,
+                    "Skipping non-ONLINE database because ignore_offline_databases = true (#89)"
+                );
+                return Err(PipelineError::DatabaseSkippedOffline(format!(
+                    "{database_name} (state={})",
+                    db_info.state
+                )));
+            }
+            evaluate_database_readiness(db_info, effective_kind)
                 .map_err(|issue| PipelineError::Producer(issue.to_string()))?;
         }
 
@@ -136,23 +193,44 @@ impl BackupProducer for MsSqlBackupProducer {
             resolve_mssql_staging_paths(&self.target, staging_dir)?;
         std::fs::create_dir_all(&daemon_dir)?;
 
-        // Detect competing foreign backup tools (e.g. SqlBak) scoped to this DB & stable staging root (#35)!
-        if matches!(backup_kind, BackupKind::Diff | BackupKind::Log) {
+        // Detect competing foreign backup tools (e.g. SqlBak) scoped to this DB & stable staging root (#35, #89)!
+        if matches!(effective_kind, BackupKind::Diff | BackupKind::Log) {
+            let lookback_hours = if effective_kind == BackupKind::Diff {
+                24
+            } else {
+                1
+            };
             match client
                 .check_foreign_backups(
                     Some(database_name),
                     &server_staging_root.to_string_lossy(),
-                    1,
+                    lookback_hours,
                 )
                 .await
             {
-                Ok(foreign) if !foreign.is_empty() => {
-                    warn!(
-                        database = database_name,
-                        foreign_count = foreign.len(),
-                        "Detected recent non-copy-only foreign backup outside DB2WORM staging root"
-                    );
-                }
+                Ok(foreign) if !foreign.is_empty() => match self.options.broken_chain_behavior {
+                    BrokenChainBehavior::GenerateWarning => {
+                        warn!(
+                            database = database_name,
+                            foreign_count = foreign.len(),
+                            "Detected recent non-copy-only foreign backup outside DB2WORM staging root"
+                        );
+                    }
+                    BrokenChainBehavior::GenerateError => {
+                        return Err(PipelineError::Producer(format!(
+                            "Broken backup chain detected for '{database_name}': {} competing non-copy-only backup(s) found outside DB2WORM staging root (#89)",
+                            foreign.len()
+                        )));
+                    }
+                    BrokenChainBehavior::MakeFullBackup => {
+                        warn!(
+                            database = database_name,
+                            foreign_count = foreign.len(),
+                            "Broken backup chain detected; auto-upgrading backup tier to FULL per broken_chain_behavior = make_full_backup (#89)"
+                        );
+                        effective_kind = BackupKind::Full;
+                    }
+                },
                 Ok(_) => {}
                 Err(err) => {
                     warn!(
@@ -164,26 +242,67 @@ impl BackupProducer for MsSqlBackupProducer {
             }
         }
 
-        let ext = backup_kind.native_mssql_extension();
+        // Optional Before-Backup SQL script (#89)
+        if let Some(ref pre_sql) = self.options.before_backup_sql
+            && !pre_sql.trim().is_empty()
+        {
+            let scoped_sql = format!(
+                "USE {};\n{}",
+                db2worm_db_mssql::quote_ident(database_name)
+                    .map_err(|e| PipelineError::Producer(e.to_string()))?,
+                pre_sql
+            );
+            client
+                .execute_sql_batch(&scoped_sql)
+                .await
+                .map_err(|e| PipelineError::Producer(format!("Before-backup SQL failed: {e}")))?;
+        }
+
+        let ext = effective_kind.native_mssql_extension();
         let file_name = format!(
             "{}_{}.{ext}",
             sanitize_identifier(database_name),
-            backup_kind.as_str()
+            effective_kind.as_str()
         );
         let server_file_path = server_dir.join(&file_name);
         let daemon_file_path = daemon_dir.join(&file_name);
         let server_out_str = server_file_path.to_string_lossy().into_owned();
 
+        let sql_comp = match self.options.sql_compression {
+            SqlServerCompressionMode::Compress => SqlCompressionArg::Compress,
+            SqlServerCompressionMode::DoNotCompress => SqlCompressionArg::DoNotCompress,
+            SqlServerCompressionMode::ServerDefault => SqlCompressionArg::ServerDefault,
+        };
         let header = client
-            .backup_and_verify(
+            .backup_with_options(
                 database_name,
-                backup_kind,
+                effective_kind,
                 &server_out_str,
-                copy_only,
-                self.target.sql_compress,
+                MsSqlBackupOptions {
+                    copy_only,
+                    compression: sql_comp,
+                    checksum: self.options.checksum,
+                    verify_after_backup: self.options.verify_after_backup,
+                },
             )
             .await
             .map_err(|e| PipelineError::Producer(format!("MS SQL backup/verify failed: {e}")))?;
+
+        // Optional After-Backup SQL script (#89)
+        if let Some(ref post_sql) = self.options.after_backup_sql
+            && !post_sql.trim().is_empty()
+        {
+            let scoped_sql = format!(
+                "USE {};\n{}",
+                db2worm_db_mssql::quote_ident(database_name)
+                    .map_err(|e| PipelineError::Producer(e.to_string()))?,
+                post_sql
+            );
+            client
+                .execute_sql_batch(&scoped_sql)
+                .await
+                .map_err(|e| PipelineError::Producer(format!("After-backup SQL failed: {e}")))?;
+        }
 
         let original_size_bytes = std::fs::metadata(&daemon_file_path)
             .map_err(|e| {
@@ -198,7 +317,7 @@ impl BackupProducer for MsSqlBackupProducer {
         Ok(ProducedBackup {
             engine: DatabaseEngine::MsSql,
             database_name: database_name.to_string(),
-            backup_kind,
+            backup_kind: effective_kind,
             is_copy_only: header.is_copy_only,
             local_file_path: daemon_file_path,
             sidecar_files: Vec::new(),
@@ -214,11 +333,17 @@ impl BackupProducer for MsSqlBackupProducer {
 /// Live PostgreSQL backup producer (`pg_dump -Fc -Z 0` + `pg_restore --file <null>`, password via `PGPASSWORD` env).
 pub struct PostgresBackupProducer {
     target: DatabaseTargetConfig,
+    options: ProducerExecutionOptions,
 }
 
 impl PostgresBackupProducer {
     pub fn new(target: DatabaseTargetConfig) -> Self {
-        Self { target }
+        let options = ProducerExecutionOptions::from_legacy_target(&target);
+        Self { target, options }
+    }
+
+    pub fn with_options(target: DatabaseTargetConfig, options: ProducerExecutionOptions) -> Self {
+        Self { target, options }
     }
 
     pub fn build_pg_config(&self) -> Result<PgConfig, PipelineError> {
@@ -234,12 +359,17 @@ impl PostgresBackupProducer {
             .as_deref()
             .and_then(|key| std::env::var(key).ok())
             .map(SecretString::new);
-        Ok(PgConfig::new(
+        let mut pg_cfg = PgConfig::new(
             self.target.host.clone(),
             self.target.port.unwrap_or(DEFAULT_POSTGRES_PORT),
             user,
             pw,
-        ))
+        );
+        if !self.options.encrypt_connection {
+            pg_cfg.ssl_mode = "disable".to_string();
+        }
+        pg_cfg.ca_cert_path = self.target.ca_cert_path.clone();
+        Ok(pg_cfg)
     }
 }
 
@@ -342,8 +472,21 @@ pub async fn cleanup_mssql_msdb_history(
 
 /// Builds the appropriate live database producer for a configured `DatabaseTargetConfig`.
 pub fn build_producer(target: &DatabaseTargetConfig) -> Box<dyn BackupProducer> {
+    build_producer_with_options(target, ProducerExecutionOptions::from_legacy_target(target))
+}
+
+/// Builds a live database producer honoring full per-job execution overrides (#89).
+pub fn build_producer_with_options(
+    target: &DatabaseTargetConfig,
+    options: ProducerExecutionOptions,
+) -> Box<dyn BackupProducer> {
     match target.engine {
-        DatabaseEngine::MsSql => Box::new(MsSqlBackupProducer::new(target.clone())),
-        DatabaseEngine::PostgreSql => Box::new(PostgresBackupProducer::new(target.clone())),
+        DatabaseEngine::MsSql => {
+            Box::new(MsSqlBackupProducer::with_options(target.clone(), options))
+        }
+        DatabaseEngine::PostgreSql => Box::new(PostgresBackupProducer::with_options(
+            target.clone(),
+            options,
+        )),
     }
 }
